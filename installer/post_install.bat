@@ -210,8 +210,10 @@ if not defined NODE_EXE (
         call npm install --prefix "%PROJ%" >> "%LOG_FILE%" 2>&1
     )
 
-    if exist "%PROJ%\node_modules" (
-        echo [INFO] Compiling production frontend bundle... >> "%LOG_FILE%"
+    if exist "%PROJ%\dist\index.html" (
+        echo [OK] Shipped web page found. Keeping the exact tested bundle. >> "%LOG_FILE%"
+    ) else if exist "%PROJ%\node_modules" (
+        echo [INFO] No shipped web page found. Compiling production frontend bundle... >> "%LOG_FILE%"
         if defined NPM_CMD (
             call "!NPM_CMD!" run build --prefix "%PROJ%" >> "%LOG_FILE%" 2>&1
         ) else (

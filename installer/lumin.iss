@@ -39,7 +39,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Remove any web page built by an older install before laying down the
+; shipped one. Without this, upgrades kept serving the first page the
+; machine ever built, no matter how new the rest of the install was.
+Type: filesandordirs; Name: "{app}\dist"
+
 [Files]
+; ---- Shipped Web Page (prebuilt, exact tested bundle) ----
+Source: "..\dist\*"; DestDir: "{app}\dist"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; ---- Primary Executable & Core Startup Scripts ----
 Source: "..\Lumin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\start_app.bat"; DestDir: "{app}"; Flags: ignoreversion

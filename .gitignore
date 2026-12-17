@@ -13,7 +13,8 @@ lerna-debug.log*
 
 # Node dependencies and build output
 node_modules/
-dist/
+# dist/ is committed on purpose: the installer ships the exact prebuilt
+# web page, so an install never has to build it on the user's machine.
 dist-ssr/
 *.local
 .env
