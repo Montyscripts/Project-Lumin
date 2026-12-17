@@ -95,9 +95,13 @@ class CapabilityRegistry:
     def _check_local_tts(self) -> Dict[str, Any]:
         has_piper = shutil.which("piper") is not None
         try:
+            # Exception, not just ImportError/OSError: sounddevice
+            # initialises PortAudio at import and raises PortAudioError
+            # on machines with no working audio stack — a capability
+            # probe must degrade, never crash (Dec 17, 2026).
             import sounddevice  # type: ignore # noqa: F401
             has_sd = True
-        except (ImportError, OSError):
+        except Exception:
             has_sd = False
 
         if has_piper and has_sd:
@@ -154,13 +158,13 @@ class CapabilityRegistry:
         try:
             import speech_recognition  # type: ignore # noqa: F401
             has_sr = True
-        except (ImportError, OSError):
+        except Exception:
             has_sr = False
 
         try:
             import pyaudio  # type: ignore # noqa: F401
             has_pa = True
-        except (ImportError, OSError):
+        except Exception:
             has_pa = False
 
         if has_sr and has_pa:

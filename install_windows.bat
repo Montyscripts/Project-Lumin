@@ -403,10 +403,10 @@ if defined OLLAMA_EXE (
 
     :ollama_iw_ready
     if !OLLAMA_READY! equ 1 (
-        echo      Ollama service is active and listening on port 11434 (verified in !OLLAMA_RETRIES!s).
+        echo      Ollama service is active and listening on port 11434 ^(verified in !OLLAMA_RETRIES!s^).
         "!OLLAMA_EXE!" list 2>nul | findstr /i "llama3.2:3b" >nul 2>&1
         if errorlevel 1 (
-            echo      Pulling default local starter model llama3.2:3b (approx 2.0 GB)...
+            echo      Pulling default local starter model llama3.2:3b ^(approx 2.0 GB^)...
             "!OLLAMA_EXE!" pull llama3.2:3b >>"%LOG_FILE%" 2>&1
             if errorlevel 1 (
                 echo      [NOTICE] Model auto-pull deferred. Run 'ollama pull llama3.2:3b' when connected or download in UI.

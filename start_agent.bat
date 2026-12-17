@@ -72,11 +72,11 @@ if not exist "%VENV_PY%" (
     if not defined BASE_PY if exist "%ProgramFiles%\Python311\python.exe" set "BASE_PY=%ProgramFiles%\Python311\python.exe"
 
     if not defined BASE_PY (
-        call :Fatal "No supported Python version (3.11, 3.12, 3.13) found on this machine." "Run 'install_windows.bat' or download Python 3.12 from https://python.org."
+        call :Fatal "No supported Python version 3.11-3.13 found on this machine." "Run 'install_windows.bat' or download Python 3.12 from https://python.org."
         exit /b 1
     )
 
-    echo   Creating project virtual environment (%CD%\venv)...
+    echo   Creating project virtual environment ^(%CD%\venv^)...
     if "!BASE_PY:~0,3!"=="py " (
         !BASE_PY! -m venv "%CD%\venv" >>"%LOG_FILE%" 2>&1
     ) else (
@@ -163,10 +163,10 @@ if %errorlevel% neq 0 (
     echo     LUMIN AGENT EXITED WITH AN ERROR
     echo   ═══════════════════════════════════════════════════════════════
     echo   RECOVERY CHECKLIST:
-    echo   1. Python Version: Ensure Python 3.11, 3.12, or 3.13 is used (3.14+ is unsupported).
+    echo   1. Python Version: Ensure Python 3.11, 3.12, or 3.13 is used ^(3.14+ is unsupported^).
     echo   2. Dependencies: Run '%VENV_PY% -m pip install -r requirements.txt'.
-    echo   3. Ollama: Verify Ollama service is active ('ollama serve') with model 'llama3.2:3b'.
-    echo   4. NumPy / Edge-TTS: Ensure numpy>=1.26.0,<2.3.0 and edge-tts>=7.2.0 are installed.
+    echo   3. Ollama: Verify Ollama service is active ^('ollama serve'^) with model 'llama3.2:3b'.
+    echo   4. NumPy / Edge-TTS: Ensure numpy^>=1.26.0,^<2.3.0 and edge-tts^>=7.2.0 are installed.
     echo   ═══════════════════════════════════════════════════════════════
     echo   See log file for details: %LOG_FILE%
     echo.

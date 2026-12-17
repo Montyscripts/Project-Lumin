@@ -4,7 +4,7 @@
 ; Builds standalone Windows installer for LUMIN Local AI Agent
 
 #define MyAppName "LUMIN"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "LUMIN AI Project"
 #define MyAppURL "https://github.com/Montyscripts/Project-Lumin"
 ; Primary launch target (Lumin.exe is the preferred production entry point, created from start_app.bat via Bat-to-Exe or equivalent)
@@ -24,7 +24,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=..\dist_installer
-OutputBaseFilename=LUMIN_Setup_v1.0.0
+OutputBaseFilename=LUMIN_Setup_v1.1.0
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\public\favicon.ico
 Compression=lzma2/ultra64
@@ -68,6 +68,7 @@ Source: "..\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}\installer"; Flags: ignoreversion
 
 ; ---- Application Subsystems & Source Modules ----
+Source: "..\server\*"; DestDir: "{app}\server"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.test.js"
 Source: "..\src\*"; DestDir: "{app}\src"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\core\*"; DestDir: "{app}\core"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\llm\*"; DestDir: "{app}\llm"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"

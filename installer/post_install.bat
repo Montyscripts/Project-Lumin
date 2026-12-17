@@ -106,7 +106,7 @@ if not defined BASE_PY (
 if not defined BASE_PY (
     echo [ERROR] Python 3.11-3.13 was not found on this system. >> "%LOG_FILE%"
     echo [INFO] LUMIN requires Python 3.11, 3.12, or 3.13. >> "%LOG_FILE%"
-    echo [INFO] Please install Python from https://www.python.org/downloads/ (check "Add python.exe to PATH"). >> "%LOG_FILE%"
+    echo [INFO] Please install Python from https://www.python.org/downloads/ ^(check "Add python.exe to PATH"^). >> "%LOG_FILE%"
     echo Python 3.11-3.13 is required. Please install Python from https://www.python.org/downloads/ and check 'Add python.exe to PATH'. > "%PROJ%\FATAL_PYTHON"
     set /a HAS_MISSING_PREREQS+=1
 ) else (
@@ -256,7 +256,7 @@ if defined OLLAMA_EXE (
         if not errorlevel 1 (
             echo [OK] Successfully pulled starter model llama3.2:3b. >> "%LOG_FILE%"
         ) else (
-            echo [NOTICE] Model pull deferred (can be pulled in UI upon launch). >> "%LOG_FILE%"
+            echo [NOTICE] Model pull deferred ^(can be pulled in UI upon launch^). >> "%LOG_FILE%"
         )
     ) else (
         echo [OK] Starter model llama3.2:3b already present. >> "%LOG_FILE%"

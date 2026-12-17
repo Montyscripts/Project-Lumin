@@ -17,7 +17,7 @@ powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='no
 
 :: 3. Optionally stop Ollama if requested via environment variable
 if "%LUMIN_STOP_OLLAMA_ON_SHUTDOWN%"=="1" (
-  echo Stopping Ollama daemon (LUMIN_STOP_OLLAMA_ON_SHUTDOWN=1)...
+  echo Stopping Ollama daemon ^(LUMIN_STOP_OLLAMA_ON_SHUTDOWN=1^)...
   powershell -NoProfile -Command "Get-Process -Name 'ollama*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
 )
 

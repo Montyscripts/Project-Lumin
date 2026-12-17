@@ -72,7 +72,7 @@ if not exist "%VENV_PY%" (
     if not defined BASE_PY if exist "%ProgramFiles%\Python311\python.exe" set "BASE_PY=%ProgramFiles%\Python311\python.exe"
 
     if not defined BASE_PY (
-        echo [ERROR] No supported Python runtime (3.11, 3.12, 3.13) detected.
+        echo [ERROR] No supported Python runtime ^(3.11, 3.12, 3.13^) detected.
         echo Please run 'install_windows.bat' once to automatically configure your environment.
         pause
         exit /b 1

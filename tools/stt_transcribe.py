@@ -49,9 +49,9 @@ def main(argv=None) -> int:
 
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
+    except Exception:
         fail(
-            "faster-whisper is not installed. Install it with: pip install -r requirements.txt",
+            "faster-whisper is not installed or failed to load. Install it with: pip install -r requirements.txt",
             code=3,
         )
 

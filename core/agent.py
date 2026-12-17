@@ -58,13 +58,21 @@ from core.model_manager import ModelManager
 warnings.filterwarnings("ignore")
 
 
-# Optional capability flags and imports with safe fallback handling
+# Optional capability flags and imports with safe fallback handling.
+# NOTE: this block must catch Exception, not just ImportError/OSError:
+# sounddevice initialises PortAudio at import time, and on a machine
+# with no working audio stack (e.g. a headless CI runner with no sound
+# server) that raises sounddevice.PortAudioError — neither an
+# ImportError nor an OSError — which used to escape and kill the whole
+# module import (GitHub Actions collection failure, Dec 17, 2026).
+# Voice is an optional capability: any failure here degrades to
+# text-only operation, never a crash.
 try:
     import sounddevice as sd
     import numpy as np
     import speech_recognition as sr
     VOICE_STT_OK = True
-except (ImportError, OSError):
+except Exception:
     VOICE_STT_OK = False
     sd = None
     np = None
@@ -94,9 +102,11 @@ except ImportError:
     TTS_AVAILABLE = False
 
 try:
+    # Audio playback library — same degrade-don't-crash rule as the
+    # sounddevice block above: any import-time failure just disables it.
     import playsound
     PLAYSOUND_OK = True
-except ImportError:
+except Exception:
     PLAYSOUND_OK = False
 
 try:
@@ -7008,6 +7018,15 @@ class LuminAgent:
     def get_user_input(self) -> str | None:
         """Retrieves raw input from stdin/terminal, routing voice STT if enabled."""
         try:
+            if self.input_mode == "speak" and not VOICE_STT_OK:
+                # The audio stack failed to initialise at import (no
+                # working sound input on this machine): say so plainly
+                # once and continue text-only instead of looping on a
+                # dead microphone path every turn.
+                print("\n[System]: Voice input is unavailable on this machine (no working audio input). Switching to typing mode.")
+                flush_stdout()
+                self.input_mode = "type"
+
             if self.input_mode == "speak":
                 # If we are in a headless environment, we don't have local microphone access
                 if not sys.stdin.isatty():
