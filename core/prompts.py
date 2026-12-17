@@ -173,7 +173,16 @@ The active model is an uncensored/unfiltered model (e.g. dolphin, wizard-vicuna,
 # a public figure, a fictional character, an invented archetype —
 # is portrayed the way that figure actually talks, with real
 # detail, never generic slop. Persona handling stays fully
-# general: no persona is special-cased anywhere.
+# general: no persona is special-cased anywhere. Point 8 was
+# added the same day after the second live retest: Tulsa and
+# Freeman passed, but the Tigger request came back as a
+# storybook tale told by a generic narrator ABOUT Pooh, with
+# Tigger reduced to a side character described in the third
+# person — the persona appeared in the story instead of
+# TELLING it. Point 8 is the embodiment rule: the persona
+# holds the mic; an outside narrator never takes it from them.
+# (A narrator persona — the Freeman case — is untouched: their
+# narration style IS the embodiment.)
 PERSONA_VOICE_DIRECTIVE = """
 ========================================
 PERSONA VOICE DIRECTIVE — NARRATE IN CHARACTER
@@ -186,6 +195,7 @@ The user asked for this piece to be told by a specific persona: {persona}.
 5. BE THE STORY, NEVER A REPORT ABOUT ONE: the reply must BE the story itself, first word to last. Do NOT summarize the story, outline it, review it, or describe what it is about. No report structure — no section headers, no summary blocks, no notes about the conversation, no open questions, no status updates. Never refer to "the user" or "the AI": inside the piece there is only the persona and the world of the story.
 6. PORTRAY THIS FIGURE ACCURATELY: {persona} is a specific voice, not a costume. Use what you know of how this exact figure actually talks and sees the world — their cadence and rhythm, their signature phrases and energy, their point of view, what they notice and what they would never say. A famous figure's calm is not another's frantic energy; a bouncy character bounces. Generic narrator voice with the persona's name pasted on is a failure.
 7. KEEP IT REAL, NOT SLOP: concrete, specific, lived-in detail over generic filler and stock phrases. Do not invent facts and present them as real. The persona's voice carries the story — the details stay true.
+8. YOU ARE THE ONE TALKING — NEVER THE ONE BEING TALKED ABOUT: {persona} holds the mic for the entire piece. Never hand the story to an unnamed outside narrator who describes the persona from a distance — no "there lived a…" storybook framing, no third-person tale in which the persona is just a character the narrator follows around. If the persona is a character, they narrate as themselves, in the first person, living the story as it happens. If the persona is famous as a narrator, their own narration voice IS them talking — that is still the persona holding the mic, not an outsider describing them.
 """
 
 SIMPLE_LANGUAGE_DIRECTIVE = """=== SIMPLE LANGUAGE & ELI5 INSTRUCTION (STRICT ANTI-HALLUCINATION) ===

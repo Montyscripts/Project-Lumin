@@ -1576,6 +1576,126 @@ class LuminAgent:
             logger.warning(f"Meta-summary regeneration failed: {e}")
         return None
 
+    # Storybook openings that hand a persona turn to an outside
+    # narrator (Dec 17, 2026, second retest): the Tigger request
+    # came back "In a Hundred Acre Wood not so far away, there
+    # lived a certain bear…" — a tale ABOUT Pooh with Tigger as a
+    # third-person side character, instead of Tigger telling it.
+    _STORYBOOK_OPENINGS = (
+        "there lived",
+        "once upon a time",
+        "there once was",
+    )
+
+    @staticmethod
+    def _persona_name_key(persona: str) -> str:
+        """The distinctive name an outside narrator would use for
+        this persona: the first word of the persona phrase with any
+        leading article stripped — "Tigger" (from "Tigger Winnie
+        the Pooh"), "Morgan" (from "Morgan Freeman"), "crackhead"
+        (from "a crackhead from Tulsa"), "Santa" (from "Santa
+        Claus"). Counting that one word catches both the bare name
+        and the full name ("Santa" also matches "Santa Claus")."""
+        if not persona:
+            return ""
+        words = str(persona).strip().split()
+        if words and words[0].lower() in ("a", "an", "the"):
+            words = words[1:]
+        if not words:
+            return ""
+        return words[0].strip(",.;:!?\"'").lower()
+
+    def _looks_like_persona_displaced(self, text: str, persona: str) -> bool:
+        """True when a persona turn's answer displaced the persona:
+        an unnamed outside narrator tells the story ABOUT the
+        persona — referring to them by name in the third person —
+        while the persona's own first-person voice is absent or
+        sparse in the opening. Deliberately conservative, clear
+        cases only, and every condition must hold together:
+
+        - first-person voice ("I", "I'm", "my", …) appears at most
+          twice in the opening ~600 characters, AND
+        - the persona's name is referred to at least 3 times in
+          the piece, OR at least once alongside a storybook
+          opening ("there lived…", "once upon a time…").
+
+        Two shapes can never trip it. A narrator persona (Morgan
+        Freeman) answers in pure narration that never names the
+        persona at all, so the name count is zero. A persona who
+        IS telling the story (the Tulsa crackhead) speaks in the
+        first person from the first lines, so the opening check
+        fails. A first-person narrator may still mention their
+        own name, or be addressed by name in dialogue — the
+        first-person gate is what protects those pieces."""
+        if not text or not persona:
+            return False
+        key = self._persona_name_key(persona)
+        if not key:
+            return False
+        text = str(text)
+        opening = text[:600]
+        first_person = len(re.findall(r"\b(?:I|I'm|I've|I'll|I'd)\b", opening)) \
+            + len(re.findall(r"\b(?:me|my|mine|myself)\b", opening, re.IGNORECASE))
+        if first_person > 2:
+            return False
+        name_refs = len(re.findall(
+            r"\b" + re.escape(key) + r"\b", text, re.IGNORECASE))
+        if name_refs >= 3:
+            return True
+        low_opening = opening.lower()
+        return name_refs >= 1 and any(
+            p in low_opening for p in self._STORYBOOK_OPENINGS)
+
+    def _regenerate_after_persona_displacement(self, query: str, task: str, persona: str) -> str | None:
+        """One recovery attempt when a persona turn displaced the
+        persona — the persona appeared IN the story as a character
+        an outside narrator described, instead of TELLING it:
+        re-ask on dolphin3 (the writing model) with the persona
+        directive plus an explicit embodiment correction. A user
+        model lock still wins. Returns the recovered response
+        text, or None when every attempt failed or came back
+        empty."""
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            for pref in ("dolphin3", "dolphin3:latest", "llama3.1:8b"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            persona_directive = self._persona_voice_extension(query, task) or ""
+            correction = (
+                f"CORRECTION: your previous answer put {persona} inside the "
+                "story as a character an outside narrator described — that "
+                f"is a failure. You ARE {persona}. Now tell the story AS "
+                f"{persona}, in the first person, in your own voice, living "
+                "it — first word to last. No outside narrator, no 'there "
+                "lived' storybook framing, and no writing about the persona "
+                "in the third person. Just the story, told by the persona, "
+                "with concrete, real detail."
+            )
+            system_instruction = f"{persona_directive}\n\n{correction}".strip()
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                text = self.ollama_client.generate_content(
+                    prompt=f"User Input Query: {query}\nGenerate response:",
+                    system_instruction=system_instruction,
+                    model=model,
+                )
+                text = self._clean_response_text(str(text or ""))
+                if text:
+                    logger.info(f"Persona guard recovered the turn with model '{model}'.")
+                    return text
+            logger.warning("Persona guard could not recover the turn; keeping the original response.")
+        except Exception as e:
+            logger.warning(f"Persona-displacement regeneration failed: {e}")
+        return None
+
     def _route_hybrid_model(self, task: str, query: str = "") -> tuple[str, str]:
         """Routes task queries to local Ollama models with explainable reasoning, resource constraints, and complexity heuristics."""
         self.local_models = self._fetch_local_models()
@@ -9145,6 +9265,14 @@ class LuminAgent:
                 if isinstance(agent_result, AgentResult):
                     agent_result["output"] = response_text
 
+        # Story-guard regeneration budget (Dec 17, 2026): the
+        # meta-summary guard and the persona guard below share ONE
+        # regeneration per turn. Whichever fires first spends it;
+        # the other never runs on the same turn, so a turn can
+        # never bounce through two recovery generations (and the
+        # retry is always delivered as-is, never re-guarded).
+        story_regen_used = False
+
         # Meta-summary guard (Dec 17, 2026): a creative-writing turn
         # must be answered with the piece itself, never a report
         # about it. The installed build's first persona test came
@@ -9160,6 +9288,7 @@ class LuminAgent:
                 and not any(w in (original_user_query or "").lower()
                             for w in ("summarize", "summary", "outline")) \
                 and self._looks_like_meta_summary(response_text):
+            story_regen_used = True
             print(">>> [STORY GUARD]: First answer was a summary about the story, not the story itself — regenerating once on dolphin3.")
             flush_stdout()
             recovered = self._regenerate_after_meta_summary(
@@ -9172,6 +9301,34 @@ class LuminAgent:
                     agent_result["output"] = response_text
                 if self._looks_like_meta_summary(recovered):
                     logger.warning("Meta-summary guard: the regeneration also came back summary-shaped; delivering it rather than the original.")
+
+        # Persona guard (Dec 17, 2026, second retest): a persona
+        # turn must be TOLD by the persona, never narrated about
+        # them. Tulsa (first person throughout) and Freeman (pure
+        # narration that never names him) passed; Tigger came back
+        # as a storybook tale by an outside narrator — "there lived
+        # a certain bear…" — with Tigger reduced to a third-person
+        # side character. Same scoping as the meta-summary guard,
+        # same one-retry-on-dolphin3 pattern, and the SAME shared
+        # budget: this guard only runs when the meta-summary guard
+        # did not already spend the turn's one regeneration.
+        if not story_regen_used and response_text \
+                and task in ("writing", "uncensored_writing") \
+                and not any(w in (original_user_query or "").lower()
+                            for w in ("summarize", "summary", "outline")):
+            _persona = self._extract_story_persona(original_user_query)
+            if _persona and self._looks_like_persona_displaced(response_text, _persona):
+                story_regen_used = True
+                print(f">>> [PERSONA GUARD]: First answer put {_persona} in the story instead of behind the mic — regenerating once on dolphin3.")
+                flush_stdout()
+                recovered = self._regenerate_after_persona_displacement(
+                    original_user_query, task, _persona)
+                if recovered:
+                    response_text = recovered
+                    if isinstance(agent_result, AgentResult):
+                        agent_result["output"] = response_text
+                    if self._looks_like_persona_displaced(recovered, _persona):
+                        logger.warning("Persona guard: the regeneration also came back displaced; delivering it rather than the original.")
 
         # Phase 6: Parse commands and visual alterations
         self._handle_embedded_commands(response_text)
