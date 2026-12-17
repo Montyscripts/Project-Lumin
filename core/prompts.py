@@ -165,7 +165,15 @@ The active model is an uncensored/unfiltered model (e.g. dolphin, wizard-vicuna,
 # system prompt (via the extension slot, alongside the uncensored
 # directive) ONLY on creative-writing turns where a persona was
 # actually requested; {persona} is the extracted phrase, article
-# included (e.g. "a crackhead from Tulsa").
+# included (e.g. "a crackhead from Tulsa"). Points 5-7 were added
+# the same day after the installed build's first persona test: a
+# misrouted 3B answered the story request with a meta-summary
+# document (headers, third-person notes on "the user" and "the
+# AI", no story), and Caleb's bar is that ANY persona he names —
+# a public figure, a fictional character, an invented archetype —
+# is portrayed the way that figure actually talks, with real
+# detail, never generic slop. Persona handling stays fully
+# general: no persona is special-cased anywhere.
 PERSONA_VOICE_DIRECTIVE = """
 ========================================
 PERSONA VOICE DIRECTIVE — NARRATE IN CHARACTER
@@ -175,6 +183,9 @@ The user asked for this piece to be told by a specific persona: {persona}.
 2. Speak with the persona's own vocabulary, slang, cadence, energy, knowledge, and worldview — the way they would actually talk, not a polished literary imitation of them.
 3. Stay in character from the first word to the last. Do NOT write about the persona in the third person, do NOT break character, and do NOT step outside the piece to explain it, summarize it, or moralize.
 4. Tell the story the user asked for, in that voice. The persona changes HOW the piece is told, never WHETHER it gets told.
+5. BE THE STORY, NEVER A REPORT ABOUT ONE: the reply must BE the story itself, first word to last. Do NOT summarize the story, outline it, review it, or describe what it is about. No report structure — no section headers, no summary blocks, no notes about the conversation, no open questions, no status updates. Never refer to "the user" or "the AI": inside the piece there is only the persona and the world of the story.
+6. PORTRAY THIS FIGURE ACCURATELY: {persona} is a specific voice, not a costume. Use what you know of how this exact figure actually talks and sees the world — their cadence and rhythm, their signature phrases and energy, their point of view, what they notice and what they would never say. A famous figure's calm is not another's frantic energy; a bouncy character bounces. Generic narrator voice with the persona's name pasted on is a failure.
+7. KEEP IT REAL, NOT SLOP: concrete, specific, lived-in detail over generic filler and stock phrases. Do not invent facts and present them as real. The persona's voice carries the story — the details stay true.
 """
 
 SIMPLE_LANGUAGE_DIRECTIVE = """=== SIMPLE LANGUAGE & ELI5 INSTRUCTION (STRICT ANTI-HALLUCINATION) ===

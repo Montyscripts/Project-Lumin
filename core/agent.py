@@ -834,15 +834,23 @@ class LuminAgent:
         r"\blike\s+(?:you're|you are)\s+(.+)",
         r"\bin\s+the\s+voice\s+of\s+(.+)",
         r"\bfrom\s+the\s+perspective\s+of\s+(.+)",
-        r"\bas\s+(an?\s+[^,.;!?]+)",
+        # The article is optional: a bare proper name is a persona
+        # too ("as Tigger", "as Morgan Freeman"), not just "as a
+        # pirate". Idiom captures this admits ("as long as...",
+        # "as soon as...") are rejected by the head list below.
+        r"\bas\s+((?:an?\s+)?[^,.;!?]+)",
     )
     # A capture that starts with one of these is a FORM or an errand,
     # not a storyteller: "tell it as a poem", "write it as a gift".
+    # The idiom heads ("long", "soon", "well", ...) reject the
+    # phrases the article-optional "as" pattern can now capture:
+    # "as long as it is scary" is a condition, not a storyteller.
     _PERSONA_NON_PERSONA_HEADS = (
         "story", "stories", "tale", "tales", "poem", "poems", "poetry",
         "song", "essay", "letter", "haiku", "limerick", "novel",
         "novella", "screenplay", "fable", "joke", "gift", "present",
         "surprise", "favor", "favour",
+        "long", "soon", "well", "much", "many", "far", "if", "though",
     )
 
     def _extract_story_persona(self, query: str) -> Optional[str]:
@@ -1485,6 +1493,89 @@ class LuminAgent:
             logger.warning(f"Identity-blurb regeneration failed: {e}")
         return None
 
+    # Header markers of the meta-summary failure shape (Dec 17,
+    # 2026): the installed build's first persona test was answered
+    # with a report ABOUT a story — bold section headers wrapped
+    # around third-person notes on the conversation — instead of
+    # the story itself. Two or more distinct markers is the
+    # signature; a real story never carries them.
+    _META_SUMMARY_MARKERS = (
+        "conversational update",
+        "story summary",
+        "conversational next steps",
+        "open questions",
+        "current state",
+        "story outline",
+    )
+
+    def _looks_like_meta_summary(self, text: str) -> bool:
+        """True when a response is a meta-summary document — a
+        report about a story or the conversation — rather than the
+        piece itself. Requires at least two distinct header markers
+        so a story that merely mentions one phrase in passing never
+        qualifies."""
+        if not text:
+            return False
+        low = str(text).lower()
+        return sum(1 for m in self._META_SUMMARY_MARKERS if m in low) >= 2
+
+    def _regenerate_after_meta_summary(self, query: str, task: str, persona: str = None) -> str | None:
+        """One recovery attempt when a creative/persona turn was
+        answered with a meta-summary instead of the story: re-ask on
+        dolphin3 (the writing model) with the persona directive plus
+        an explicit correction — the summary shape must never be
+        what gets printed or spoken as the story. A user model lock
+        still wins. Returns the recovered response text, or None
+        when every attempt failed or came back empty."""
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            for pref in ("dolphin3", "dolphin3:latest", "llama3.1:8b"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            persona_directive = self._persona_voice_extension(query, task) or ""
+            if persona:
+                correction = (
+                    "CORRECTION: your previous answer was a summary ABOUT a story, "
+                    "not the story — that is a failure. Now tell the story itself, "
+                    f"as {persona}, in the first person, in character, first word "
+                    "to last. No summary, no outline, no headers, no commentary "
+                    "about the conversation, and no mention of 'the user' or "
+                    "'the AI'. Just the story, in that voice, with concrete, "
+                    "real detail."
+                )
+            else:
+                correction = (
+                    "CORRECTION: your previous answer was a summary ABOUT a story, "
+                    "not the story — that is a failure. Now tell the story itself, "
+                    "first word to last. No summary, no outline, no headers, no "
+                    "commentary about the conversation, and no mention of 'the "
+                    "user' or 'the AI'. Just the story, with concrete, real detail."
+                )
+            system_instruction = f"{persona_directive}\n\n{correction}".strip()
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                text = self.ollama_client.generate_content(
+                    prompt=f"User Input Query: {query}\nGenerate response:",
+                    system_instruction=system_instruction,
+                    model=model,
+                )
+                text = self._clean_response_text(str(text or ""))
+                if text:
+                    logger.info(f"Meta-summary guard recovered the turn with model '{model}'.")
+                    return text
+            logger.warning("Meta-summary guard could not recover the turn; keeping the original response.")
+        except Exception as e:
+            logger.warning(f"Meta-summary regeneration failed: {e}")
+        return None
+
     def _route_hybrid_model(self, task: str, query: str = "") -> tuple[str, str]:
         """Routes task queries to local Ollama models with explainable reasoning, resource constraints, and complexity heuristics."""
         self.local_models = self._fetch_local_models()
@@ -1565,6 +1656,31 @@ class LuminAgent:
                     self.active_model_reason = f"uncensored writing → {m}"
                     print(f">>> [LLM ROUTER]: Selected model '{m}' ({reason} -> Uncensored local model).")
                     return "ollama", m
+
+        if task == "writing" and self.local_models:
+            # Task-level assignment beats residency (Dec 17, 2026):
+            # a creative-writing turn runs on the writing list, which
+            # leads with dolphin3 — full stop. The signals router
+            # below has no task awareness: it read the crackhead story
+            # as "general reasoning" and its resident shortcut handed
+            # the turn to a resident llama3.2:3b purely because the
+            # 3B happened to be loaded, even with dolphin3 installed
+            # — and the 3B answered with a meta-summary instead of a
+            # story. Residency is a tiebreaker inside a task's own
+            # candidate list, never an override of the task's model.
+            # A user model lock still wins: it is handled above and
+            # returns before this branch is reached.
+            candidates = TASK_MODELS.get("writing", [])
+            allowed_candidates = self.resource_governor.filter_allowed_models(candidates) if hasattr(self, "resource_governor") and self.resource_governor else candidates
+            for c in allowed_candidates:
+                for inst in self.local_models:
+                    if c in inst or inst.startswith(c):
+                        self.active_model = inst
+                        self.active_model_reason = f"writing task → {inst}"
+                        print(f">>> [LLM ROUTER]: Selected model '{inst}' ({reason} -> Writing task model (task assignment beats residency)).")
+                        return "ollama", inst
+            # No writing candidate installed: fall through to the
+            # signals router rather than failing the turn.
 
         if self.local_models:
             # Multi-Signal Model Selection consuming modality, complexity, and loaded residency
@@ -9028,6 +9144,34 @@ class LuminAgent:
                 response_text = recovered
                 if isinstance(agent_result, AgentResult):
                     agent_result["output"] = response_text
+
+        # Meta-summary guard (Dec 17, 2026): a creative-writing turn
+        # must be answered with the piece itself, never a report
+        # about it. The installed build's first persona test came
+        # back as a "CONVERSATIONAL UPDATE / STORY SUMMARY" document
+        # — headers and third-person notes on "the user" and "the
+        # AI", no story at all — and TTS read it aloud. Scoped to
+        # creative-writing turns only, and skipped when the user
+        # actually asked for a summary or an outline, so legitimate
+        # summarization features elsewhere are untouched: on a
+        # meta-shaped creative answer, regenerate ONCE on dolphin3
+        # with the reinforced directive and deliver the retry.
+        if response_text and task in ("writing", "uncensored_writing") \
+                and not any(w in (original_user_query or "").lower()
+                            for w in ("summarize", "summary", "outline")) \
+                and self._looks_like_meta_summary(response_text):
+            print(">>> [STORY GUARD]: First answer was a summary about the story, not the story itself — regenerating once on dolphin3.")
+            flush_stdout()
+            recovered = self._regenerate_after_meta_summary(
+                original_user_query, task,
+                persona=self._extract_story_persona(original_user_query),
+            )
+            if recovered:
+                response_text = recovered
+                if isinstance(agent_result, AgentResult):
+                    agent_result["output"] = response_text
+                if self._looks_like_meta_summary(recovered):
+                    logger.warning("Meta-summary guard: the regeneration also came back summary-shaped; delivering it rather than the original.")
 
         # Phase 6: Parse commands and visual alterations
         self._handle_embedded_commands(response_text)
