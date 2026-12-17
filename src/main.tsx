@@ -51,6 +51,13 @@ import { renderAdvancedSettingsSection } from './components/settings/advanced-se
 import { renderContextSkillsSettingsSection } from './components/settings/context-skills-settings-section';
 import { renderCloudBrainSettingsSection } from './components/settings/cloud-brain-settings-section';
 import { VoiceCallMachine, CALL_SILENCE_MS, CALL_UNMUTE_SETTLE_MS } from './services/voice-call-machine';
+import {
+  formatDictationElapsed,
+  dictationElapsedSeconds,
+  mergeDictatedText,
+  dictationShouldAutoSend,
+  type DictationFinishAction,
+} from './services/dictation-bar';
 import { PARTICLES_ON_BY_DEFAULT, type VisualizerQualityMode } from './quality-tiers';
 import { renderThreadsSettingsSection } from './components/settings/threads-settings-section';
 import {
@@ -174,6 +181,21 @@ export class GdmLiveAudio extends LitElement {
   private dictationStream: MediaStream | null = null;
   private dictationChunks: Blob[] = [];
   private dictationUseServerStt = false;
+  // Recording bar (Dec 17, 2026): while dictation is capturing audio
+  // the input bar swaps to a Muse-style recording bar — trash
+  // (discard the take), a live m:ss timer next to "Listening..." and
+  // a pulsing dot, stop (transcribe into the input) and send
+  // (transcribe and submit). dictationRecording is true only while
+  // audio is actually being captured; dictationActive stays true
+  // through the server transcription that follows a stop/send.
+  @state() private dictationRecording = false;
+  @state() private dictationElapsed = 0;
+  private dictationStartedAt = 0;
+  private dictationTimer: ReturnType<typeof setInterval> | null = null;
+  private dictationInputSnapshot = '';
+  private dictationFinishAction: DictationFinishAction = 'input';
+  private dictationDiscardRequested = false;
+  private dictationSwallowResults = false;
   // Voice call mode on the Voice tab (Dec 16, 2026): tap the mic on the
   // Voice tab to start a hands-free call with the visualizer — talk,
   // the agent answers out loud through the configured TTS voice, cut
@@ -3181,6 +3203,49 @@ export class GdmLiveAudio extends LitElement {
       background-color: #555;
       color: #999;
       cursor: not-allowed;
+    }
+
+    /* Dictation recording bar (Dec 17, 2026): replaces the input row
+       while a take is being captured — trash, live timer + Listening...,
+       stop, send. Accent colors only; no red anywhere in this bar. */
+    .chat-input-area .input-wrapper.dictation-bar {
+      align-items: center;
+    }
+    .dictation-status {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 8px;
+      min-height: 48px;
+    }
+    .dictation-rec-dot {
+      width: 9px;
+      height: 9px;
+      flex-shrink: 0;
+      border-radius: 50%;
+      background: var(--glow-color);
+      box-shadow: 0 0 8px var(--glow-color);
+      animation: dictation-dot-pulse 1.6s infinite ease-in-out;
+    }
+    @keyframes dictation-dot-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    .dictation-timer {
+      font-family: monospace;
+      font-size: 1rem;
+      font-weight: bold;
+      color: var(--text-primary);
+      min-width: 42px;
+    }
+    .dictation-listening {
+      color: rgba(255, 255, 255, 0.7);
+      font-size: 0.95rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .chat-input-area .input-wrapper button.mic-btn.recording {
@@ -8156,13 +8221,21 @@ export class GdmLiveAudio extends LitElement {
         return;
       }
 
+      // Recording-bar discard/send (Dec 17, 2026): once the user has
+      // thrown a take away (or sent it), late recognition results from
+      // that take are swallowed — never typed into the box, never
+      // wake-word acted on. Cleared when recognition next ends.
+      if (this.dictationSwallowResults) {
+        return;
+      }
+
       // Chat mic-button dictation (Dec 16, 2026): while dictating, speech
       // goes straight into the input box — no wake words, no auto-send.
       // The user taps the mic again to stop, then edits and sends by hand.
       if (this.dictationActive && !this.dictationUseServerStt) {
         if (finalTranscript.trim()) {
-          this.chatInputText = (this.chatInputText ? this.chatInputText + ' ' : '') + finalTranscript.trim();
-          this.dictationStatus = 'Listening… tap the mic to stop';
+          this.chatInputText = mergeDictatedText(this.chatInputText, finalTranscript);
+          this.dictationStatus = 'Listening…';
           this.requestUpdate();
         } else if (interimTranscript.trim()) {
           this.dictationStatus = `Heard: “${interimTranscript.trim()}”`;
@@ -8317,6 +8390,9 @@ export class GdmLiveAudio extends LitElement {
 
     this.recognition.onend = () => {
       this.isRecognitionActive = false;
+      // The take that was discarded/sent is over; results from the
+      // next (ambient) session are real input again.
+      this.dictationSwallowResults = false;
       if (this.recognitionPausedByTTS) {
         return; // Do NOT restart while TTS is playing to prevent microphone loop!
       }
@@ -8759,15 +8835,44 @@ export class GdmLiveAudio extends LitElement {
   private async startDictation() {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SR) {
-      this.dictationUseServerStt = false;
+      this.beginDictationCapture(false);
       this.dictationActive = true;
-      this.dictationStatus = 'Listening… tap the mic to stop';
-      this.updateStatus('Listening… tap the mic to stop');
+      this.dictationStatus = 'Listening…';
       this.initSpeechRecognition();
       this.requestUpdate();
       return;
     }
     await this.startServerDictation();
+  }
+
+  /**
+   * Shared capture-start bookkeeping for both dictation engines:
+   * snapshot the input (so Discard can restore it exactly), reset the
+   * finish action, bring up the recording bar and start its timer.
+   */
+  private beginDictationCapture(useServerStt: boolean) {
+    this.dictationUseServerStt = useServerStt;
+    this.dictationInputSnapshot = this.chatInputText;
+    this.dictationFinishAction = 'input';
+    this.dictationDiscardRequested = false;
+    this.dictationSwallowResults = false;
+    this.dictationRecording = true;
+    this.dictationStartedAt = Date.now();
+    this.dictationElapsed = 0;
+    if (this.dictationTimer) clearInterval(this.dictationTimer);
+    this.dictationTimer = setInterval(() => {
+      this.dictationElapsed = dictationElapsedSeconds(this.dictationStartedAt, Date.now());
+    }, 250);
+  }
+
+  /** Bring the recording bar down: stop its timer and reset it for the next take. */
+  private endDictationCapture() {
+    if (this.dictationTimer) {
+      clearInterval(this.dictationTimer);
+      this.dictationTimer = null;
+    }
+    this.dictationRecording = false;
+    this.dictationElapsed = 0;
   }
 
   /**
@@ -8819,10 +8924,9 @@ export class GdmLiveAudio extends LitElement {
       void this.sendDictationAudio();
     };
     this.dictationMediaRecorder.start(250);
-    this.dictationUseServerStt = true;
+    this.beginDictationCapture(true);
     this.dictationActive = true;
-    this.dictationStatus = 'Listening… tap the mic to stop';
-    this.updateStatus('Listening… tap the mic to stop');
+    this.dictationStatus = 'Listening…';
     this.requestUpdate();
   }
 
@@ -8833,6 +8937,21 @@ export class GdmLiveAudio extends LitElement {
     if (stream) stream.getTracks().forEach((t) => t.stop());
     const chunks = this.dictationChunks;
     this.dictationChunks = [];
+    const discard = this.dictationDiscardRequested;
+    this.dictationDiscardRequested = false;
+    const finishAction = this.dictationFinishAction;
+    this.dictationFinishAction = 'input';
+    if (discard) {
+      // Recording-bar trash: the take goes nowhere — no upload, no
+      // transcript, and the input keeps exactly what was in it before
+      // the take started (finishDictation already restored it).
+      console.log('[Dictation] Take discarded by user; audio dropped without transcription.');
+      this.dictationActive = false;
+      this.dictationStatus = '';
+      this.updateStatus('');
+      this.requestUpdate();
+      return;
+    }
     if (!chunks.length) {
       this.dictationActive = false;
       this.dictationStatus = '';
@@ -8862,15 +8981,27 @@ export class GdmLiveAudio extends LitElement {
       }
       const text = String(json.text || '').trim();
       if (text) {
-        this.chatInputText = (this.chatInputText ? this.chatInputText + ' ' : '') + text;
+        this.chatInputText = mergeDictatedText(this.chatInputText, text);
         this.dictationStatus = '';
         this.updateStatus('');
+        if (dictationShouldAutoSend(finishAction, text)) {
+          // Recording-bar send: submit the moment the words land.
+          void this.handleSendMessage();
+        }
       } else {
-        this.dictationStatus = 'Did not catch that — try again.';
-        this.updateStatus('Did not catch that — try again.');
+        // Heard nothing usable: restore the normal bar quietly and
+        // log only (Dec 17, 2026) — no error text for an empty take.
+        console.log('[Dictation] Transcription came back empty; nothing inserted.');
+        this.dictationStatus = '';
+        this.updateStatus('');
       }
     } catch (err: any) {
-      this.dictationError(err?.message || 'Transcription failed. Try again.');
+      // Transcription failure: quiet restore + log only (Dec 17,
+      // 2026) — the user never sees an error for a failed take.
+      console.error('[Dictation] Transcription failed:', err?.message || err);
+      this.dictationStatus = '';
+      this.updateStatus('');
+      this.stopDictationStream();
       return;
     } finally {
       this.dictationActive = false;
@@ -8878,10 +9009,50 @@ export class GdmLiveAudio extends LitElement {
     }
   }
 
-  /** Stop dictation. For the server path this stops the recorder, whose onstop sends the audio. */
+  /** Stop dictation and put the words in the input (mic tap + recording-bar stop button). */
   private async stopDictation() {
+    this.finishDictation('input');
+  }
+
+  /** Recording-bar trash: end the take and throw the audio away — no transcription. */
+  private discardDictation() {
+    this.finishDictation('discard');
+  }
+
+  /** Recording-bar send: end the take, transcribe, and submit the words as a message. */
+  private sendDictation() {
+    this.finishDictation('send');
+  }
+
+  /**
+   * Shared end-of-take path for the mic tap and the recording bar's
+   * three buttons. The bar and its timer come down immediately; what
+   * happens to the audio depends on the action: 'input' transcribes
+   * into the box for editing, 'send' transcribes and submits,
+   * 'discard' drops the take entirely and restores the input to
+   * exactly what it held before the take started.
+   */
+  private finishDictation(action: DictationFinishAction) {
+    this.endDictationCapture();
+    if (action === 'discard') {
+      this.dictationDiscardRequested = true;
+      this.chatInputText = this.dictationInputSnapshot;
+      if (!this.dictationUseServerStt) {
+        // Web Speech streams finals into the box live — the snapshot
+        // restore above undoes them, and late results are swallowed.
+        this.dictationSwallowResults = true;
+      }
+    } else {
+      this.dictationFinishAction = action;
+      if (action === 'send' && !this.dictationUseServerStt) {
+        // The words being sent are already in the box; a late final
+        // from this take must not land in (or act on) the next one.
+        this.dictationSwallowResults = true;
+      }
+    }
     if (this.dictationUseServerStt) {
       if (this.dictationMediaRecorder && this.dictationMediaRecorder.state !== 'inactive') {
+        // Stopping fires onstop → sendDictationAudio applies the action.
         this.dictationMediaRecorder.stop();
       } else {
         this.stopDictationStream();
@@ -8898,6 +9069,11 @@ export class GdmLiveAudio extends LitElement {
     try {
       this.recognition?.stop();
     } catch {}
+    if (action === 'send') {
+      // Web Speech already streamed the words into the box; submit
+      // exactly what is there (handleSendMessage ignores empty input).
+      void this.handleSendMessage();
+    }
     this.requestUpdate();
   }
 
@@ -8911,6 +9087,7 @@ export class GdmLiveAudio extends LitElement {
 
   /** Plain-language dictation failure: show it in the status line, stop everything cleanly. */
   private dictationError(msg: string) {
+    this.endDictationCapture();
     this.dictationActive = false;
     this.dictationStatus = msg;
     this.updateStatus(msg);
@@ -9639,6 +9816,7 @@ export class GdmLiveAudio extends LitElement {
         } catch {}
       }
       this.stopDictationStream();
+      this.endDictationCapture();
       this.dictationActive = false;
       this.dictationStatus = '';
       try {
@@ -12777,6 +12955,46 @@ Available Effects:
             <button type="button" class="chat-cmd-chip" @click=${() => { this.transcriptionHistory = []; this.requestUpdate(); }} title="Clear chat view">🗑️ Clear Chat</button>
           </div>
 
+          ${this.dictationRecording
+            ? html`
+                <!-- Dictation recording bar (Dec 17, 2026): while a take is
+                     being captured the input row becomes trash / timer +
+                     Listening... / stop / send, like the Muse app. -->
+                <div class="input-wrapper dictation-bar">
+                  <button
+                    class="dictation-discard-btn"
+                    title="Throw this take away"
+                    @click=${() => this.discardDictation()}>
+                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
+                      <path d="M0 0h24v24H0V0z" fill="none" />
+                      <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
+                    </svg>
+                  </button>
+                  <div class="dictation-status">
+                    <span class="dictation-rec-dot"></span>
+                    <span class="dictation-timer">${formatDictationElapsed(this.dictationElapsed)}</span>
+                    <span class="dictation-listening">Listening...</span>
+                  </div>
+                  <button
+                    class="dictation-stop-btn"
+                    title="Stop — put the words in the box"
+                    @click=${() => void this.stopDictation()}>
+                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                    </svg>
+                  </button>
+                  <button
+                    class="send-btn dictation-send-btn"
+                    title="Stop and send it"
+                    @click=${() => this.sendDictation()}>
+                    <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
+                      <path d="M0 0h24v24H0V0z" fill="none" />
+                      <path d="M4.01 6.03l7.51 3.22-7.52-1 .01-2.22m7.5 8.72L4 17.97v-2.22l7.51-1M2.01 3L2 10l15 2-15 2 .01 7L23 12 2.01 3z" />
+                    </svg>
+                  </button>
+                </div>
+              `
+            : html`
           <div class="input-wrapper">
             <button
               title="Attach content"
@@ -12809,7 +13027,7 @@ Available Effects:
               }}
               ?disabled=${this.isGeneratingResponse}></textarea>
             <button
-              class="mic-btn ${this.dictationActive || this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'recording' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
+              class="mic-btn ${this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'recording' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
               title="${this.dictationActive ? (this.dictationStatus || 'Stop dictation') : this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Dictate into the input (Single tap: dictate, Double tap: continuous conversation)')}"
               @click=${this.handleMicClick}
               ?disabled=${this.isGeneratingResponse && !this.isContinuousActive}
@@ -12839,12 +13057,11 @@ Available Effects:
             </button>
           </div>
           
-          <!-- Live console / agent connection status indicator positioned underneath user chat input area -->
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; padding: 0 4px; gap: 8px;">
-            <!-- Dictation status (Dec 16, 2026): shows Listening / Transcribing / errors so the mic button never looks dead. -->
-            <span style="font-family: monospace; font-size: 0.72rem; font-weight: bold; color: ${this.dictationActive ? '#ff3b30' : '#fbbf24'}; min-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%;">
-              ${this.dictationStatus || ''}
-            </span>
+            `}
+          <!-- Live console / agent connection status indicator positioned underneath user chat input area.
+               The old red dictation status line that lived here is gone (Dec 17, 2026):
+               the recording state now lives inside the input bar itself. -->
+          <div style="display: flex; justify-content: flex-end; align-items: center; margin-top: 6px; padding: 0 4px; gap: 8px;">
             <div class="terminal-status-indicator" style="display: flex; align-items: center; gap: 6px; font-family: monospace; font-size: 0.72rem; font-weight: bold; user-select: none;">
               <span class="terminal-status-dot ${this.isAgentRunning ? 'active' : this.isStartingAgent ? 'starting' : this.isStoppingAgent ? 'stopping' : ''}" style="width: 7px; height: 7px; display: inline-block; border-radius: 50%;"></span>
               <span style="color: ${this.isAgentRunning ? '#27c93f' : this.isStartingAgent ? '#ffaa00' : this.isStoppingAgent ? '#ff2a2a' : '#888'}; text-transform: uppercase; letter-spacing: 0.5px;">
