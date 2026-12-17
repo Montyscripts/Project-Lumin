@@ -11,6 +11,7 @@ import sys
 import json
 import urllib.request
 from core.diagnostics import get_logger
+from core.prompts import DEEP_CHAT_MODELS
 
 logger = get_logger("router")
 
@@ -36,6 +37,146 @@ class IntentType(str, Enum):
     BROWSER_TASK = "BROWSER_TASK"
     VOICE_TTS_TASK = "VOICE_TTS_TASK"
     NORMAL_CONVERSATION = "NORMAL_CONVERSATION"
+
+
+# Greeting-style casual questions. These must always take the casual/chat
+# path — never the "general reasoning" path that leads with dolphin3 for
+# open-ended chat, because dolphin3 answers greetings with third-person
+# meta essays instead of answering. The patterns are anchored phrases,
+# NOT bare "how": real questions that merely start with "how" ("how do I
+# fix X", "how can I...") must not match.
+CASUAL_GREETING_PATTERNS = (
+    r"^(hey|hi|hello|yo|sup|howdy|good\s+morning|good\s+afternoon|good\s+evening|good\s+day)\b",
+    r"\bhow\s+(was|is)\s+your\s+day\b",
+    r"\bhow\s+was\s+your\s+(week|weekend|morning|night)\b",
+    r"\bdid\s+you\s+have\s+a\s+good\s+day\b",
+    r"\bhow\s+are\s+you\b",
+    r"\bhow\s+(r|are)\s+u\b",
+    r"\bhow'?s\s+it\s+going\b",
+    r"\bhow'?s\s+life\b",
+    # "how do you feel" is a greeting ONLY as a bare check-in ("how do
+    # you feel?", "how do you feel today?"). "How do you feel ABOUT
+    # something" is an opinion question — that is deep, not casual, so
+    # the pattern is anchored to the end of the query.
+    r"\bhow\s+do\s+you\s+feel\b(\s+(today|right\s+now|tonight))?\s*[?.!]?$",
+    r"\bwhat'?s\s+up\b",
+    r"\bwhat\s+is\s+up\b",
+    r"\bhow'?s\s+your\s+day\b",
+)
+
+
+def is_casual_greeting(query: str) -> bool:
+    """True when the query is a greeting / casual check-in, not a task.
+
+    Matches anchored greeting phrases only, so real questions that merely
+    start with "how" ("how do I fix X", "how can I...") are NOT casual.
+    """
+    low = (query or "").strip().lower()
+    if not low:
+        return False
+    return any(re.search(pat, low) for pat in CASUAL_GREETING_PATTERNS)
+
+
+# Open-ended intellectual questions (Dec 15, 2026): philosophy, ideas,
+# opinions, what-ifs, debates — the conversations the user wants Lumin
+# to hold like a thinking partner, not an answer machine. These go to
+# the 8B model with the deep-conversation prompt, and they never take
+# the grounded web-search path (there is nothing to look up — the point
+# is to think it through). Anchored phrases and topic signals, NOT bare
+# question words: "what is the capital of France" is factual, not deep.
+DEEP_CONVERSATION_PATTERNS = (
+    # Asking the model's own view
+    r"\bwhat\s+do\s+you\s+think\b",
+    r"\bdo\s+you\s+think\b",
+    r"\bdo\s+you\s+believe\b",
+    r"\bwhat'?s\s+your\s+(take|opinion|view|stance)\b",
+    r"\bwhat\s+is\s+your\s+opinion\b",
+    r"\bhow\s+do\s+you\s+feel\s+about\b",
+    r"\bdo\s+you\s+agree\b",
+    r"\bwhat'?s\s+your\s+thoughts?\s+on\b",
+    r"\byour\s+thoughts\s+on\b",
+    r"\btell\s+me\s+what\s+you\s+think\b",
+    # Speculation / what-ifs
+    r"\bwhat\s+if\b",
+    r"\bwhat\s+would\s+happen\s+if\b",
+    r"\bimagine\s+if\b",
+    r"\bsuppose\b",
+    r"\bcould\s+it\s+be\s+that\b",
+    r"\bis\s+it\s+possible\s+that\b",
+    r"\bwhat\s+would\s+you\s+do\s+if\b",
+    # Why / reasoning about people, the world, ideas
+    r"\bwhy\s+do\s+you\s+think\b",
+    r"\bwhy\s+do\s+(people|we|humans)\b",
+    r"\bwhy\s+would\b",
+    r"\bwhy\s+is\s+it\s+that\b",
+    r"\bwhat\s+makes\s+(us|something|life|people)\b",
+    # Philosophy topics
+    r"\bconsciousness\b",
+    r"\bfree\s+will\b",
+    r"\bmeaning\s+of\s+life\b",
+    r"\bwhat\s+(does\s+it\s+mean|it\s+means)\s+to\s+be\b",
+    r"\bwhat\s+does\s+it\s+mean\b",
+    r"\bdoes\s+god\s+exist\b",
+    r"\bwhat\s+happens\s+after\s+we\s+die\b",
+    r"\bare\s+we\s+alone\b",
+    r"\bwhat\s+is\s+reality\b",
+    r"\bwhat\s+is\s+love\b",
+    r"\bwhat\s+makes\s+us\s+human\b",
+    r"\bis\s+time\s+real\b",
+    r"\bthe\s+nature\s+of\b",
+    r"\bphilosophy\s+of\b",
+    r"\bdo\s+you\s+think\s+ai\b",
+    r"\bwill\s+ai\b",
+    r"\bwhat\s+do\s+you\s+think\s+about\s+ai\b",
+    r"\bis\s+it\s+(moral|ethical)\b",
+    r"\bshould\s+we\b",
+    # Ongoing thinking — the user is working through something
+    r"\bi'?ve\s+been\s+thinking\b",
+    r"\bbeen\s+thinking\s+about\b",
+    r"\bi'?ve\s+been\s+wondering\b",
+    r"\blet'?s\s+talk\s+about\b",
+    r"\bcan\s+we\s+talk\s+about\b",
+    r"\bi\s+want\s+to\s+talk\s+about\b",
+    r"\blet'?s\s+discuss\b",
+)
+
+# Things that look open-ended but are NOT deep conversation: how-tos,
+# factual lookups, and current-info questions. Checked before the deep
+# patterns so "how do I fix my bike" or "what is the capital of France"
+# never take the thinking-partner path.
+_DEEP_EXCLUSION_PATTERNS = (
+    # How-tos aimed at the user themselves ("how do I..."). "How do
+    # you feel/think about..." is NOT excluded — that is a deep question.
+    r"\bhow\s+(do|can|could)\s+i\b",
+    r"\bhow\s+to\b",
+    r"\bhow\s+do\s+you\s+(fix|install|make|build|use|set|change|do|get|run|create|write)\b",
+    r"\bwhat\s+is\s+the\s+capital\b",
+    r"\bwho\s+won\b",
+    r"\bwhen\s+did\b",
+    r"\bhow\s+many\b",
+    r"\bhow\s+much\s+(does|is|does\s+it\s+cost)\b",
+    r"\bwhat'?s\s+the\s+weather\b",
+    r"\blatest\s+(news|score|update)\b",
+    r"\bwhat\s+time\b",
+    r"\bwhat\s+date\b",
+    r"\bprice\s+of\b",
+    r"\bsteps\s+to\b",
+    r"\btutorial\b",
+)
+
+
+def is_deep_conversation(query: str) -> bool:
+    """True when the query is an open-ended intellectual question — the
+    kind of conversation the user wants the 8B thinking partner for.
+    Greetings, how-tos, and factual lookups are never deep."""
+    low = (query or "").strip().lower()
+    if not low or len(low) < 12:
+        return False
+    if is_casual_greeting(low):
+        return False
+    if any(re.search(pat, low) for pat in _DEEP_EXCLUSION_PATTERNS):
+        return False
+    return any(re.search(pat, low) for pat in DEEP_CONVERSATION_PATTERNS)
 
 
 class IntentRouter:
@@ -108,11 +249,25 @@ class IntentRouter:
         else:
             modality = ModalityType.TEXT
 
+        # Casual greetings always take the casual path, even when they
+        # contain "how"/"why" (which the length heuristic below excludes
+        # from TRIVIAL). "how was your day" must never land on the
+        # general-reasoning branch that picks dolphin3.
+        is_casual = modality == ModalityType.TEXT and is_casual_greeting(clean)
+
+        # Deep intellectual questions (philosophy, ideas, opinions,
+        # what-ifs) take the thinking-partner path: the 8B model with
+        # the deep-conversation prompt. Never a greeting, never a
+        # how-to, never a factual lookup.
+        is_deep = modality == ModalityType.TEXT and not is_casual and is_deep_conversation(clean)
+
         # Complexity detection
         words = clean.split()
         is_long = len(words) > 50
         has_multi_step = any(m in low for m in ("step 1", "first,", "then,", "compare and contrast", "detailed breakdown"))
-        if (modality == ModalityType.CODE and (len(clean) > 200 or "refactor" in low)) or has_multi_step or (is_long and modality == ModalityType.DOCUMENT):
+        if is_casual:
+            complexity = TaskComplexity.TRIVIAL
+        elif (modality == ModalityType.CODE and (len(clean) > 200 or "refactor" in low)) or has_multi_step or (is_long and modality == ModalityType.DOCUMENT):
             complexity = TaskComplexity.COMPLEX
         elif len(words) <= 7 and modality == ModalityType.TEXT and not any(k in low for k in ("why", "explain", "how")):
             complexity = TaskComplexity.TRIVIAL
@@ -123,6 +278,8 @@ class IntentRouter:
         return {
             "modality": modality,
             "complexity": complexity,
+            "casual": is_casual,
+            "deep": is_deep,
             "loaded_models": loaded_models,
             "prefer_resident": len(loaded_models) > 0
         }
@@ -157,13 +314,51 @@ class IntentRouter:
             candidates = ["qwen2.5-coder:7b", "codegemma:7b", "qwen2.5-coder", "qwen2.5:7b", "mistral:7b"]
         elif modality == ModalityType.DOCUMENT:
             candidates = ["phi4-mini", "qwen2.5:7b", "llama3.2:3b", "mistral:7b"]
+        elif signals.get("deep"):
+            # Deep intellectual conversation: the 8B thinking partner
+            # ONLY. The fast 3B is too small to hold a real intellectual
+            # conversation, so it sits last here — and the resident
+            # shortcut in step 1 is skipped for deep turns, so a
+            # resident 3B can never steal a deep question from an
+            # installed 8B. Quality wins over a one-time model load.
+            candidates = list(DEEP_CHAT_MODELS)
+        elif signals.get("casual"):
+            # Greeting / casual check-in: the 8B chat model leads
+            # (Dec 16, 2026). The fast 3B proved too weak for casual
+            # chat — it echoed the system-prompt rules verbatim, said
+            # "I don't know" to a plain "hey", and recited its identity
+            # instead of answering "tell me something new". llama3.1:8b
+            # is a far better instruction follower; llama3.2:3b is the
+            # fallback when 8B is not installed. dolphin3 is deliberately
+            # excluded — it answers greetings with third-person meta
+            # essays instead of answering.
+            candidates = ["llama3.1:8b", "llama3.2:3b", "phi4-mini", "gemma3:4b"]
         elif complexity == TaskComplexity.TRIVIAL:
-            candidates = ["llama3.2:3b", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
+            # Quick chat: the 8B chat model leads (Dec 16, 2026) — same
+            # reason as the casual branch. A code model must never be
+            # picked for plain conversation. llama3.2:3b is the fallback
+            # when 8B is not installed; dolphin3 stays only as a late
+            # fallback for non-greeting trivial questions — greetings
+            # never reach it (see the casual branch).
+            candidates = ["llama3.1:8b", "llama3.2:3b", "dolphin3", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
         else:
-            candidates = ["qwen2.5:7b", "phi4-mini", "llama3.2:3b", "mistral:7b"]
+            # Open-ended general chat / reasoning: the uncensored model
+            # leads, like the Telegram bot — straight answers, no
+            # refusals, grounded in web search when the question is
+            # factual (see _handle_grounded_research_query). The
+            # first-person and honesty rules still apply to dolphin3
+            # (appended last in the assembled prompt). Fast 3B and 8B
+            # chat models are the fallbacks when dolphin3 is not
+            # installed. Casual questions never reach this branch — the
+            # greeting classifier sends them to the fast casual branch.
+            candidates = ["dolphin3", "llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "phi4-mini", "mistral:7b"]
 
-        # 1. Prefer candidate already resident in VRAM
-        if signals.get("prefer_resident", False) and loaded_models:
+        # 1. Prefer candidate already resident in VRAM — except on deep,
+        # casual, and trivial turns, where quality wins: the resident
+        # shortcut is skipped so a resident 3B can never steal a chat
+        # question from an installed 8B (the 8B loads once and then holds
+        # the thread). Same rule as deep turns, extended to chat.
+        if signals.get("prefer_resident", False) and loaded_models and not signals.get("deep") and not signals.get("casual") and complexity != TaskComplexity.TRIVIAL:
             for cand in candidates:
                 for loaded in loaded_models:
                     if cand in loaded and any(cand in inst for inst in installed_models):
@@ -221,17 +416,33 @@ class IntentRouter:
         elif modality == ModalityType.DOCUMENT:
             candidates = ["phi4-mini", "qwen2.5:7b", "llama3.2:3b", "mistral:7b"]
             primary_intent = "document processing"
+        elif signals.get("deep"):
+            # Deep intellectual conversation: the 8B thinking partner
+            # only (see select_model_with_signals for why).
+            candidates = list(DEEP_CHAT_MODELS)
+            primary_intent = "deep conversation"
+        elif signals.get("casual"):
+            # Greeting / casual check-in: the 8B chat model leads
+            # (Dec 16, 2026) — the fast 3B proved too weak for casual
+            # chat (see select_model_with_signals for why). No dolphin3.
+            candidates = ["llama3.1:8b", "llama3.2:3b", "phi4-mini", "gemma3:4b"]
+            primary_intent = "casual chat"
         elif complexity == TaskComplexity.TRIVIAL:
-            candidates = ["llama3.2:3b", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
+            # Quick chat: the 8B chat model leads (see
+            # select_model_with_signals).
+            candidates = ["llama3.1:8b", "llama3.2:3b", "dolphin3", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
             primary_intent = "fast response"
         else:
-            candidates = ["qwen2.5:7b", "phi4-mini", "llama3.2:3b", "mistral:7b"]
+            # Open-ended general chat / reasoning: the uncensored model
+            # leads (see select_model_with_signals for why).
+            candidates = ["dolphin3", "llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "phi4-mini", "mistral:7b"]
             primary_intent = "general reasoning"
 
         preferred_cand = candidates[0] if candidates else default_model
 
-        # 1. Prefer candidate already resident in VRAM
-        if signals.get("prefer_resident", False) and loaded_models:
+        # 1. Prefer candidate already resident in VRAM — except on deep,
+        # casual, and trivial turns (see select_model_with_signals).
+        if signals.get("prefer_resident", False) and loaded_models and not signals.get("deep") and not signals.get("casual") and complexity != TaskComplexity.TRIVIAL:
             for cand in candidates:
                 for loaded in loaded_models:
                     if cand in loaded and any(cand in inst for inst in installed_models):
@@ -492,6 +703,12 @@ class IntentRouter:
         if low.startswith("voice ") or low in ("voice list", "list voices", "show voices", "supported voices"):
             return True
         if re.search(r'\b(?:change|switch|set)\s+(?:tts\s+)?voice\b', low):
+            return True
+
+        # Bare config assignments typed as chat (e.g. "auto_play_tts=true") must
+        # never reach the LLM — a code model will hallucinate a video context
+        # around them. Treat them as TTS config commands.
+        if re.match(r'^(auto_play_tts|auto_tts|tts)\s*=\s*(true|false|on|off|1|0)$', low):
             return True
 
         # System Prompt & Memory meta commands
@@ -872,6 +1089,47 @@ class IntentRouter:
                             break
 
             if target_model:
+                # Cloud Brain locks are NOT Ollama models (Dec 16, 2026):
+                # "cloud_brain:gemini" once flowed into the auto-pull
+                # below, so Ollama tried to download a model literally
+                # named "cloud_brain:gemini" and failed with a manifest
+                # error that was shown to the user. A cloud target only
+                # ever routes to the cloud brain connector — it must
+                # never reach local model handling or a pull.
+                _tl = target_model.lower()
+                _provider_aliases = {
+                    "gemini": "gemini", "chatgpt": "openai",
+                    "openai": "openai", "claude": "anthropic",
+                    "anthropic": "anthropic",
+                }
+                _cloud_provider = None
+                if _tl.startswith("cloud_brain:"):
+                    _cloud_provider = _tl.split(":", 1)[1].strip()
+                elif _tl in ("cloud_brain", "cloud brain", "cloudbrain", "cloud"):
+                    _cloud_provider = ""  # bare lock: configured default provider
+                elif _tl in _provider_aliases:
+                    _cloud_provider = _provider_aliases[_tl]
+                if _cloud_provider is not None:
+                    if _cloud_provider and _cloud_provider not in ("gemini", "openai", "anthropic"):
+                        return (f"'{target_model}' isn't a cloud provider I know — "
+                                "pick Gemini, ChatGPT or Claude, or a local model name.")
+                    self.agent.force_model = (
+                        f"cloud_brain:{_cloud_provider}" if _cloud_provider else "cloud_brain"
+                    )
+                    if hasattr(self.agent, "_enable_cloud_brain_for_lock"):
+                        self.agent._enable_cloud_brain_for_lock()
+                    self.agent._save_config()
+                    if hasattr(self.agent, "_cloud_target"):
+                        _prov, _mdl = self.agent._cloud_target()
+                    else:
+                        _prov, _mdl = (_cloud_provider or "gemini"), ""
+                    _disp = {"gemini": "Gemini", "openai": "ChatGPT",
+                             "anthropic": "Claude"}.get(_prov, "Gemini")
+                    return (f"Model locked to Cloud Brain ({_disp} {_mdl}). "
+                            f"Conversational questions go to {_disp} when online; "
+                            "tasks that need local tools stay local, and if the "
+                            "cloud brain is unavailable, the local model answers "
+                            "and says why.")
                 if target_model.lower() in ("auto", "router", "auto-router", "smart router"):
                     self.agent.force_model = None
                     self.agent._save_config()
@@ -886,7 +1144,7 @@ class IntentRouter:
                     self.agent._save_config()
                     resp = f"LUMIN model target locked to: {target_model}."
 
-                    if target_model not in local_mods:
+                    if target_model not in local_mods and not target_model.lower().startswith("cloud_brain"):
                         resp += f"\n[Ollama Auto-Pull] Target model '{target_model}' is not currently installed locally. Initiating background download..."
                         import threading
                         threading.Thread(target=self.agent.auto_pull_model, args=(target_model, False), daemon=True).start()
@@ -927,6 +1185,16 @@ class IntentRouter:
                 self.agent.local_tts.engine_type = target_engine
                 self.agent.local_tts.config = cfg
             return f"TTS synthesis engine updated to: {target_engine}."
+
+        # Bare config assignment typed as chat (e.g. "auto_play_tts=true"):
+        # apply it as a TTS setting instead of sending it to the LLM.
+        cfg_assign = re.match(r'^(auto_play_tts|auto_tts|tts)\s*=\s*(true|false|on|off|1|0)$', low)
+        if cfg_assign:
+            val = cfg_assign.group(2) in ("true", "on", "1")
+            self.agent.tts_enabled = val
+            self.agent.tts_mode = "full" if val else "off"
+            self.agent._save_config()
+            return f"TTS speech output turned {'ON' if val else 'OFF'} (auto_play_tts={'true' if val else 'false'})."
 
         if low in ("tts on", "enable tts", "turn on tts", "toggle tts") or low == "tts 1" or low == "tts true":
             self.agent.tts_enabled = True

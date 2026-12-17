@@ -265,30 +265,11 @@ export function renderModelSettingsSection(host: any): TemplateResult {
       </div>
     </div>
 
-    <!-- Section 2: LLM Command & Execution Pipeline -->
-    <div class="form-section" id="llm-pipeline-section">
-      <div class="form-section-header">
-        <h4 class="form-section-title">
-          <span class="section-icon">🛠️</span> LLM CLI Command & Execution Pipeline
-        </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Runtime Shell</span>
-      </div>
-
-      <div class="form-grid">
-        <div class="form-field">
-          <label for="llm-cmd-input">Local LLM Execution Template</label>
-          <span class="setting-desc">CLI invocation pattern used by the agent runtime. Use <code>{model}</code> and <code>{prompt}</code> placeholders.</span>
-          <input
-            id="llm-cmd-input"
-            type="text"
-            placeholder='ollama run {model} "{prompt}"'
-            .value=${host.llmCommandTemplate || 'ollama run {model} "{prompt}"'}
-            @input=${(e: Event) => {
-              host.llmCommandTemplate = (e.target as HTMLInputElement).value;
-            }} />
-        </div>
-      </div>
-    </div>
+    <!-- Section 2 (removed Dec 16, 2026): the "LLM CLI Command &
+         Execution Pipeline" template field was dead — nothing in the
+         runtime ever read it (models run through the Ollama API, not
+         a shell template), and it did not persist. A settings audit
+         removed the control rather than leave a lying setting. -->
 
     <!-- Section 3: User Identity & Profile -->
     <div class="form-section" id="user-profile-section">

@@ -61,6 +61,7 @@ jobs:
       - name: Execute Python Unit Test Suite & System Eval Harness
         run: |
           set -e
-          python -m unittest discover -s tests -v
+          pip install pytest
+          python -m pytest tests -v
           python tests/eval/run_eval.py
 

@@ -2,8 +2,8 @@
 Unit tests for production-ready audio and lyrics transcription in LUMIN.
 
 Tests verify:
-1. Stronger local Whisper fallback: medium -> small -> base for both openai-whisper and faster-whisper.
-2. Model object caching in _whisper_models and _faster_whisper_models.
+1. Stronger local Whisper fallback: medium -> small -> base via faster-whisper (the single maintained STT engine).
+2. Model object caching in _faster_whisper_models.
 3. Anti-hallucination decode parameters (condition_on_previous_text=False, temperature=0.0, no_speech_threshold=0.6, fp16 safety).
 4. Honest structured reporting when no reliable speech or lyrics are detected (no hallucinations).
 5. Video audio extraction and transcription during parse_video with speech/lyrics queries or include_audio=True.
@@ -42,63 +42,65 @@ class TestAudioLyricsTranscription(unittest.TestCase):
         mock_torch.__name__ = "torch"
         return mock_torch
 
-    def test_openai_whisper_model_fallback_and_caching(self):
-        """Verifies openai-whisper tries base -> small and caches loaded models."""
+    def test_faster_whisper_model_fallback_and_caching(self):
+        """Verifies faster-whisper tries base -> small and caches loaded models."""
         audio_path = os.path.join(self.workspace_dir, "song.mp3")
         with open(audio_path, "wb") as f:
             f.write(b"fake mp3 audio data")
 
-        mock_whisper_module = MagicMock()
-        mock_model_base = MagicMock()
-        mock_model_base.transcribe.return_value = {
-            "text": "Never gonna give you up never gonna let you down"
-        }
-        mock_whisper_module.load_model.return_value = mock_model_base
+        mock_fw_module = MagicMock()
+        mock_fw_instance = MagicMock()
+        mock_seg = MagicMock()
+        mock_seg.text = "Never gonna give you up never gonna let you down"
+        mock_fw_instance.transcribe.return_value = ([mock_seg], MagicMock())
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
 
-        with patch.dict(sys.modules, {"whisper": mock_whisper_module, "faster_whisper": None, "torch": self._get_mock_torch()}):
+        with patch.dict(sys.modules, {"faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}):
             full_content, summary = self.pipeline.parse_audio(audio_path)
 
-            mock_whisper_module.load_model.assert_called_with("base")
-            mock_model_base.transcribe.assert_called_once()
-            call_kwargs = mock_model_base.transcribe.call_args[1]
+            mock_fw_module.WhisperModel.assert_called_with("base", device="cpu", compute_type="int8")
+            mock_fw_instance.transcribe.assert_called_once()
+            call_kwargs = mock_fw_instance.transcribe.call_args[1]
             self.assertEqual(call_kwargs.get("temperature"), 0.0)
             self.assertEqual(call_kwargs.get("beam_size"), 1)
             self.assertEqual(call_kwargs.get("condition_on_previous_text"), False)
             self.assertEqual(call_kwargs.get("no_speech_threshold"), 0.6)
             self.assertIn("Never gonna give you up", full_content)
-            self.assertIn("OpenAI Whisper base", full_content)
-            self.assertIn("base", self.pipeline._whisper_models)
+            self.assertIn("Faster-Whisper base", full_content)
+            self.assertIn("base", self.pipeline._faster_whisper_models)
 
-            # Second call should reuse cached model without calling load_model again
-            mock_whisper_module.load_model.reset_mock()
+            # Second call should reuse cached model without calling WhisperModel again
+            mock_fw_module.WhisperModel.reset_mock()
             full_content_2, _ = self.pipeline.parse_audio(audio_path)
-            mock_whisper_module.load_model.assert_not_called()
+            mock_fw_module.WhisperModel.assert_not_called()
             self.assertIn("Never gonna give you up", full_content_2)
 
-    def test_openai_whisper_medium_failure_falls_back_to_small(self):
+    def test_faster_whisper_base_failure_falls_back_to_small(self):
         """Verifies that if base model fails, it falls back to small."""
         audio_path = os.path.join(self.workspace_dir, "speech.wav")
         with open(audio_path, "wb") as f:
             f.write(b"fake wav data")
 
-        mock_whisper_module = MagicMock()
-        mock_model_small = MagicMock()
-        mock_model_small.transcribe.return_value = {"text": "Testing speech fallback to small"}
+        mock_fw_module = MagicMock()
+        mock_fw_small = MagicMock()
+        mock_seg = MagicMock()
+        mock_seg.text = "Testing speech fallback to small"
+        mock_fw_small.transcribe.return_value = ([mock_seg], MagicMock())
 
-        def load_side_effect(name, **kwargs):
+        def model_side_effect(name, **kwargs):
             if name == "base":
                 raise RuntimeError("Out of memory loading base")
             elif name == "small":
-                return mock_model_small
+                return mock_fw_small
             raise RuntimeError("Unknown model")
 
-        mock_whisper_module.load_model.side_effect = load_side_effect
+        mock_fw_module.WhisperModel.side_effect = model_side_effect
 
-        with patch.dict(sys.modules, {"whisper": mock_whisper_module, "faster_whisper": None, "torch": self._get_mock_torch()}):
+        with patch.dict(sys.modules, {"faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}):
             full_content, _ = self.pipeline.parse_audio(audio_path)
             self.assertIn("Testing speech fallback to small", full_content)
-            self.assertIn("OpenAI Whisper small", full_content)
-            self.assertIn("small", self.pipeline._whisper_models)
+            self.assertIn("Faster-Whisper small", full_content)
+            self.assertIn("small", self.pipeline._faster_whisper_models)
 
     def test_faster_whisper_fallback_and_decode_settings(self):
         """Verifies faster-whisper fallback hierarchy and anti-hallucination parameters."""
@@ -115,8 +117,8 @@ class TestAudioLyricsTranscription(unittest.TestCase):
         mock_fw_instance.transcribe.return_value = ([mock_seg1, mock_seg2], MagicMock())
         mock_fw_module.WhisperModel.return_value = mock_fw_instance
 
-        # Simulate openai-whisper unavailable so it reaches faster-whisper
-        with patch.dict(sys.modules, {"whisper": None, "faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}):
+        # Single STT engine is faster-whisper; no openai-whisper fallback.
+        with patch.dict(sys.modules, {"faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}):
             full_content, summary = self.pipeline.parse_audio(audio_path)
 
             mock_fw_module.WhisperModel.assert_called_with("base", device="cpu", compute_type="int8")
@@ -136,13 +138,13 @@ class TestAudioLyricsTranscription(unittest.TestCase):
         with open(audio_path, "wb") as f:
             f.write(b"fake instrumental mp3")
 
-        mock_whisper_module = MagicMock()
-        mock_model = MagicMock()
-        # Returns empty or whitespace transcription
-        mock_model.transcribe.return_value = {"text": "   "}
-        mock_whisper_module.load_model.return_value = mock_model
+        mock_fw_module = MagicMock()
+        mock_fw_instance = MagicMock()
+        # Returns no segments (empty transcription)
+        mock_fw_instance.transcribe.return_value = ([], MagicMock())
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
 
-        with patch.dict(sys.modules, {"whisper": mock_whisper_module, "faster_whisper": None, "torch": self._get_mock_torch()}):
+        with patch.dict(sys.modules, {"faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}):
             full_content, summary = self.pipeline.parse_audio(audio_path)
             self.assertIn("No reliable speech or lyrics could be transcribed from this audio.", full_content)
             self.assertIn("Possible reasons: instrumental mix, heavy effects", full_content)
@@ -191,7 +193,7 @@ class TestAudioLyricsTranscription(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_agent_video_audio_followup_routes_and_extracts_audio(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies that follow-up queries like 'what did they say in the video' extract and include audio transcript."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.upload_pipeline = self.pipeline
         sample_video_path = os.path.join(self.workspace_dir, "presentation.mp4")
         with open(sample_video_path, "wb") as f:
@@ -261,12 +263,14 @@ class TestAudioLyricsTranscription(unittest.TestCase):
         with open(audio_path, "wb") as f:
             f.write(b"aac audio bytes")
 
-        mock_whisper_module = MagicMock()
-        mock_model = MagicMock()
-        mock_model.transcribe.return_value = {"text": "Normalized AAC audio transcription"}
-        mock_whisper_module.load_model.return_value = mock_model
+        mock_fw_module = MagicMock()
+        mock_fw_instance = MagicMock()
+        mock_seg = MagicMock()
+        mock_seg.text = "Normalized AAC audio transcription"
+        mock_fw_instance.transcribe.return_value = ([mock_seg], MagicMock())
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
 
-        with patch.dict(sys.modules, {"whisper": mock_whisper_module, "faster_whisper": None, "torch": self._get_mock_torch()}), \
+        with patch.dict(sys.modules, {"faster_whisper": mock_fw_module, "torch": self._get_mock_torch()}), \
              patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=("/usr/bin/ffmpeg", None)), \
              patch("subprocess.run") as mock_subproc:
 
@@ -293,7 +297,7 @@ class TestAudioLyricsTranscription(unittest.TestCase):
         with open(audio_path, "wb") as f:
             f.write(b"opus bytes")
 
-        with patch.dict(sys.modules, {"whisper": None, "faster_whisper": None, "torch": self._get_mock_torch()}), \
+        with patch.dict(sys.modules, {"faster_whisper": None, "torch": self._get_mock_torch()}), \
              patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=(None, None)):
 
             full_content, summary = self.pipeline.parse_audio(audio_path)

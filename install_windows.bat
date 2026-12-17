@@ -186,6 +186,22 @@ if errorlevel 1 (
     echo      Python dependencies verified successfully.
 )
 
+REM PyAudio is REQUIRED for microphone input. Without it STT reports DEGRADED
+REM and voice input / Whisper Mode listening are disabled, so verify it
+REM explicitly (requirements.txt now includes it) and retry once if needed.
+"%VENV_PY%" -c "import pyaudio" >nul 2>&1
+if errorlevel 1 (
+    echo      PyAudio not found — retrying install for microphone support...
+    "%VENV_PY%" -m pip install PyAudio >>"%LOG_FILE%" 2>&1
+)
+"%VENV_PY%" -c "import pyaudio" >nul 2>&1
+if errorlevel 1 (
+    echo      [WARNING] PyAudio is missing: microphone input and Whisper Mode listening are disabled.
+    echo      Fix: run "%VENV_PY% -m pip install PyAudio" and re-run this installer.
+) else (
+    echo      PyAudio verified — microphone input enabled.
+)
+
 REM ===== Step 3: Node.js & Web UI Dependencies =====
 echo [3/5] Checking Node.js and Web UI runtime...
 set "NODE_EXE="

@@ -2,6 +2,8 @@
 
 This document provides an overview of LUMIN's multi-layered system design, hybrid routing engine, memory architecture, and tool execution layer.
 
+> **Connecting things to Lumin** — the MCP client/server, the connector plugin system, and the external API are documented in [CONNECTORS.md](../CONNECTORS.md).
+
 ---
 
 ## 🏗️ High-Level System Architecture

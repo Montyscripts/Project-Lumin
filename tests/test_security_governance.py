@@ -6,7 +6,9 @@ Covers:
 """
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -118,7 +120,13 @@ class TestPathDenylist(unittest.TestCase):
 class TestDestructiveSystemRefusal(unittest.TestCase):
     def setUp(self):
         from core.agent import Agent
-        self.agent = Agent()
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_powershell_recursive_delete_windows_refused(self):
         """Refuses requests for PowerShell one-liners that recursively delete C:\\Windows."""

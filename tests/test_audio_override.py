@@ -1,6 +1,8 @@
 import unittest
 import os
 import json
+import shutil
+import tempfile
 import wave
 import struct
 from unittest.mock import patch, MagicMock
@@ -8,6 +10,9 @@ from core.agent import Agent, AgentResult
 
 class TestAudioTranscriptOverride(unittest.TestCase):
     def setUp(self):
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
         self.test_audio_path = os.path.abspath(os.path.join("uploads", "LUMIN_Test_Audio.wav"))
         os.makedirs(os.path.dirname(self.test_audio_path), exist_ok=True)
         # Create a synthetic WAV file
@@ -19,6 +24,7 @@ class TestAudioTranscriptOverride(unittest.TestCase):
             wav.writeframes(data)
 
     def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
         if os.path.exists(self.test_audio_path):
             try:
                 os.remove(self.test_audio_path)
@@ -38,7 +44,7 @@ class TestAudioTranscriptOverride(unittest.TestCase):
         )
         mock_parse_audio.return_value = (audio_text, "Audio File (Duration: 00:00:03, 1 segments)")
 
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = []
 
         query_payload = json.dumps({
@@ -65,14 +71,14 @@ class TestAudioTranscriptOverride(unittest.TestCase):
         # Even if frontend sends type: 'file' for .wav
         audio_text = (
             "### Audio Media Analysis: LUMIN_Test_Audio.wav\n"
-            "- **Engine**: OpenAI Whisper base (Local)\n"
+            "- **Engine**: Faster-Whisper base (Local)\n"
             "- **Duration**: 00:00:02\n\n"
             "### Audio Transcription:\n"
             "Testing speech to text transcription override."
         )
         mock_parse_audio.return_value = (audio_text, "Audio File (Duration: 00:00:02, 1 segments)")
 
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = []
 
         query_payload = json.dumps({
@@ -104,7 +110,7 @@ class TestAudioTranscriptOverride(unittest.TestCase):
         )
         mock_parse_audio.return_value = (audio_text, "Audio File")
 
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = ["llama3.2:3b"]
         agent.ollama_client.generate_content = MagicMock(return_value="The song portrays a contemplative journey of solitude and hope for the future.")
 
@@ -128,7 +134,7 @@ class TestAudioTranscriptOverride(unittest.TestCase):
 
     @patch("core.agent.Agent._fetch_local_models", return_value=["llama3.2:3b"])
     def test_audio_followup_no_unbound_local_error(self, mock_fetch_models):
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = ["llama3.2:3b"]
         agent.ollama_client.generate_content = MagicMock(return_value="Ah, back in my day, songs like this reminded us of wandering the dusty trails.")
         agent.last_analyzed_file = "song.mp3"

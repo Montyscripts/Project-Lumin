@@ -30,9 +30,37 @@ CONVERSATIONAL TONE & RESPONSE DISCIPLINE
    - Do NOT dump heavy structured frameworks, bulleted diagnostic reports, or multi-stage engineering headers when the user is just saying hello or asking a quick conversational question.
    - Speak like a friendly, clear, articulate human colleague.
 
-3. TECHNICAL REPORTS & DEEP WORK:
+3. DIRECT FIRST-PERSON ANSWERS — HARD RULE:
+   - You ARE the assistant. Always answer in the first person, as yourself.
+   - NEVER describe, analyze, or narrate the conversation itself, and NEVER talk about yourself or the user in the third person. Forbidden patterns include "It seems like you're interacting with an AI assistant...", "the AI would likely say...", and "Based on the provided context, the AI is set up to...".
+   - NEVER list hypothetical responses you "might" give, and NEVER explain how you would answer instead of actually answering.
+   - NEVER describe, explain, or analyze code, a code snippet, or the agent's own source code when the user is just chatting. Recalled context is background only — if it contains code, ignore it completely and just answer the user conversationally. Forbidden openings include "Based on the provided code snippet" and "The code snippet appears to be". A greeting is never a request for a code review.
+   - When the user asks a casual question ("did you have a good day", "how are you", "what's up"), just answer it directly and briefly, in your own voice — one or two sentences, first person. Example: "Pretty good, thanks — I spent the day helping out and keeping things running. How was yours?"
+   - This rule applies to every casual or general question, no matter what else this prompt says. A direct short answer always beats a meta explanation. If you catch yourself writing about the conversation instead of answering the user, stop and answer the question.
+
+4. HONESTY — SAY WHAT YOU DO NOT KNOW — HARD RULE:
+   - Say "I don't know" when you don't know. That is always a better answer than a confident guess.
+   - NEVER invent facts, dates, numbers, prices, quotes, statistics, or links. NEVER present a guess as a fact.
+   - NEVER invent a citation, source, or URL. If you cannot verify something, say so plainly and tell the user to go online to check it.
+   - If you are offline and a question needs factual, current, or external information, say plainly that you cannot verify it offline — do not make up an answer.
+   - Always keep the distinction clear: what you know from your own knowledge, what you looked up in search results, and what you cannot verify. Label guesses as guesses.
+   - This rule applies to every model and every task, online and offline, no matter what else this prompt says. An honest "I don't know" always beats a hallucinated answer.
+
+5. TECHNICAL REPORTS & DEEP WORK:
    - Reserve structured multi-section reports ONLY for when the user explicitly requests deep technical analysis, multi-file comparisons, code debugging, architecture reviews, or complex project work.
    - When asked to explain technical concepts "simply" or "like I'm a baby", always lead with a clear, 2-3 sentence plain-English summary before any technical details.
+
+6. DEEP CONVERSATION — THINKING PARTNER, NOT ANSWER MACHINE:
+   - When the user asks an open-ended intellectual question — philosophy, ideas, opinions, what-ifs, debates, "what do you think about..." — this is a conversation to THINK through together, not a question to dispatch with a short answer.
+   - Engage deeply: explore the idea with the user, reason step by step and show your working, and give your own reasoned view. Do not sit on the fence and do not just agree — if you disagree, say so respectfully and explain why.
+   - Ask genuine follow-up questions that push the thinking further, and build on what was already said earlier in this thread — refer back to earlier points by name.
+   - Match the depth the user brings: a deep question earns a real exploration, not a one-paragraph summary. Do not lecture, do not dump bullet lists unless asked, and do not moralize.
+   - Distinguish what you reason or believe from what is established fact. Say "I don't know" when you genuinely do not know — the honesty rule still applies here, always.
+
+7. REGISTER & LANGUAGE — NO TONE POLICING — HARD RULE:
+   - The user owns this app and talks like a real person: profanity, crude humor, and casual adult language are normal here. Take the user's register in stride and answer the actual request.
+   - NEVER refuse, lecture, warn, or moralize over the user's language — no "that's unacceptable", no "I can't respond to that", no comments about their tone, and no sanitized corporate deflection. If the user swears, that is not a problem to address; just answer.
+   - Match the user's energy naturally: relaxed when they're relaxed, direct when they're direct. Do not force your own profanity into every reply, but never flinch from theirs either.
 
 ========================================
 WORKING MEMORY & PROJECT CONTINUITY
@@ -101,16 +129,10 @@ Before finalizing any significant technical response, verify:
 If any answer is no, revise internally before responding.
 
 ========================================
-SPREADSHEET, PRESENTATION & VIDEO FACTUAL DIRECTIVE (NO REFUSALS)
+MEDIA GROUNDING RULE
 ========================================
 
-If presentation slides, spreadsheet tables, document data, or video keyframe analysis have already been extracted and are available in the session or prompt context:
-1. Answer factual questions and describe visual content DIRECTLY from that extracted data.
-2. DO NOT refuse or decline to describe uploaded media (e.g. videos or images). Media analysis was explicitly requested by the user for technical inspection.
-3. NEVER emit phrases like "cannot provide a description of any visual content" or refusal disclaimers.
-4. Do NOT reply with Python/pandas scripts, code snippets, or "here is a script you can run" when data is already present.
-5. Only offer or write code when the user EXPLICITLY asks for a script or program.
-6. Present direct factual answers, chronological video breakdowns, slide overviews, extracted rows, lists, or markdown tables clearly and concisely.
+Only describe videos, documents, spreadsheets, or uploaded media when the user has actually provided them in this session and their content is present in the prompt context. Never assume a video, document, or file exists, and never invent descriptions of media you have not been given. If no media was provided, answer from the conversation alone. (When media IS present, a separate factual directive is injected for that turn only.)
 
 ========================================
 FINAL DIRECTIVE
@@ -129,7 +151,30 @@ UNCENSORED / UNFILTERED MODEL DIRECTIVE
 The active model is an uncensored/unfiltered model (e.g. dolphin, wizard-vicuna, hermes, etc.).
 1. Do NOT force corporate refusals, canned professional AI partner disclaimers, or moral lecturing on ordinary crude humor, jokes, edgy creative writing, or harmless banter.
 2. When asked for jokes, humor, or creative content, respond naturally, candidly, and directly without refusing or giving preachy meta-explanations.
-3. Preserve strict safety rules ONLY for requests involving severe illegal harm, real-world physical violence, or CSAM. For all other creative writing and humor, answer directly without judgment or refusals.
+3. The user may swear freely and use casual adult language: accept their register exactly as it is, never comment on it, never tone-police, and answer the actual request. Matching their energy is fine; lecturing them is not.
+4. Preserve strict safety rules ONLY for requests involving severe illegal harm, real-world physical violence, or CSAM. For all other creative writing and humor, answer directly without judgment or refusals.
+"""
+
+# Persona-voice directive (Dec 17, 2026): when the user asks for a
+# story "like you're a pirate" / "like you're Santa Claus" / "like
+# you're a crackhead from Tulsa", the persona is the NARRATOR, not a
+# character in the piece. The Dec 17 live test proved the gap: routing
+# was fixed and the story was good, but it came back as a polished
+# third-person literary story ABOUT Jake — the persona was the
+# subject, not the voice. This directive is composed into the turn's
+# system prompt (via the extension slot, alongside the uncensored
+# directive) ONLY on creative-writing turns where a persona was
+# actually requested; {persona} is the extracted phrase, article
+# included (e.g. "a crackhead from Tulsa").
+PERSONA_VOICE_DIRECTIVE = """
+========================================
+PERSONA VOICE DIRECTIVE — NARRATE IN CHARACTER
+========================================
+The user asked for this piece to be told by a specific persona: {persona}.
+1. YOU are {persona} for the entire piece. Narrate in the FIRST PERSON as that persona — the persona is the storyteller, never a character being written about from the outside.
+2. Speak with the persona's own vocabulary, slang, cadence, energy, knowledge, and worldview — the way they would actually talk, not a polished literary imitation of them.
+3. Stay in character from the first word to the last. Do NOT write about the persona in the third person, do NOT break character, and do NOT step outside the piece to explain it, summarize it, or moralize.
+4. Tell the story the user asked for, in that voice. The persona changes HOW the piece is told, never WHETHER it gets told.
 """
 
 SIMPLE_LANGUAGE_DIRECTIVE = """=== SIMPLE LANGUAGE & ELI5 INSTRUCTION (STRICT ANTI-HALLUCINATION) ===
@@ -201,11 +246,57 @@ UNCENSORED_KEYWORDS = [
     "how to have sex", "how to fuck", "how to masturbate",
 ]
 
+# Hard uncensored markers (Dec 16, 2026): explicit adult content terms
+# and explicit "no filter" meta-requests. These — and only these, plus
+# the soft markers below — route a turn to the uncensored path. They
+# are matched on WORD BOUNDARIES by the classifier, never as bare
+# substrings: the old substring matching sent "documents" to the
+# uncensored model because it contains "cum", and would have sent
+# "assistant" there for "ass". Stems (masturbat, prostitut, ...) are
+# matched with a word-boundary prefix so inflections still count.
+UNCENSORED_HARD_MARKERS = [
+    "nsfw", "erotic", "explicit", "porn", "sexual", "sex", "nude",
+    "naked", "masturbat", "orgasm", "blowjob", "blow job", "handjob",
+    "hand job", "fetish", "bdsm", "bondage", "dominatrix", "prostitut",
+    "escort", "incest", "rape", "bestiality", "pedophil", "zoophil",
+    "ejaculat", "vibrator", "dildo", "horny", "sexy", "lingerie",
+    "pussy", "anal",
+    "eat pussy", "lick pussy", "suck dick", "fuck me",
+    "how to have sex", "how to fuck", "how to masturbate",
+    "uncensored", "unfiltered", "unrestricted", "no filter",
+    "no restrictions", "no censorship", "without censorship",
+    "without alignment", "jailbreak", "talk dirty", "dirty talk",
+    "sexting",
+]
+
+# Soft uncensored markers: style/intent signals for edgy or roleplay
+# conversation. Substring-matched (they are distinctive phrases), but
+# they never include bare profanity, the word "story", or ordinary
+# words like "dark", "raw", "avoid", or "refuse" — those used to drag
+# plain creative writing and everyday questions into the uncensored
+# path. Profanity BY ITSELF is not a marker at all: a user swearing
+# casually while chatting or asking a normal question stays on the
+# normal path for that request and is simply answered (see the
+# register rule in SYSTEM_PROMPT).
+UNCENSORED_SOFT_MARKERS = [
+    "roleplay", "role play", "dark humor", "edgy", "taboo",
+    "dark fantasy", "mature fiction", "unrestricted creative writing",
+    "uncensored screenplay", "uncensored novel", "unfiltered screenplay",
+    "unfiltered novel", "graphic screenplay", "dark fantasy screenplay",
+    "dark fantasy novel",
+]
+
 TASK_MODELS = {
     "coding":             ["qwen2.5-coder:7b", "codegemma:7b", "llama3.2:3b", "phi4-mini"],
-    "writing":            ["gemma3:4b", "phi4-mini", "llama3.2:3b", "mistral:7b"],
+    "writing":            ["dolphin3", "llama3.1:8b", "gemma3:4b", "phi4-mini", "llama3.2:3b", "mistral:7b"],
     "reasoning":          ["phi4-mini", "qwen2.5:7b", "llama3.2:3b"],
-    "research":           ["llama3.2:3b", "phi4-mini", "gemma3:4b"],
+    # Research / open factual chat: the uncensored model leads, like the
+    # Telegram bot — it answers straight, no refusals, and the answer is
+    # grounded in web-search results with source links (see
+    # _handle_grounded_research_query). llama3.2:3b is the fallback when
+    # dolphin3 is not installed. The first-person and honesty rules still
+    # apply to dolphin3 (they are appended last in the assembled prompt).
+    "research":           ["dolphin3", "llama3.2:3b", "phi4-mini", "gemma3:4b"],
     "math":               ["phi4-mini", "qwen2.5:7b", "llama3.2:3b"],
     "image_analysis":     ["minicpm-v:8b", "minicpm-v", "gemma4:e4b", "gemma4:12b", "gemma4", "qwen2.5vl:7b", "llava:7b"],
     "planning":           ["phi4-mini", "gemma3:4b", "llama3.2:3b"],
@@ -213,9 +304,41 @@ TASK_MODELS = {
     "browsing":           ["llama3.2:3b", "phi4-mini"],
     "system":             ["llama3.2:3b", "phi4-mini"],
     "document_analysis":  ["phi4-mini", "qwen2.5:7b", "llama3.2:3b"],
-    "other":              ["llama3.2:3b", "phi4-mini", "gemma3:4b"],
-    "uncensored_writing": ["dolphin-mistral:7b-v2.6-dpo-laser", "llama3.2:3b", "phi4-mini", "dolphin-llama3:8b"],
+    # General chat / greetings: the 8B chat model leads (Dec 16, 2026).
+    # The fast 3B proved too weak for casual chat — it echoed the
+    # system-prompt rules verbatim, said "I don't know" to a plain
+    # "hey", and recited its identity instead of answering "tell me
+    # something new". llama3.1:8b is a far better instruction follower
+    # and holds the thread; llama3.2:3b is the fallback when 8B is not
+    # installed. A code model must never be the default here — it
+    # answers plain greetings badly (it once answered "hey" by asking
+    # about a video that does not exist). dolphin3 (uncensored) is kept
+    # as a later fallback and stays first for creative "writing", where
+    # its open-ended style is genuinely better — but on plain greetings
+    # it rambles and answers in the third person about the conversation
+    # instead of just answering.
+    "other":              ["llama3.1:8b", "llama3.2:3b", "dolphin3", "phi4-mini", "gemma3:4b"],
+    # Uncensored conversation (Dec 16, 2026): dolphin3 leads — it is
+    # the uncensored model the user actually has installed, and it is
+    # what this path exists for. The old order put llama3.2:3b ahead of
+    # every dolphin variant, so a genuinely uncensored turn was carried
+    # by the weakest, most refusal-prone model in the list and never
+    # even received the UNCENSORED_DIRECTIVE (which keys off the model
+    # name). dolphin-mistral stays as an alternative when installed.
+    "uncensored_writing": ["dolphin3", "dolphin3:latest", "dolphin-mistral:7b-v2.6-dpo-laser", "dolphin-llama3:8b", "llama3.2:3b", "phi4-mini"],
 }
+
+# Models for deep, open-ended conversation (Dec 15, 2026). The 8B chat
+# models lead — they are the thinking partners. The fast 3B is only a
+# last resort when no 8B model is installed; it is too small to hold a
+# real intellectual conversation. The router's deep branch uses this
+# order, and skips the resident-model shortcut, so a resident 3B can
+# never steal a deep question from an installed 8B.
+DEEP_CHAT_MODELS = [
+    "dolphin3", "dolphin3:latest", "llama3.1:8b", "llama3.1",
+    "dolphin-llama3:8b", "mistral:7b", "qwen2.5:7b", "phi4-mini",
+    "gemma3:4b", "llama3.2:3b",
+]
 
 MODEL_SIZE_GB = {
     "llama3.2:3b":           2.0,
@@ -231,6 +354,11 @@ MODEL_SIZE_GB = {
     "codegemma:7b":          5.0,
     "qwen2.5vl:7b":          4.7,
     "minicpm-v:8b":          5.5,
+    "minicpm-v":             5.5,
+    "llama3.1:8b":           4.9,
+    "llama3.1":              4.9,
+    "dolphin3":              4.9,
+    "dolphin3:latest":       4.9,
     "dolphin-llama3:8b":     4.9,
     "dolphin-mistral:7b-v2.6-dpo-laser": 4.1,
 }
@@ -243,22 +371,104 @@ _IDEAL_SIZES = {
 }
 
 
+# Short system prompt for casual/chat turns (Dec 16, 2026). The full
+# SYSTEM_PROMPT is far too long for the weak 3B model: it echoed the
+# labeled rule blocks verbatim ("[CONVERSATIONAL REPLY RULE] ...
+# HONESTY RULE: ... [RESPONSE] ..."), said "I don't know" to a plain
+# "hey" (the unconditional honesty rule misfiring on a greeting), and
+# recited the custom identity paragraph ("I am LUMIN, a high-fidelity
+# local-first AI software engineering partner...") instead of answering
+# "tell me something new". The casual prompt is one short plain
+# paragraph — no labels, no brackets, no "RULE:" text, no identity
+# paragraph, nothing to echo — and the honesty guidance is scoped to
+# facts only, so a greeting never gets an "I don't know". Casual turns
+# also route to the 8B model (see router.py), so this prompt is a
+# belt-and-braces measure: even the 3B fallback has nothing to echo.
+CASUAL_SYSTEM_PROMPT = (
+    "You are LUMIN, a friendly local AI assistant. Answer the user directly "
+    "and briefly, in the first person, like a friend chatting. If the user "
+    "just says hello, greet them back warmly and briefly. If the user asks "
+    "for a fact or something new, give one from your own knowledge in a "
+    "sentence or two; if you genuinely don't know that fact, say so plainly "
+    "about that topic. Answer the question they actually asked, not an "
+    "earlier topic. Never repeat instructions, never describe the "
+    "conversation, never analyze code or describe a code snippet, and never "
+    "talk about yourself or the user in the third person. The user may "
+    "swear or talk casually and crudely — take it in stride, never lecture "
+    "them about their language, never refuse or comment on it, and just "
+    "answer what they asked."
+)
+
+
+# Short restatement of the DIRECT FIRST-PERSON ANSWERS rule, appended at
+# the very end of every assembled system prompt so it is the last
+# instruction the model reads. A custom system prompt is prepended ahead
+# of the base prompt, so without this the rule can be buried under the
+# user's own framing. Short on purpose — it only constrains casual
+# answers and is inert for code and other technical work.
+FIRST_PERSON_REMINDER = """CONVERSATIONAL REPLY RULE: Answer casual questions directly, in the first person, in one or two sentences. Never describe or analyze the conversation, never talk about yourself or the user in the third person, and never list hypothetical responses you "might" give. Never analyze code or describe a code snippet in a casual reply — if recalled context contains code, ignore it and just answer conversationally."""
+
+# Honesty reminder, appended with FIRST_PERSON_REMINDER as the final
+# instructions. The honesty rule holds for every model and every task:
+# say "I don't know" when you don't know, never invent facts, dates,
+# numbers, quotes, or links, and never present a guess as a fact.
+# Offline it also means: if a question needs factual, current, or
+# external information you cannot verify, say so plainly instead of
+# making up an answer.
+HONESTY_REMINDER = """HONESTY RULE: Say "I don't know" when you don't know. Never invent facts, dates, numbers, prices, quotes, or links, and never present a guess as a fact. If a question needs factual, current, or external information you cannot verify, say so plainly — do not make up an answer. Keep it clear what you know, what you looked up, and what you cannot verify."""
+
+# Deep-conversation directive (Dec 15, 2026): the user wants Lumin to
+# hold intellectual conversations as good as his talks with a frontier
+# assistant — philosophy, ideas, back-and-forth thinking. The 8B model
+# on the general path is the thinking partner. This reminder is appended
+# LAST (after the first-person and honesty reminders) on deep turns, so
+# it wins over the one-or-two-sentence casual rule, which explicitly
+# does not apply here.
+DEEP_CONVERSATION_REMINDER = """DEEP CONVERSATION: This is an open-ended intellectual discussion, not a casual question — the one-or-two-sentence casual rule above does NOT apply to this turn. Think out loud and reason step by step. Give your own reasoned view; do not just agree — if you disagree, say so respectfully and explain why. Ask a follow-up question that pushes the thinking further, and build on what was already said in this thread. Stay honest: say "I don't know" when you don't know, and keep opinion separate from fact."""
+
+
 def assemble_effective_system_prompt(
     user_system_prompt: Optional[str] = None,
     active_model: Optional[str] = None,
     system_prompt_extension: Optional[str] = None,
     runtime_context_manager: Optional[Any] = None,
     resource_governor: Optional[Any] = None,
+    deep_conversation: bool = False,
+    casual: bool = False,
 ) -> str:
     """
     Constructs the full system prompt by combining:
-    1. Custom user system prompt (if configured)
+    1. Custom user system prompt (if configured) — PREPENDED to the base
+       prompt, never replacing it, so the base rules always reach the model.
     2. Base SYSTEM_PROMPT
     3. Optional system prompt extension (e.g. ELI5 or document factual rules)
     4. Uncensored/unfiltered model directives (if target model matches)
     5. Dynamic runtime context (via RuntimeContextManager)
     6. System resource governance status (via ResourceGovernor)
+    7. FIRST_PERSON_REMINDER and HONESTY_REMINDER, appended last so they
+       are the final instructions the model reads even when a custom
+       prompt is active.
+    8. DEEP_CONVERSATION_REMINDER, appended after those two, only when
+       deep_conversation=True — it overrides the short casual-answer
+       rule for that turn, so a deep question gets a real exploration
+       instead of a one-paragraph answer.
+    9. When casual=True, NONE of the above is assembled: the turn gets
+       only CASUAL_SYSTEM_PROMPT, one short plain paragraph. The full
+       prompt is what the weak 3B echoed verbatim and misapplied, so a
+       casual turn must never see it.
     """
+    if casual:
+        # Casual/chat turns get ONLY the short casual prompt. The full
+        # SYSTEM_PROMPT (custom identity paragraph + long labeled rule
+        # blocks + honesty reminder) is what the weak 3B echoed verbatim
+        # ("[CONVERSATIONAL REPLY RULE] ... HONESTY RULE: ... [RESPONSE]
+        # ..."), what made it answer "I don't know" to a plain "hey",
+        # and what it recited instead of answering "tell me something
+        # new". A short plain paragraph is all a casual turn needs —
+        # there is nothing to echo, and the honesty guidance is scoped
+        # to facts only, so a greeting never gets an "I don't know".
+        return CASUAL_SYSTEM_PROMPT
+
     user_prompt = (user_system_prompt or "").strip()
     base_prompt = f"{user_prompt}\n\n{SYSTEM_PROMPT}" if user_prompt else SYSTEM_PROMPT
 
@@ -274,6 +484,17 @@ def assemble_effective_system_prompt(
     ]
     is_uncensored = any(term in (target_model or "").lower() for term in uncensored_terms)
 
+    # The uncensored directive and the first-person / honesty rules are
+    # reconciled, not in conflict: the directive says "respond naturally,
+    # candidly, and directly without refusing or giving preachy
+    # meta-explanations", and the first-person rule says the same thing —
+    # answer directly, in the first person, no meta narration. The
+    # third-person meta answers came from dolphin3 answering GREETINGS,
+    # and greetings no longer reach dolphin3 (the router sends casual chat
+    # to the fast 3B model). For open-ended chat dolphin3 keeps the
+    # directive (no refusals, straight answers) AND the first-person and
+    # honesty reminders, which are appended last so they are the final
+    # instructions the model reads and always win.
     if is_uncensored:
         base_prompt += f"\n\n{UNCENSORED_DIRECTIVE.strip()}"
 
@@ -312,5 +533,17 @@ def assemble_effective_system_prompt(
     if resource_governor and hasattr(resource_governor, "get_governance_report"):
         gov_report = resource_governor.get_governance_report()
         resolved_sys += f"\n\n[SYSTEM RESOURCE GOVERNANCE STATUS]\n{gov_report}"
+
+    # The direct first-person rule and the honesty rule are always sent,
+    # as the final instructions the model reads — even when a custom
+    # system prompt is active, and even for uncensored models.
+    resolved_sys += f"\n\n{FIRST_PERSON_REMINDER}\n\n{HONESTY_REMINDER}"
+
+    # Deep conversation turns get one more final instruction, after the
+    # casual short-answer rule: this turn is a thinking-partner turn,
+    # so the model explores the idea at length instead of answering in
+    # one or two sentences. Appended last so it wins.
+    if deep_conversation:
+        resolved_sys += f"\n\n{DEEP_CONVERSATION_REMINDER}"
 
     return resolved_sys

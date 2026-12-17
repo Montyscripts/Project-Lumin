@@ -60,6 +60,9 @@ Source: "..\index.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\metadata.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\agent_config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\CONNECTORS.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\connectors.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\external_mcp_servers.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}\installer"; Flags: ignoreversion
@@ -69,6 +72,7 @@ Source: "..\src\*"; DestDir: "{app}\src"; Flags: ignoreversion recursesubdirs cr
 Source: "..\core\*"; DestDir: "{app}\core"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\llm\*"; DestDir: "{app}\llm"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
+Source: "..\connectors\*"; DestDir: "{app}\connectors"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\memory\*"; DestDir: "{app}\memory"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\audio\*"; DestDir: "{app}\audio"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\lumin_context\*"; DestDir: "{app}\lumin_context"; Flags: ignoreversion recursesubdirs createallsubdirs

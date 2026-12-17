@@ -49,8 +49,37 @@ import { renderModelSettingsSection } from './components/settings/model-settings
 import { renderInterfaceSettingsSection } from './components/settings/interface-settings-section';
 import { renderAdvancedSettingsSection } from './components/settings/advanced-settings-section';
 import { renderContextSkillsSettingsSection } from './components/settings/context-skills-settings-section';
+import { renderCloudBrainSettingsSection } from './components/settings/cloud-brain-settings-section';
+import { VoiceCallMachine, CALL_SILENCE_MS, CALL_UNMUTE_SETTLE_MS } from './services/voice-call-machine';
+import { PARTICLES_ON_BY_DEFAULT, type VisualizerQualityMode } from './quality-tiers';
+import { renderThreadsSettingsSection } from './components/settings/threads-settings-section';
+import {
+  listThreads,
+  getThread,
+  createThread,
+  openThread,
+  deleteThread,
+  deleteThreadMessage,
+  pinThreadMessage,
+} from './services/threads-manager';
 import { contextManager } from './services/context-manager';
 import { skillsManager, LuminSkill } from './services/skills-manager';
+
+// Cloud Brain locks (Dec 16, 2026): a force_model value of
+// "cloud_brain" or "cloud_brain:<provider>" is not an Ollama model —
+// map it to the name the user should see, or null for local models.
+function cloudLockDisplay(model: string): { name: string; platform: string } | null {
+  const m = (model || '').toLowerCase().trim();
+  if (m === 'cloud_brain:openai') return { name: 'Cloud Brain (ChatGPT)', platform: 'Cloud · OpenAI' };
+  if (m === 'cloud_brain:anthropic') return { name: 'Cloud Brain (Claude)', platform: 'Cloud · Anthropic' };
+  if (m === 'cloud_brain:gemini') return { name: 'Cloud Brain (Gemini)', platform: 'Cloud · Google' };
+  if (m === 'cloud_brain') return { name: 'Cloud Brain (Gemini)', platform: 'Cloud · Google' };
+  return null;
+}
+
+// Local-only: the server binds loopback (127.0.0.1) and nothing else.
+// Remote access was removed Dec 16, 2026 — no token auth in the UI,
+// no unlock prompt, no share link. The web UI runs on this machine only.
 
 
 
@@ -97,6 +126,15 @@ export class GdmLiveAudio extends LitElement {
     const saved = localStorage.getItem('project_lumin_active_tab');
     return (saved === 'agent' || saved === 'settings') ? saved : 'voice';
   })();
+  // Tab keep-alive (Dec 16, 2026): a tab's surface is mounted the
+  // first time it is shown and then NEVER unmounted — switching tabs
+  // only hides/shows it with CSS. Unmounting on every switch was the
+  // tab-switch glitch: the surfaces rebuilt from scratch (entry
+  // animation replayed, chat/terminal scroll positions lost), and in
+  // the Agent tab's minimal/hidden visualizer modes the 3D
+  // visualizer itself was destroyed and fully reinitialized on the
+  // way back to the Voice tab (orb reset, flicker, white flash).
+  private visitedTabs = new Set<string>([this.currentTab]);
   @state() private isVisualizerPipMinimized = localStorage.getItem('project_lumin_pip_minimized') === 'true';
   @state() private agentVisMode: 'compact' | 'minimal' | 'hidden' = (localStorage.getItem('project_lumin_agent_vis_mode') as any) || 'compact';
   @state() private agentPipCorner: 'top-right' | 'top-left' = (localStorage.getItem('project_lumin_agent_pip_corner') as any) || 'top-right';
@@ -123,6 +161,67 @@ export class GdmLiveAudio extends LitElement {
   @state() private isDraggingAgentPip = false;
   private hasAgentPipDragged = false;
   @state() isRecording = false;
+  // Chat mic-button dictation (Dec 16, 2026): tap the mic next to the
+  // send button to dictate into the input box. Uses the browser Web
+  // Speech API when the browser has it; on browsers without it (Safari,
+  // Firefox, older phones) it records with MediaRecorder and transcribes
+  // on the server (POST /api/stt, local faster-whisper). The text lands
+  // in the input for the user to edit and send — it is never auto-sent.
+  // This is separate from the always-on voice session (double-tap).
+  @state() private dictationActive = false;
+  @state() private dictationStatus = '';
+  private dictationMediaRecorder: MediaRecorder | null = null;
+  private dictationStream: MediaStream | null = null;
+  private dictationChunks: Blob[] = [];
+  private dictationUseServerStt = false;
+  // Voice call mode on the Voice tab (Dec 16, 2026): tap the mic on the
+  // Voice tab to start a hands-free call with the visualizer — talk,
+  // the agent answers out loud through the configured TTS voice, cut
+  // it off with the Skip button, tap again to hang up. The call is
+  // half-duplex: while the agent speaks, the mic is fully closed so
+  // its own voice on room speakers can never loop back in as
+  // a user turn (see VoiceCallMachine). Turns go through the
+  // SAME pipeline as typed chat (handleSendMessage → WebSocket →
+  // active thread), so the model selector / cloud brain apply exactly
+  // as in chat and the whole conversation shows in tab 2. The pure
+  // turn-taking rules live in VoiceCallMachine; this controller owns
+  // the mic, recognition/recorder, timers and TTS hand-off. It is a
+  // separate path from chat dictation above, which is untouched.
+  @state() private voiceCallState: 'off' | 'listening' | 'thinking' | 'speaking' = 'off';
+  @state() private voiceCallStatus = '';
+  @state() private voiceCallHeard = '';
+  @state() private voiceCallTapToTalk = false;
+  @state() private callSegmentActive = false;
+  private voiceCallMachine = new VoiceCallMachine();
+  private callRecognition: any = null;
+  private callUseServerStt = false;
+  private callMediaRecorder: MediaRecorder | null = null;
+  private callStream: MediaStream | null = null;
+  private callChunks: Blob[] = [];
+  private callAnalyser: AnalyserNode | null = null;
+  private callAudioContext: AudioContext | null = null;
+  private callVadTimer: any = null;
+  private callMonitorTimer: any = null;
+  private callSilenceSince = 0;
+  private callSpeechSince = 0;
+  private callHistoryIndexAtSend = 0;
+  private callThinkingSince = 0;
+  private callSrErrorCount = 0;
+  private callSttFailCount = 0;
+  private callSpokeEntryIndex = -1;
+  private callStatusTimer: any = null;
+  private callDiscardRecording = false;
+  /**
+   * True while the agent is speaking (and during the stop/settle
+   * window that follows): the call's microphone is fully closed —
+   * recognition stopped, recorder stream torn down — so the agent's
+   * own voice on room speakers cannot be captured at all.
+   */
+  private callMicSuspended = false;
+  /** Pending mic reopen after speech fully stops (settle tail). */
+  private callStopSettleTimer: any = null;
+  /** A Skip click is being carried out: TTS stop not yet confirmed. */
+  private callSkipInFlight = false;
   @state() private taskProgress: TaskProgressInfo | null = null;
   @state() private isTerminalOpen = false;
   @state() private isTerminalEnabled = false;
@@ -214,14 +313,15 @@ export class GdmLiveAudio extends LitElement {
     }
   })();
   @state() private ttsMode: 'full' | 'short' | 'off' = (localStorage.getItem('project_lumin_tts_mode') as any) || 'full';
-  @state() private llmCommandTemplate = 'ollama run {model} "{prompt}"';
   @state() private isMcpEnabled = false;
   @state() private activeSettingsTab:
     | 'VOICE'
     | 'MODELS'
+    | 'CLOUD_BRAIN'
     | 'CONTEXT_SKILLS'
     | 'INTERFACE'
     | 'ADVANCED'
+    | 'THREADS'
     | 'GENERAL'
     | 'MCP'
     | 'POST_PROCESSING'
@@ -230,6 +330,24 @@ export class GdmLiveAudio extends LitElement {
     | 'ENVIRONMENT'
     | 'THEMES'
     | 'VOICE_COMMANDS' = 'VOICE';
+  // Cloud Brain (Dec 16, 2026): frontier cloud model for the hard
+  // questions when online. Config from GET /api/config (cloud_brain
+  // object), key status from GET /api/connectors (configured flag).
+  // The key itself is never rendered back.
+  @state() private cloudBrainConfig: any = null;
+  @state() private cloudBrainConfigured: boolean | null = null;
+  @state() private cloudBrainProviders: any = null;
+  @state() private cloudBrainLoading = false;
+  @state() private cloudBrainSaving = false;
+  @state() private cloudBrainKeyStatus = '';
+  // Threads (Dec 15, 2026): persistent conversation threads saved on
+  // disk in agent_memory.json. Two actions in the UI: delete (removes
+  // from disk for good) and keep (survives trimming/summarization).
+  @state() private threadsList: any = null;
+  @state() private threadsLoading = false;
+  @state() private openThread: any = null;
+  @state() private openThreadLoading = false;
+  @state() private activeThreadId: string | null = null;
   @state() activeContextSubTab: 'USER' | 'IDENTITY' | 'MEMORY' | 'RULES' = 'USER';
   @state() activeSkillCategoryFilter: string = 'ALL';
   @state() isCreatingCustomSkill: boolean = false;
@@ -258,6 +376,25 @@ export class GdmLiveAudio extends LitElement {
   @state() private particleSpeed = 1.0;
   @state() private particleShape = 'saturn';
   @state() private visualizerShape = 'sphere';
+  // Adaptive visualizer quality (Dec 16, 2026): 'auto' detects the
+  // hardware and follows live FPS; high/medium/low are manual
+  // overrides from Settings. Default is auto — most users never touch
+  // it. On capable hardware auto IS the full-quality experience.
+  @state() private visualizerQuality: VisualizerQualityMode = (() => {
+    const saved = localStorage.getItem('project_lumin_visualizer_quality');
+    return saved === 'high' || saved === 'medium' || saved === 'low' ? saved : 'auto';
+  })();
+
+  /** Settings → Interface: rendering quality override for the visualizer. */
+  public setVisualizerQuality(mode: string) {
+    const valid: VisualizerQualityMode =
+      mode === 'high' || mode === 'medium' || mode === 'low' ? mode : 'auto';
+    this.visualizerQuality = valid;
+    try {
+      localStorage.setItem('project_lumin_visualizer_quality', valid);
+    } catch (e) {}
+    this.requestUpdate();
+  }
   @state() private visualizerSize = 2.0;
   @state() private visualizerSpeed = 1.0;
   private initialParticleFormationScale = 1.0;
@@ -277,7 +414,26 @@ export class GdmLiveAudio extends LitElement {
   @state() private separateCustomColors = false;
   @state() private customMainColor = '#00aaff';
   @state() private customParticleColor = '#ff2a2a';
-  @state() private showParticles = true;
+  // Particle layer OFF by default on every quality tier (Caleb's
+  // call, Dec 16, 2026); Settings → Interface → "Visualizer
+  // particles" turns it on, and the saved choice is restored here.
+  @state() private showParticles = (() => {
+    const saved = localStorage.getItem('project_lumin_show_particles');
+    return saved !== null ? saved === 'true' : PARTICLES_ON_BY_DEFAULT;
+  })();
+  // User-saved visualizer presets (Settings → Interface → 3D →
+  // Signature Presets). Persisted like the other settings; each one
+  // snapshots the full appearance, particles on/off included.
+  @state() public customVisualizerPresets: Array<{id: string; name: string; settings: Record<string, any>}> = (() => {
+    try {
+      const raw = localStorage.getItem('project_lumin_custom_visualizer_presets');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  })();
+  @state() public customPresetNameInput = '';
   @state() private showMainVisualizer = true;
   @state() private globalScale = 1.0;
   @state() private enableMicrophone = false;
@@ -3064,6 +3220,30 @@ export class GdmLiveAudio extends LitElement {
       }
     }
 
+    /* Phones (Dec 16, 2026): 44px minimum touch targets so the mic,
+       attach and send buttons are easy to hit on a small screen, and
+       tighter input padding so the text box keeps its width. The
+       textarea keeps a 16px font size so iOS does not zoom in when
+       the user taps it. */
+    @media (max-width: 768px) {
+      .chat-input-area {
+        padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) 10px;
+      }
+      .input-wrapper button,
+      .chat-input-area .input-wrapper button {
+        width: 44px;
+        height: 44px;
+      }
+      .chat-input-area textarea {
+        font-size: 16px;
+        min-height: 44px;
+      }
+      .chat-cmd-chip {
+        padding: 8px 12px;
+        min-height: 36px;
+      }
+    }
+
     .camera-view, .screen-view {
       position: absolute;
       top: calc(30px + env(safe-area-inset-top));
@@ -4836,12 +5016,26 @@ export class GdmLiveAudio extends LitElement {
       z-index: 1;
     }
 
+    /* Tab keep-alive (Dec 16, 2026): each tab surface is mounted once
+       and then only hidden/shown. display:contents keeps the wrapper
+       layout-transparent so the absolutely-positioned surfaces lay out
+       exactly as they did unmounted-per-switch; [hidden] must win
+       over it, hence !important. No entry animation on the surfaces
+       themselves anymore — surfaceFadeIn replaying on every switch
+       was the visible flicker. */
+    .tab-keepalive {
+      display: contents;
+    }
+
+    .tab-keepalive[hidden] {
+      display: none !important;
+    }
+
     .voice-mode-overlay {
       position: absolute;
       inset: 0;
       pointer-events: none;
       z-index: 10;
-      animation: surfaceFadeIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
 
     @keyframes surfaceFadeIn {
@@ -4861,6 +5055,78 @@ export class GdmLiveAudio extends LitElement {
 
     .voice-mode-overlay .hud * {
       pointer-events: auto;
+    }
+
+    /* Voice call bar (Dec 16, 2026): sits bottom-center on the Voice
+       tab while a call is live — state line, what it heard, and the
+       hang-up control. Always readable, never error-red. */
+    .voice-call-bar {
+      position: absolute;
+      left: 50%;
+      bottom: 28px;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      max-width: min(92vw, 560px);
+      padding: 14px 20px;
+      border-radius: 16px;
+      background: rgba(8, 12, 20, 0.72);
+      border: 1px solid var(--glow-color-faded, rgba(0, 170, 255, 0.35));
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      pointer-events: auto;
+      text-align: center;
+    }
+
+    .voice-call-status {
+      color: #eaf6ff;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .voice-call-heard {
+      color: rgba(234, 246, 255, 0.75);
+      font-size: 13px;
+      font-style: italic;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .voice-call-actions {
+      display: flex;
+      gap: 10px;
+    }
+
+    .voice-call-end,
+    .voice-call-talk,
+    .voice-call-skip {
+      border: none;
+      border-radius: 999px;
+      padding: 8px 18px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .voice-call-end {
+      background: #d93025;
+      color: #fff;
+    }
+
+    .voice-call-talk,
+    .voice-call-skip {
+      background: var(--glow-color, #00aaff);
+      color: #04121f;
+    }
+
+    .hud-button.call-active {
+      background: rgba(217, 48, 37, 0.85) !important;
+      color: #fff !important;
     }
 
     /* Agent Mode: Adaptive 3D Sphere (Compact PIP / Micro-Orb Capsule / Hidden) */
@@ -5285,7 +5551,6 @@ export class GdmLiveAudio extends LitElement {
       background: radial-gradient(ellipse at 50% 0%, rgba(14, 24, 42, 0.55) 0%, rgba(8, 10, 15, 0.98) 100%);
       backdrop-filter: blur(8px);
       overflow: hidden;
-      animation: surfaceFadeIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
 
     .agent-workspace-surface.dock-bottom {
@@ -5410,7 +5675,6 @@ export class GdmLiveAudio extends LitElement {
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      animation: surfaceFadeIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
 
     .studio-preview-resizer {
@@ -5631,6 +5895,294 @@ export class GdmLiveAudio extends LitElement {
     });
   }
 
+  // Cloud Brain (Dec 16, 2026): load / save the cloud_brain settings
+  // and the Gemini API key. The key goes through POST
+  // /api/connectors/set-key and is never rendered back.
+  private async loadCloudBrainSettings() {
+    if (this.cloudBrainLoading) return;
+    this.cloudBrainLoading = true;
+    try {
+      const res = await fetch('/api/config');
+      if (res.ok) {
+        const data = await res.json();
+        const cb = (data.config && data.config.cloud_brain) || {};
+        this.cloudBrainConfig = {
+          enabled: !!cb.enabled,
+          provider: cb.provider || 'gemini',
+          model: cb.model || 'gemini-3.8-flash',
+          models: (cb.models && typeof cb.models === 'object') ? cb.models : {},
+        };
+      }
+    } catch {
+      // Offline / unreachable: the section shows its own fallback text.
+    }
+    try {
+      // Per-provider key state + models come from /api/models
+      // (cloudBrain.providers) — one entry per provider.
+      const res = await fetch('/api/models');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.cloudBrain && data.cloudBrain.providers) {
+          this.cloudBrainProviders = data.cloudBrain.providers;
+          const def = this.cloudBrainProviders[data.cloudBrain.provider || 'gemini'];
+          if (def) this.cloudBrainConfigured = !!def.configured;
+        }
+      }
+    } catch {
+      // Offline / unreachable: leave as unknown.
+    }
+    if (this.cloudBrainConfigured === null) {
+      try {
+        const res = await fetch('/api/connectors');
+        if (res.ok) {
+          const data = await res.json();
+          const entry = (data.connectors || []).find((c: any) => c.name === 'cloud_brain');
+          if (entry) this.cloudBrainConfigured = !!entry.configured;
+        }
+      } catch {
+        // Offline / unreachable: leave as unknown.
+      }
+    }
+    this.cloudBrainLoading = false;
+    this.requestUpdate();
+  }
+
+  public async saveCloudBrainConfig(patch: any) {
+    const current = this.cloudBrainConfig || { enabled: false, provider: 'gemini', model: 'gemini-3.8-flash' };
+    const merged = { ...current, ...patch };
+    this.cloudBrainConfig = merged;
+    this.requestUpdate();
+    try {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cloud_brain: merged }),
+      });
+    } catch (e) {
+      console.warn('Failed to sync cloud_brain to backend config:', e);
+    }
+  }
+
+  public async saveCloudBrainKey(key: string, provider: string = 'gemini') {
+    const clean = (key || '').trim();
+    if (!clean) return;
+    const label = provider === 'openai' ? 'ChatGPT' : provider === 'anthropic' ? 'Claude' : 'Gemini';
+    this.cloudBrainSaving = true;
+    this.cloudBrainKeyStatus = '';
+    this.requestUpdate();
+    try {
+      const res = await fetch('/api/connectors/set-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connector: 'cloud_brain', key: clean, provider }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (provider === ((this.cloudBrainConfig || {}).provider || 'gemini')) {
+          this.cloudBrainConfigured = true;
+        }
+        const providers = { ...(this.cloudBrainProviders || {}) };
+        providers[provider] = { ...(providers[provider] || {}), configured: true };
+        this.cloudBrainProviders = providers;
+        this.cloudBrainKeyStatus = `Saved — ${label} can now answer when you are online.`;
+      } else {
+        console.warn('Cloud brain key save failed:', data.error || data.message || 'unknown error');
+        this.cloudBrainKeyStatus = 'Could not save the key — check it was pasted in full and try again.';
+      }
+    } catch (e) {
+      this.cloudBrainKeyStatus = 'Could not reach the server — is Lumin running?';
+    } finally {
+      this.cloudBrainSaving = false;
+      this.requestUpdate();
+    }
+  }
+
+  // Threads (Dec 15, 2026): load / open / delete / keep via
+  // /api/threads. The Python agent picks up list changes on its next
+  // turn (it refreshes threads from disk), and opening a thread here
+  // makes it the active one the agent continues.
+  private async loadThreads() {
+    if (this.threadsLoading) return;
+    this.threadsLoading = true;
+    try {
+      const data = await listThreads();
+      this.threadsList = data.threads;
+      this.activeThreadId = data.active_thread_id;
+    } catch {
+      // Offline / unreachable: the section shows its own fallback text.
+    } finally {
+      this.threadsLoading = false;
+      this.requestUpdate();
+    }
+  }
+
+  private async refreshThreads() {
+    this.threadsList = null;
+    this.openThread = null;
+    await this.loadThreads();
+  }
+
+  // Chat history restore (Dec 16, 2026): threads are saved to disk by
+  // the agent (agent_memory.json), but the chat panel used to start
+  // empty on every page load — a refresh wiped the visible history
+  // even though nothing was lost. On load, fetch the ACTIVE thread's
+  // full history and render it, so the user picks up right where they
+  // left off. Switching threads loads that thread's history too.
+  private async restoreChatHistory(threadId?: string) {
+    try {
+      if (!this.threadsList) await this.loadThreads();
+      const id = threadId || this.activeThreadId;
+      if (!id) return;
+      const thread: any = await getThread(id);
+      const messages = (thread && thread.messages) || [];
+      const restored: TranscriptionEntry[] = messages
+        .filter((m: any) => m && typeof m.text === 'string' && (m.speaker === 'user' || m.speaker === 'ai'))
+        .map((m: any) => ({ speaker: m.speaker, text: m.text } as TranscriptionEntry));
+      this.mergeRestoredHistory(restored);
+    } catch {
+      // Server unreachable: the chat just starts empty, as before.
+    }
+  }
+
+  // Merge, never clobber: restored entries go BEFORE anything already
+  // in the panel (a turn typed while the fetch was in flight, a
+  // streaming reply). Entries are deduped against the panel tail —
+  // the disk copy can already include the just-finished turn, because
+  // the agent saves it synchronously at the end of the turn.
+  private mergeRestoredHistory(restored: TranscriptionEntry[]) {
+    if (!restored || restored.length === 0) return;
+    const current = this.transcriptionHistory || [];
+    let overlap = 0;
+    const maxOverlap = Math.min(restored.length, current.length);
+    for (let k = maxOverlap; k > 0; k--) {
+      let match = true;
+      for (let i = 0; i < k; i++) {
+        const a = restored[restored.length - k + i];
+        const b = current[i];
+        if (!a || !b || a.speaker !== b.speaker || (a.text || '') !== (b.text || '')) {
+          match = false;
+          break;
+        }
+      }
+      if (match) { overlap = k; break; }
+    }
+    const fresh = restored.slice(0, restored.length - overlap);
+    if (fresh.length === 0) return;
+    this.transcriptionHistory = [...fresh, ...current];
+    this.requestUpdate();
+    this.scrollChatToBottom();
+  }
+
+  private scrollChatToBottom() {
+    setTimeout(() => {
+      const panel = this.shadowRoot?.querySelector('.chat-panel');
+      if (!panel) return;
+      let scroller: HTMLElement = panel as HTMLElement;
+      panel.querySelectorAll('*').forEach((el) => {
+        const h = el as HTMLElement;
+        if (h.scrollHeight > h.clientHeight) scroller = h;
+      });
+      scroller.scrollTop = scroller.scrollHeight;
+    }, 60);
+  }
+
+  // After each completed turn, a chat command may have switched the
+  // active thread ("open thread 2", "new thread"). If the server's
+  // active thread no longer matches the one whose history is on
+  // screen, load the newly active thread's history.
+  private async syncThreadAfterTurn() {
+    try {
+      const data = await listThreads();
+      const serverActive = data.active_thread_id;
+      this.threadsList = data.threads;
+      if (serverActive && serverActive !== this.activeThreadId) {
+        this.activeThreadId = serverActive;
+        // Give the agent a beat to finish saving this turn to disk.
+        setTimeout(() => { void this.restoreChatHistory(serverActive); }, 600);
+      }
+    } catch {
+      // Offline / unreachable: nothing to sync.
+    }
+  }
+
+  private async openThreadById(id: string) {
+    if (this.openThreadLoading) return;
+    this.openThreadLoading = true;
+    try {
+      const thread = await openThread(id);
+      this.openThread = thread;
+      this.activeThreadId = thread.id;
+      await this.loadThreads();
+      // Show the opened thread's conversation in the chat panel.
+      this.transcriptionHistory = [];
+      await this.restoreChatHistory(thread.id);
+    } catch {
+      // The section keeps showing the list on failure.
+    } finally {
+      this.openThreadLoading = false;
+      this.requestUpdate();
+    }
+  }
+
+  private closeThreadView() {
+    this.openThread = null;
+    this.requestUpdate();
+  }
+
+  private async newThread() {
+    try {
+      const thread = await createThread();
+      this.openThread = thread;
+      this.activeThreadId = thread.id;
+      this.transcriptionHistory = [];
+      await this.loadThreads();
+    } catch {
+      // The section keeps showing the list on failure.
+    } finally {
+      this.requestUpdate();
+    }
+  }
+
+  private async deleteThreadById(id: string) {
+    try {
+      await deleteThread(id);
+      if (this.openThread?.id === id) this.openThread = null;
+      await this.loadThreads();
+    } catch {
+      // The section keeps showing the list on failure.
+    } finally {
+      this.requestUpdate();
+    }
+  }
+
+  private async deleteThreadMessage(messageId: string) {
+    if (!this.openThread) return;
+    try {
+      await deleteThreadMessage(this.openThread.id, messageId);
+      const thread = await getThread(this.openThread.id);
+      this.openThread = thread;
+      await this.loadThreads();
+    } catch {
+      // The section keeps showing the open thread on failure.
+    } finally {
+      this.requestUpdate();
+    }
+  }
+
+  private async toggleKeepMessage(messageId: string, pinned: boolean) {
+    if (!this.openThread) return;
+    try {
+      await pinThreadMessage(this.openThread.id, messageId, pinned);
+      const thread = await getThread(this.openThread.id);
+      this.openThread = thread;
+      await this.loadThreads();
+    } catch {
+      // The section keeps showing the open thread on failure.
+    } finally {
+      this.requestUpdate();
+    }
+  }
+
   private handleWindowClick = (e: MouseEvent) => {
     if (this.isRuntimeDrawerOpen) {
       const path = e.composedPath ? e.composedPath() : [];
@@ -5649,8 +6201,9 @@ export class GdmLiveAudio extends LitElement {
         const data = await res.json();
         if (data.activeModel) {
           const isAuto = data.isAutoRouting || data.activeModel === 'auto' || data.activeModel === 'Auto-Router' || data.activeModel === 'router';
-          this.activeModelName = isAuto ? 'Auto-Router' : data.activeModel;
-          this.activePlatform = isAuto ? 'Auto-Router' : (data.ollamaRunning ? 'Ollama' : 'Local');
+          const cloud = isAuto ? null : cloudLockDisplay(data.activeModel);
+          this.activeModelName = isAuto ? 'Auto-Router' : (cloud ? cloud.name : data.activeModel);
+          this.activePlatform = isAuto ? 'Auto-Router' : (cloud ? cloud.platform : (data.ollamaRunning ? 'Ollama' : 'Local'));
           localStorage.setItem('project_lumin_active_model', isAuto ? 'auto' : data.activeModel);
           this.requestUpdate();
         }
@@ -5817,13 +6370,17 @@ export class GdmLiveAudio extends LitElement {
         this.wsTerminal.close();
       } catch (e) {}
     }
+    // NOTE: never beacon /api/shutdown here. Browsers fire beforeunload
+    // on a plain page refresh too, and the old shutdown beacon killed the
+    // server before the reloaded page could reconnect its WebSocket.
+    // /api/client/disconnect only starts the 30s no-client grace period,
+    // which a reconnect cancels. A real shutdown is an explicit,
+    // user-confirmed action (forceStopServer, force=true).
     try {
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/client/disconnect');
-        navigator.sendBeacon('/api/shutdown');
       } else {
         fetch('/api/client/disconnect', { method: 'POST', keepalive: true }).catch(() => {});
-        fetch('/api/shutdown', { method: 'POST', keepalive: true }).catch(() => {});
       }
     } catch (e) {}
     this.cleanupAllResources();
@@ -5942,6 +6499,28 @@ export class GdmLiveAudio extends LitElement {
       this.chatInputText = `Execute system command: ${cleanCmd}`;
       this.handleSendMessage();
     }
+  }
+
+  /**
+   * Settings → Advanced toggles for agent-owned state. The agent owns
+   * dry-run and the MCP layer (meta commands "dryrun on/off",
+   * "mcp on/off"); these route the toggle through that same command
+   * path so the switch can never drift from the agent's real state —
+   * previously the toggles flipped local UI state only and the agent
+   * never heard about it (settings audit, Dec 16, 2026). The agent's
+   * replies are parsed back into the same state fields.
+   */
+  public setDryRunEnabled(on: boolean) {
+    this.dryRunEnabled = on;
+    this.quickExecuteMetaCommand(on ? 'dryrun on' : 'dryrun off');
+  }
+
+  public setMcpEnabled(on: boolean) {
+    this.isMcpEnabled = on;
+    try {
+      localStorage.setItem('project_lumin_mcp_enabled', String(on));
+    } catch (e) {}
+    this.quickExecuteMetaCommand(on ? 'mcp on' : 'mcp off');
   }
 
   private toggleAgentTerminalFeature(forceState?: boolean) {
@@ -6472,13 +7051,14 @@ export class GdmLiveAudio extends LitElement {
           this.wsTerminal.close();
         } catch (e) {}
       }
+      // NOTE: never beacon /api/shutdown here — it fires on a plain page
+      // refresh too and used to kill the server before the reloaded page
+      // could reconnect its WebSocket. See handleBeforeUnload.
       try {
         if (navigator.sendBeacon) {
           navigator.sendBeacon('/api/client/disconnect');
-          navigator.sendBeacon('/api/shutdown');
         } else {
           fetch('/api/client/disconnect', { method: 'POST', keepalive: true }).catch(() => {});
-          fetch('/api/shutdown', { method: 'POST', keepalive: true }).catch(() => {});
         }
       } catch (e) {}
     };
@@ -6486,6 +7066,10 @@ export class GdmLiveAudio extends LitElement {
     window.addEventListener('beforeunload', handleUnload);
     window.addEventListener('unload', handleUnload);
     window.addEventListener('pagehide', handleUnload);
+
+    // Restore the active thread's chat history so a refresh does not
+    // wipe the conversation (Dec 16, 2026).
+    void this.restoreChatHistory();
   }
 
   private wsTerminal: WebSocket | null = null;
@@ -6542,8 +7126,9 @@ export class GdmLiveAudio extends LitElement {
         const msg = JSON.parse(event.data);
         if (msg.type === 'model_changed') {
           const isAuto = Boolean(msg.isAutoRouting || msg.activeModel === 'auto' || msg.activeModel === 'Auto-Router' || msg.activeModel === 'router');
-          this.activeModelName = isAuto ? 'Auto-Router' : msg.activeModel;
-          this.activePlatform = isAuto ? 'Auto-Router' : 'Ollama';
+          const cloud = isAuto ? null : cloudLockDisplay(msg.activeModel || '');
+          this.activeModelName = isAuto ? 'Auto-Router' : (cloud ? cloud.name : msg.activeModel);
+          this.activePlatform = isAuto ? 'Auto-Router' : (cloud ? cloud.platform : 'Ollama');
           localStorage.setItem('project_lumin_active_model', isAuto ? 'auto' : msg.activeModel);
           this.requestUpdate();
         } else if (msg.type === 'status') {
@@ -6835,6 +7420,17 @@ export class GdmLiveAudio extends LitElement {
             this.requestUpdate();
           }
 
+          // Parse dry-run status the same way, so the Settings →
+          // Advanced toggle and the chat chip always show the
+          // agent's real dry-run state.
+          if (cleanData.includes('Dry-run execution simulation: ENABLED')) {
+            this.dryRunEnabled = true;
+            this.requestUpdate();
+          } else if (cleanData.includes('Dry-run execution simulation: DISABLED')) {
+            this.dryRunEnabled = false;
+            this.requestUpdate();
+          }
+
           // Parse LLM router model selection with reason
           const llmRouterMatch = cleanData.match(/>>> \[LLM ROUTER\]:\s*Selected model '([^']+)'\s*\(([^)]+)\)/i);
           if (llmRouterMatch && llmRouterMatch[1]) {
@@ -6869,13 +7465,17 @@ export class GdmLiveAudio extends LitElement {
                 .trim();
 
               if (responseText) {
-                const isMetaCommand = 
+                const isMetaCommand =
                   responseText.includes('[META]') ||
-                  responseText.toLowerCase().includes('lumin meta') || 
-                  responseText.toLowerCase().includes('command manager') || 
-                  responseText.toLowerCase().includes('command manger') || 
+                  responseText.toLowerCase().includes('lumin meta') ||
+                  responseText.toLowerCase().includes('command manager') ||
+                  responseText.toLowerCase().includes('command manger') ||
                   responseText.toLowerCase().includes('help / ?') ||
                   responseText.toLowerCase().includes('active locked model') ||
+                  // Model lock confirmations are status chatter: fine
+                  // to read in the chat, never spoken aloud.
+                  responseText.toLowerCase().includes('model target locked to') ||
+                  responseText.toLowerCase().includes('model locked to cloud brain') ||
                   responseText.toLowerCase().includes('supported voices');
 
                 const displayResponseText = responseText.replace('[META]', '').trim();
@@ -6908,6 +7508,7 @@ export class GdmLiveAudio extends LitElement {
                     responseTime: durationSeconds,
                   };
                   this.transcriptionHistory = [...this.transcriptionHistory, aiMessage];
+                  void this.syncThreadAfterTurn();
                   this.isGeneratingResponse = false;
                   soundFX.playMessageReceived();
                   
@@ -7220,10 +7821,12 @@ export class GdmLiveAudio extends LitElement {
         navigator.mediaDevices.removeEventListener('devicechange', this.handleDeviceChange);
       } catch (e) {}
     }
+    // NOTE: never beacon /api/shutdown here — the component unmounts on a
+    // plain page refresh too, and the old beacon killed the server before
+    // the reloaded page could reconnect its WebSocket.
     try {
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/client/disconnect');
-        navigator.sendBeacon('/api/shutdown');
       }
     } catch (e) {}
     this.cleanupAllResources();
@@ -7401,6 +8004,19 @@ export class GdmLiveAudio extends LitElement {
 
   protected updated(changedProperties: PropertyValues) {
     super.updated(changedProperties);
+    // Persist the particle-layer choice and the custom preset list
+    // the moment they change, whatever changed them (Settings
+    // toggle, a preset, a voice command) — both restore on restart.
+    if (changedProperties.has('showParticles')) {
+      try {
+        localStorage.setItem('project_lumin_show_particles', String(this.showParticles));
+      } catch (e) {}
+    }
+    if (changedProperties.has('customVisualizerPresets')) {
+      try {
+        localStorage.setItem('project_lumin_custom_visualizer_presets', JSON.stringify(this.customVisualizerPresets));
+      } catch (e) {}
+    }
     if (changedProperties.has('activeTheme') || changedProperties.has('customThemeColors') || changedProperties.has('customMainColor') || changedProperties.has('separateCustomColors')) {
       this.applyTheme(this.activeTheme);
     }
@@ -7517,6 +8133,10 @@ export class GdmLiveAudio extends LitElement {
     };
 
     this.recognition.onresult = async (event: any) => {
+      // Voice call in progress: the call has its own recognition
+      // instance and owns the microphone — the ambient listener must
+      // not also consume (or act on) speech.
+      if (this.voiceCallState !== 'off') return;
       let interimTranscript = '';
       let finalTranscript = '';
       for (let i = event.resultIndex; i < event.results.length; ++i) {
@@ -7532,6 +8152,21 @@ export class GdmLiveAudio extends LitElement {
       if (this.ttsPlaybackState === 'playing' || (Date.now() - this.lastTTSFinishedTime < 1500)) {
         if (finalTranscript.trim() || interimTranscript.trim()) {
           console.log('[Feedback Guard] Discarded transcription during/immediately after TTS playback:', finalTranscript || interimTranscript);
+        }
+        return;
+      }
+
+      // Chat mic-button dictation (Dec 16, 2026): while dictating, speech
+      // goes straight into the input box — no wake words, no auto-send.
+      // The user taps the mic again to stop, then edits and sends by hand.
+      if (this.dictationActive && !this.dictationUseServerStt) {
+        if (finalTranscript.trim()) {
+          this.chatInputText = (this.chatInputText ? this.chatInputText + ' ' : '') + finalTranscript.trim();
+          this.dictationStatus = 'Listening… tap the mic to stop';
+          this.requestUpdate();
+        } else if (interimTranscript.trim()) {
+          this.dictationStatus = `Heard: “${interimTranscript.trim()}”`;
+          this.requestUpdate();
         }
         return;
       }
@@ -7663,6 +8298,17 @@ export class GdmLiveAudio extends LitElement {
         if (event.error === 'not-allowed') {
           this.isRecognitionActive = false;
         }
+        // Dictation (Dec 16, 2026): say it plainly instead of silently
+        // doing nothing — that is why the mic button used to look dead.
+        if (this.dictationActive && !this.dictationUseServerStt) {
+          if (event.error === 'not-allowed') {
+            this.dictationError('Microphone blocked — allow microphone access in your browser settings and try again.');
+          } else if (event.error === 'network') {
+            this.dictationError('Speech recognition needs internet — check your connection and try again.');
+          } else if (event.error === 'audio-capture') {
+            this.dictationError('No microphone found on this device.');
+          }
+        }
         return;
       }
       // Only log critical errors that might need debugging
@@ -7677,7 +8323,7 @@ export class GdmLiveAudio extends LitElement {
       // Automatically restart to keep listening for wake/sleep words continuously
       setTimeout(() => {
         try {
-          if (this.recognition && !this.isReconnecting && !this.recognitionPausedByTTS) {
+          if (this.recognition && !this.isReconnecting && !this.recognitionPausedByTTS && this.voiceCallState === 'off') {
             this.recognition.start();
           }
         } catch (e) {
@@ -8091,10 +8737,835 @@ export class GdmLiveAudio extends LitElement {
     if (this.isRecording || this.micPausedByTTS) {
       soundFX.playVoiceStop();
       this.stopEverythingAndGoToIdle();
-    } else {
-      soundFX.playVoiceStart();
-      await this.startVoiceSession();
+      return;
     }
+    // Single tap is dictation now (Dec 16, 2026): tap to talk, tap again
+    // to stop, and the words land in the input box for the user to edit
+    // and send. Double-tap is still the continuous voice session.
+    if (this.dictationActive) {
+      soundFX.playVoiceStop();
+      await this.stopDictation();
+      return;
+    }
+    soundFX.playVoiceStart();
+    await this.startDictation();
+  }
+
+  /**
+   * Start chat dictation. Prefers the browser Web Speech API; on
+   * browsers without it (Safari, Firefox, older phones) falls back to
+   * recording here and transcribing on the server (/api/stt).
+   */
+  private async startDictation() {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (SR) {
+      this.dictationUseServerStt = false;
+      this.dictationActive = true;
+      this.dictationStatus = 'Listening… tap the mic to stop';
+      this.updateStatus('Listening… tap the mic to stop');
+      this.initSpeechRecognition();
+      this.requestUpdate();
+      return;
+    }
+    await this.startServerDictation();
+  }
+
+  /**
+   * Server-side dictation fallback: record with MediaRecorder and send
+   * the audio to POST /api/stt. Used when the browser has no Web Speech
+   * API at all — that is why the mic button used to do nothing on
+   * Safari and older phones.
+   */
+  private async startServerDictation() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      this.dictationError('This browser cannot record audio. Type your message instead.');
+      return;
+    }
+    try {
+      this.updateStatus('Requesting microphone…');
+      this.dictationStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err: any) {
+      const name = err?.name || '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        this.dictationError('Microphone blocked — allow microphone access in your browser settings and try again.');
+      } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        this.dictationError('No microphone found on this device.');
+      } else {
+        this.dictationError('Could not open the microphone. Try again.');
+      }
+      return;
+    }
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+    try {
+      this.dictationMediaRecorder = mimeType
+        ? new MediaRecorder(this.dictationStream, { mimeType })
+        : new MediaRecorder(this.dictationStream);
+    } catch {
+      this.dictationError('This browser cannot record audio. Type your message instead.');
+      return;
+    }
+    this.dictationChunks = [];
+    this.dictationMediaRecorder.ondataavailable = (e: BlobEvent) => {
+      if (e.data && e.data.size > 0) this.dictationChunks.push(e.data);
+    };
+    // Stopping the recorder fires onstop, which sends the audio off.
+    this.dictationMediaRecorder.onstop = () => {
+      void this.sendDictationAudio();
+    };
+    this.dictationMediaRecorder.start(250);
+    this.dictationUseServerStt = true;
+    this.dictationActive = true;
+    this.dictationStatus = 'Listening… tap the mic to stop';
+    this.updateStatus('Listening… tap the mic to stop');
+    this.requestUpdate();
+  }
+
+  /** Send the recorded dictation audio to the server and put the text in the input. */
+  private async sendDictationAudio() {
+    const stream = this.dictationStream;
+    this.dictationStream = null;
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    const chunks = this.dictationChunks;
+    this.dictationChunks = [];
+    if (!chunks.length) {
+      this.dictationActive = false;
+      this.dictationStatus = '';
+      this.updateStatus('');
+      this.requestUpdate();
+      return;
+    }
+    const blob = new Blob(chunks, { type: this.dictationMediaRecorder?.mimeType || 'audio/webm' });
+    this.dictationStatus = 'Transcribing…';
+    this.updateStatus('Transcribing…');
+    this.requestUpdate();
+    try {
+      const data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(new Error('Could not read the recording.'));
+        reader.readAsDataURL(blob);
+      });
+      const res = await fetch('/api/stt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data, mimeType: blob.type }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || `Speech service answered ${res.status}`);
+      }
+      const text = String(json.text || '').trim();
+      if (text) {
+        this.chatInputText = (this.chatInputText ? this.chatInputText + ' ' : '') + text;
+        this.dictationStatus = '';
+        this.updateStatus('');
+      } else {
+        this.dictationStatus = 'Did not catch that — try again.';
+        this.updateStatus('Did not catch that — try again.');
+      }
+    } catch (err: any) {
+      this.dictationError(err?.message || 'Transcription failed. Try again.');
+      return;
+    } finally {
+      this.dictationActive = false;
+      this.requestUpdate();
+    }
+  }
+
+  /** Stop dictation. For the server path this stops the recorder, whose onstop sends the audio. */
+  private async stopDictation() {
+    if (this.dictationUseServerStt) {
+      if (this.dictationMediaRecorder && this.dictationMediaRecorder.state !== 'inactive') {
+        this.dictationMediaRecorder.stop();
+      } else {
+        this.stopDictationStream();
+        this.dictationActive = false;
+        this.dictationStatus = '';
+        this.updateStatus('');
+        this.requestUpdate();
+      }
+      return;
+    }
+    this.dictationActive = false;
+    this.dictationStatus = '';
+    this.updateStatus('');
+    try {
+      this.recognition?.stop();
+    } catch {}
+    this.requestUpdate();
+  }
+
+  private stopDictationStream() {
+    if (this.dictationStream) {
+      this.dictationStream.getTracks().forEach((t) => t.stop());
+      this.dictationStream = null;
+    }
+    this.dictationMediaRecorder = null;
+  }
+
+  /** Plain-language dictation failure: show it in the status line, stop everything cleanly. */
+  private dictationError(msg: string) {
+    this.dictationActive = false;
+    this.dictationStatus = msg;
+    this.updateStatus(msg);
+    this.stopDictationStream();
+    this.requestUpdate();
+  }
+
+  // ── Voice call on the Voice tab ──────────────────────────────────
+  // Tap the Voice-tab mic to start, tap again (or End call) to hang
+  // up. While the call is live it owns the microphone: the ambient
+  // listener and chat dictation stand down (guards in
+  // initSpeechRecognition / stopTTS). The call is half-duplex with a
+  // CLOSED mic during speech: while the agent is talking, recognition
+  // is stopped and the recorder stream is torn down — no mic stream
+  // is open, no transcript is captured, checked, or queued, so the
+  // agent's own voice on room speakers physically cannot come back
+  // in. The ONLY way to cut an answer short is the Skip button (a
+  // click): it stops TTS completely, and the mic reopens only after
+  // playback has fully stopped plus a short settle tail for the room
+  // echo. A natural speech end reopens the mic the same way. Turns
+  // are sent with handleSendMessage, so they use the same WebSocket,
+  // thread, model selector and cloud brain as typed chat, and the
+  // whole conversation lands in the thread for tab 2. Failures
+  // surface as one short plain note in the call bar — never a raw
+  // error, never a frozen orb.
+
+  /** Mic button on the Voice tab: start or end the voice call. */
+  private async handleVoiceCallToggle(e?: Event) {
+    e?.preventDefault();
+    if (this.voiceCallState !== 'off') {
+      this.endVoiceCall('Call ended.');
+      return;
+    }
+    await this.startVoiceCall();
+  }
+
+  private callStateLabel(): string {
+    switch (this.voiceCallMachine.state) {
+      case 'listening':
+        return this.voiceCallTapToTalk ? 'Your turn — tap Talk, speak, tap Send' : 'Listening… just talk';
+      case 'thinking':
+        return 'Thinking…';
+      case 'speaking':
+        return 'Speaking… tap Skip to cut in';
+      default:
+        return '';
+    }
+  }
+
+  private syncCallUi() {
+    this.voiceCallState = this.voiceCallMachine.state;
+    this.voiceCallHeard = `${this.voiceCallMachine.turnText} ${this.voiceCallMachine.interimText}`.trim();
+    if (!this.callStatusTimer) this.voiceCallStatus = this.callStateLabel();
+    this.requestUpdate();
+  }
+
+  /** Show a short note in the call bar, then return to the state label. */
+  private flashCallStatus(msg: string) {
+    this.voiceCallStatus = msg;
+    if (this.callStatusTimer) clearTimeout(this.callStatusTimer);
+    this.callStatusTimer = setTimeout(() => {
+      this.callStatusTimer = null;
+      if (this.voiceCallMachine.state !== 'off') {
+        this.voiceCallStatus = this.callStateLabel();
+        this.requestUpdate();
+      }
+    }, 2600);
+    this.requestUpdate();
+  }
+
+  private async startVoiceCall() {
+    // Take over from every other voice path so only the call owns the mic.
+    if (this.dictationActive) await this.stopDictation();
+    if (this.isContinuousActive) this.exitContinuousMode();
+    this.stopTTS(true);
+    try { (this.recognition as any)?.abort?.(); } catch {}
+    try { this.recognition?.stop(); } catch {}
+
+    this.callSrErrorCount = 0;
+    this.callSttFailCount = 0;
+    this.callMicSuspended = false;
+    this.callSkipInFlight = false;
+    this.cancelSettle();
+    this.voiceCallTapToTalk = false;
+    this.callUseServerStt = false;
+    if (!this.voiceCallMachine.start(Date.now())) return;
+    soundFX.playVoiceStart();
+    this.syncCallUi();
+    this.startCallMonitor();
+
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (SR) {
+      this.startCallRecognition();
+    } else {
+      // No Web Speech API (Safari, Firefox): record and transcribe on
+      // the server, the same fallback chat dictation uses.
+      this.callUseServerStt = true;
+      await this.startCallRecorder();
+    }
+  }
+
+  private endVoiceCall(note?: string) {
+    const wasOn = this.voiceCallMachine.state !== 'off';
+    this.voiceCallMachine.end();
+    this.voiceCallState = 'off';
+    this.stopCallMonitor();
+    this.stopCallVad();
+    if (this.callStatusTimer) {
+      clearTimeout(this.callStatusTimer);
+      this.callStatusTimer = null;
+    }
+    try { (this.callRecognition as any)?.abort?.(); } catch {}
+    try { this.callRecognition?.stop(); } catch {}
+    this.callRecognition = null;
+    this.callDiscardRecording = true;
+    if (this.callMediaRecorder && this.callMediaRecorder.state !== 'inactive') {
+      try { this.callMediaRecorder.stop(); } catch {}
+    }
+    this.callMediaRecorder = null;
+    this.callSegmentActive = false;
+    this.callMicSuspended = false;
+    this.callSkipInFlight = false;
+    if (this.callStopSettleTimer) {
+      clearTimeout(this.callStopSettleTimer);
+      this.callStopSettleTimer = null;
+    }
+    if (this.callStream) {
+      this.callStream.getTracks().forEach((t) => t.stop());
+      this.callStream = null;
+    }
+    if (this.callAudioContext) {
+      this.callAudioContext.close().catch(() => {});
+      this.callAudioContext = null;
+    }
+    this.callAnalyser = null;
+    this.stopTTS(true);
+    try { window.speechSynthesis?.cancel(); } catch {}
+    this.voiceCallHeard = '';
+    this.voiceCallStatus = '';
+    if (wasOn) soundFX.playVoiceStop();
+    if (note) this.updateStatus(note);
+    // Hand the microphone back to the ambient listener.
+    this.initSpeechRecognition();
+    this.requestUpdate();
+  }
+
+  /** Browser SpeechRecognition path: continuous while listening; stopped outright while the agent speaks. */
+  private startCallRecognition() {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) {
+      this.callUseServerStt = true;
+      void this.startCallRecorder();
+      return;
+    }
+    try { this.callRecognition?.stop(); } catch {}
+    const rec = new SR();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    rec.onresult = (event: any) => {
+      if (this.voiceCallMachine.state === 'off') return;
+      // Mic closed while the agent speaks: recognition is stopped
+      // then, and any result that still slips through (a browser
+      // delivering a final chunk as it stops) is discarded unread —
+      // never checked, never queued, never a user turn.
+      if (this.callMicSuspended) return;
+      let finalText = '';
+      let interimText = '';
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        if (event.results[i].isFinal) finalText += event.results[i][0].transcript;
+        else interimText += event.results[i][0].transcript;
+      }
+      const now = Date.now();
+      if (this.voiceCallMachine.state === 'listening') {
+        if (finalText.trim()) this.voiceCallMachine.hearFinal(finalText, now);
+        if (interimText.trim()) this.voiceCallMachine.hearInterim(interimText, now);
+        this.syncCallUi();
+      }
+    };
+    rec.onerror = (event: any) => {
+      if (this.voiceCallMachine.state === 'off') return;
+      const err = event?.error || '';
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        this.endVoiceCall('Microphone blocked — allow microphone access in your browser settings and try again.');
+      } else if (err === 'network') {
+        // Browser speech service unreachable: quietly switch to the
+        // local server transcription instead of showing an error.
+        this.callSrErrorCount++;
+        if (this.callSrErrorCount >= 2 && !this.callUseServerStt) {
+          this.callUseServerStt = true;
+          try { rec.stop(); } catch {}
+          if (this.callRecognition === rec) this.callRecognition = null;
+          this.flashCallStatus('Using built-in transcription.');
+          void this.startCallRecorder();
+        }
+      }
+      // 'no-speech' and 'aborted' are normal in a call; onend restarts.
+    };
+    rec.onend = () => {
+      if (this.voiceCallMachine.state !== 'off' && !this.callUseServerStt && !this.callMicSuspended && this.callRecognition === rec) {
+        setTimeout(() => {
+          if (this.voiceCallMachine.state !== 'off' && !this.callMicSuspended && this.callRecognition === rec) {
+            try { rec.start(); } catch {}
+          }
+        }, 250);
+      }
+    };
+    this.callRecognition = rec;
+    try { rec.start(); } catch {}
+  }
+
+  /** Server STT path: MediaRecorder + a small VAD for endpointing. The recorder is torn down entirely while the agent speaks. */
+  private async startCallRecorder() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      this.endVoiceCall('This browser cannot record audio, so a voice call is not available here.');
+      return;
+    }
+    try {
+      // Echo/noise processing helps the listening state; the real
+      // loopback protection is structural: while the agent speaks
+      // this stream is torn down, so nothing can be heard at all.
+      this.callStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (err: any) {
+      const name = err?.name || '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        this.endVoiceCall('Microphone blocked — allow microphone access in your browser settings and try again.');
+      } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        this.endVoiceCall('No microphone found on this device.');
+      } else {
+        this.endVoiceCall('Could not open the microphone. Try again.');
+      }
+      return;
+    }
+    if (this.voiceCallMachine.state === 'off') {
+      this.callStream.getTracks().forEach((t) => t.stop());
+      this.callStream = null;
+      return;
+    }
+    try {
+      this.callAudioContext = new AudioContext();
+      const src = this.callAudioContext.createMediaStreamSource(this.callStream);
+      this.callAnalyser = this.callAudioContext.createAnalyser();
+      this.callAnalyser.fftSize = 512;
+      src.connect(this.callAnalyser);
+    } catch {
+      this.callAnalyser = null;
+    }
+    this.startCallRecordingSegment();
+    this.startCallVad();
+  }
+
+  private startCallRecordingSegment() {
+    if (!this.callStream || this.voiceCallMachine.state === 'off' || this.callMicSuspended) return;
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+    try {
+      this.callMediaRecorder = mimeType
+        ? new MediaRecorder(this.callStream, { mimeType })
+        : new MediaRecorder(this.callStream);
+    } catch {
+      this.endVoiceCall('This browser cannot record audio, so a voice call is not available here.');
+      return;
+    }
+    this.callChunks = [];
+    this.callMediaRecorder.ondataavailable = (e: BlobEvent) => {
+      if (e.data && e.data.size > 0) this.callChunks.push(e.data);
+    };
+    this.callMediaRecorder.onstop = () => {
+      this.callSegmentActive = false;
+      void this.handleCallRecordingStopped();
+    };
+    try {
+      this.callMediaRecorder.start(250);
+      this.callSegmentActive = true;
+    } catch {}
+    this.requestUpdate();
+  }
+
+  private finishCallRecordingSegment() {
+    if (this.callMediaRecorder && this.callMediaRecorder.state !== 'inactive') {
+      try { this.callMediaRecorder.stop(); } catch {}
+    }
+  }
+
+  private async handleCallRecordingStopped() {
+    if (this.voiceCallMachine.state === 'off') return;
+    const chunks = this.callChunks;
+    this.callChunks = [];
+    if (this.callDiscardRecording) {
+      // Mic closed for speech, or hang-up: throw this audio away.
+      this.callDiscardRecording = false;
+      if (this.callStream) this.startCallRecordingSegment();
+      return;
+    }
+    if (this.callMicSuspended || this.voiceCallMachine.state === 'speaking') {
+      // The mic is torn down while the agent speaks, so a segment
+      // should never complete in this state; if one somehow does,
+      // its audio is playback-era — the agent's own voice coming
+      // back through the room. Discard it unread: never transcribed,
+      // never checked, never a user turn.
+      return;
+    }
+    const wasListening = this.voiceCallMachine.state === 'listening';
+    // Restart recording right away so the next turn is captured while
+    // this segment transcribes.
+    if (this.callStream) this.startCallRecordingSegment();
+    if (!chunks.length || !wasListening) return;
+    const text = await this.transcribeCallAudio(chunks);
+    if (this.voiceCallMachine.state !== 'listening') return;
+    if (!text) {
+      this.callSttFailCount++;
+      if (this.callSttFailCount >= 2 && !this.voiceCallTapToTalk) {
+        this.enableCallTapToTalk("Couldn't make out the speech — tap Talk, speak, then tap Send.");
+      } else {
+        this.flashCallStatus("Didn't catch that — try again.");
+      }
+      return;
+    }
+    this.callSttFailCount = 0;
+    this.voiceCallMachine.hearFinal(text, Date.now());
+    this.submitCallTurn();
+  }
+
+  /** POST a recorded segment to /api/stt. Returns the text, or null on any failure. */
+  private async transcribeCallAudio(chunks: Blob[]): Promise<string | null> {
+    try {
+      const blob = new Blob(chunks, { type: this.callMediaRecorder?.mimeType || 'audio/webm' });
+      const data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(new Error('read failed'));
+        reader.readAsDataURL(blob);
+      });
+      const res = await fetch('/api/stt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data, mimeType: blob.type }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) return null;
+      return String(json.text || '').trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private startCallVad() {
+    this.stopCallVad();
+    const data = new Uint8Array(256);
+    this.callVadTimer = setInterval(() => {
+      if (this.voiceCallMachine.state === 'off' || !this.callAnalyser) return;
+      this.callAnalyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
+      }
+      const loud = Math.sqrt(sum / data.length) > 0.04;
+      const now = Date.now();
+      const st = this.voiceCallMachine.state;
+      // No 'speaking' branch: the VAD is stopped and the recorder
+      // torn down while the agent talks, so there is nothing to cut.
+      if (st === 'listening' && !this.voiceCallTapToTalk) {
+        if (loud) {
+          this.callSpeechSince = now;
+          this.callSilenceSince = 0;
+        } else if (this.callSpeechSince) {
+          if (!this.callSilenceSince) this.callSilenceSince = now;
+          else if (now - this.callSilenceSince >= CALL_SILENCE_MS) {
+            this.callSpeechSince = 0;
+            this.callSilenceSince = 0;
+            this.finishCallRecordingSegment();
+          }
+        }
+      }
+    }, 100);
+  }
+
+  private stopCallVad() {
+    if (this.callVadTimer) {
+      clearInterval(this.callVadTimer);
+      this.callVadTimer = null;
+    }
+    this.callSpeechSince = 0;
+    this.callSilenceSince = 0;
+  }
+
+  /**
+   * Close the call's microphone completely while the agent speaks.
+   * Recognition is stopped (and barred from auto-restarting by the
+   * suspended flag), the recorder stream is torn down and the VAD
+   * stopped: no mic stream is open and no transcript can be
+   * captured, so the agent's own voice on room speakers physically
+   * cannot come back in — there is nothing left to filter.
+   */
+  private suspendCallMic() {
+    if (this.callMicSuspended) return;
+    this.callMicSuspended = true;
+    try { this.callRecognition?.stop(); } catch {}
+    this.stopCallVad();
+    this.callDiscardRecording = true;
+    this.finishCallRecordingSegment();
+    if (this.callStream) {
+      this.callStream.getTracks().forEach((t) => t.stop());
+      this.callStream = null;
+    }
+    if (this.callAudioContext) {
+      this.callAudioContext.close().catch(() => {});
+      this.callAudioContext = null;
+    }
+    this.callAnalyser = null;
+  }
+
+  /**
+   * Reopen the call's microphone. Only ever called after speech has
+   * fully stopped AND the settle tail has elapsed (settleThenListen)
+   * — never while any of the agent's voice could still be audible.
+   */
+  private resumeCallMic() {
+    if (!this.callMicSuspended) return;
+    this.callMicSuspended = false;
+    if (this.voiceCallMachine.state === 'off') return;
+    if (this.callUseServerStt) {
+      void this.startCallRecorder();
+    } else if (this.callRecognition) {
+      try { this.callRecognition.start(); } catch {}
+    }
+  }
+
+  /** Cancel a pending mic reopen (speech resumed during the tail). */
+  private cancelSettle() {
+    if (this.callStopSettleTimer) {
+      clearTimeout(this.callStopSettleTimer);
+      this.callStopSettleTimer = null;
+    }
+  }
+
+  /**
+   * Speech is confirmed fully stopped: wait the settle tail (the
+   * last of the agent's voice dying out of the room) and only then
+   * hand the turn back — machine to 'listening', mic reopened. Both
+   * the natural speech end (asSkip=false) and a Skip click whose
+   * stop has been confirmed (asSkip=true) come through here, so the
+   * mic can never reopen early on either road.
+   */
+  private settleThenListen(asSkip: boolean) {
+    if (this.callStopSettleTimer) return;
+    this.callStopSettleTimer = setTimeout(() => {
+      this.callStopSettleTimer = null;
+      if (this.voiceCallMachine.state !== 'speaking') return;
+      if (asSkip) this.voiceCallMachine.skip(Date.now());
+      else this.voiceCallMachine.finishSpeech();
+      this.resumeCallMic();
+      this.syncCallUi();
+    }, CALL_UNMUTE_SETTLE_MS);
+  }
+
+  /**
+   * Skip button: the ONLY way to cut an answer short — a click,
+   * never a spoken phrase (the mic is closed while the agent talks,
+   * so there is nothing open to hear a phrase with). Stops TTS
+   * completely — WebAudio source stopped and disconnected,
+   * speechSynthesis cancelled — then waits until playback is
+   * confirmed fully stopped before the settle tail even starts, so
+   * the mic unmute can never overlap the agent's own voice.
+   */
+  private doCallSkip() {
+    const m = this.voiceCallMachine;
+    if (m.state !== 'speaking' || this.callSkipInFlight) return;
+    this.callSkipInFlight = true;
+    this.cancelSettle();
+    this.stopTTS(true);
+    try { window.speechSynthesis?.cancel(); } catch {}
+    const confirmStopped = () => {
+      if (this.voiceCallMachine.state !== 'speaking') {
+        this.callSkipInFlight = false;
+        return;
+      }
+      const stillAudible =
+        this.ttsPlaybackState === 'playing' ||
+        this.ttsPlaybackState === 'paused' ||
+        !!(window.speechSynthesis && window.speechSynthesis.speaking);
+      if (stillAudible) {
+        setTimeout(confirmStopped, 100);
+        return;
+      }
+      this.callSkipInFlight = false;
+      this.settleThenListen(true);
+    };
+    setTimeout(confirmStopped, 60);
+  }
+
+  /** Last-resort fallback when automatic listening keeps failing: manual turns. */
+  private enableCallTapToTalk(msg: string) {
+    this.voiceCallTapToTalk = true;
+    this.flashCallStatus(msg);
+    if (!this.callUseServerStt) {
+      this.callUseServerStt = true;
+      try { this.callRecognition?.stop(); } catch {}
+      this.callRecognition = null;
+      void this.startCallRecorder();
+    }
+    this.syncCallUi();
+  }
+
+  /** Skip button in the call bar: cut the agent off and take the turn. */
+  private handleCallSkip() {
+    this.doCallSkip();
+  }
+
+  /** Talk button in tap-to-talk mode: start/stop a manual turn, or skip the agent's answer. */
+  private handleCallTalkButton() {
+    if (this.voiceCallMachine.state === 'speaking') {
+      this.doCallSkip();
+      return;
+    }
+    if (this.voiceCallMachine.state !== 'listening') return;
+    if (this.callSegmentActive) this.finishCallRecordingSegment();
+    else this.startCallRecordingSegment();
+    this.requestUpdate();
+  }
+
+  private startCallMonitor() {
+    this.stopCallMonitor();
+    this.callMonitorTimer = setInterval(() => this.callMonitorTick(), 200);
+  }
+
+  private stopCallMonitor() {
+    if (this.callMonitorTimer) {
+      clearInterval(this.callMonitorTimer);
+      this.callMonitorTimer = null;
+    }
+  }
+
+  /**
+   * The call's turn clock: endpointing on the browser-recognition path
+   * (send after ~1.1s of silence), watching for the agent's reply,
+   * making sure it is spoken even when chat auto-play is off, closing
+   * the mic the moment speech starts, and reopening it only after
+   * speech has fully stopped and the settle tail has elapsed.
+   */
+  private callMonitorTick() {
+    const m = this.voiceCallMachine;
+    if (m.state === 'off') {
+      this.stopCallMonitor();
+      return;
+    }
+    const now = Date.now();
+    if (m.state === 'listening') {
+      if (m.silenceDue(now)) this.submitCallTurn();
+      return;
+    }
+    const synthSpeaking = !!(window.speechSynthesis && window.speechSynthesis.speaking);
+    if (m.state === 'thinking') {
+      if (this.ttsPlaybackState === 'playing' || synthSpeaking) {
+        // Speech has started: close the microphone completely for
+        // the whole answer (see suspendCallMic).
+        m.responseReady();
+        this.suspendCallMic();
+        this.syncCallUi();
+        return;
+      }
+      // Find the agent's reply entry for this turn.
+      let idx = -1;
+      for (let i = this.transcriptionHistory.length - 1; i >= this.callHistoryIndexAtSend; i--) {
+        const e = this.transcriptionHistory[i];
+        if (e.speaker === 'ai' && !e.isLoading && e.text && e.text.trim()) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= 0 && idx !== this.callSpokeEntryIndex && !this.isGeneratingResponse) {
+        this.callSpokeEntryIndex = idx;
+        const entry = this.transcriptionHistory[idx];
+        if (this.ttsMode === 'off') {
+          this.flashCallStatus('Voice replies are muted in Settings — the reply is in the chat.');
+          m.finishSpeech();
+          this.syncCallUi();
+        } else if ((entry.text || '').includes('Something went wrong')) {
+          this.flashCallStatus('That turn hit a snag — say it again.');
+          m.finishSpeech();
+          this.syncCallUi();
+        } else {
+          // Give chat auto-play a beat to start on its own; if it does
+          // not (auto-play off), speak the reply ourselves.
+          const entryIndex = idx;
+          const entryText = entry.text!;
+          setTimeout(() => {
+            if (this.voiceCallMachine.state !== 'thinking') return;
+            if (this.ttsPlaybackState === 'playing' || (window.speechSynthesis && window.speechSynthesis.speaking)) return;
+            if (this.playingTTSIndex === entryIndex) {
+              // Auto-play already tried this entry and produced no
+              // speech (a settings/meta reply) — nothing to hear.
+              this.voiceCallMachine.finishSpeech();
+              this.syncCallUi();
+              return;
+            }
+            void this.playTTS(entryText, entryIndex, this.piperVoice);
+            setTimeout(() => {
+              if (
+                this.voiceCallMachine.state === 'thinking' &&
+                this.ttsPlaybackState !== 'playing' &&
+                !(window.speechSynthesis && window.speechSynthesis.speaking)
+              ) {
+                this.voiceCallMachine.finishSpeech();
+                this.syncCallUi();
+              }
+            }, 1500);
+          }, 700);
+        }
+        return;
+      }
+      if (now - this.callThinkingSince > 120000) {
+        this.flashCallStatus('That is taking too long — still listening.');
+        m.finishSpeech();
+        this.syncCallUi();
+      }
+      return;
+    }
+    if (m.state === 'speaking') {
+      const stillSpeaking =
+        this.ttsPlaybackState === 'playing' || this.ttsPlaybackState === 'paused' || synthSpeaking;
+      if (stillSpeaking) {
+        // Speech is (still) audible: cancel any pending mic reopen —
+        // the mic stays closed for the whole answer.
+        this.cancelSettle();
+        return;
+      }
+      // Playback has fully stopped. Settle tail first — the last of
+      // the agent's voice dying out of the room — and only then does
+      // the mic reopen (settleThenListen), never at the last sample.
+      this.settleThenListen(false);
+    }
+  }
+
+  /** Send the finished user turn through the normal chat pipeline. */
+  private submitCallTurn() {
+    const text = this.voiceCallMachine.submitTurn();
+    if (!text) {
+      this.syncCallUi();
+      return;
+    }
+    this.callHistoryIndexAtSend = this.transcriptionHistory.length;
+    this.callThinkingSince = Date.now();
+    this.callSpokeEntryIndex = -1;
+    this.syncCallUi();
+    this.chatInputText = text;
+    void this.handleSendMessage();
   }
 
   private async handleMicDoubleTap() {
@@ -8158,6 +9629,22 @@ export class GdmLiveAudio extends LitElement {
     this.isReconnecting = false; // Cancel any pending reconnect attempts
     this.reconnectAttempts = 0;
     this.stopEverythingAndGoToIdle();
+    // Stop any active dictation too (Dec 16, 2026): detach the
+    // recorder's onstop first so a reset never transcribes stale audio
+    // back into the cleared input.
+    if (this.dictationActive) {
+      if (this.dictationMediaRecorder) {
+        try {
+          this.dictationMediaRecorder.onstop = null;
+        } catch {}
+      }
+      this.stopDictationStream();
+      this.dictationActive = false;
+      this.dictationStatus = '';
+      try {
+        this.recognition?.stop();
+      } catch {}
+    }
     this.searchCitations = [];
     this.inputTranscription = '';
     this.outputTranscription = '';
@@ -9327,6 +10814,8 @@ export class GdmLiveAudio extends LitElement {
         lowCleanText.includes('command manger') || 
         lowCleanText.includes('help / ?') ||
         lowCleanText.includes('active locked model') ||
+        lowCleanText.includes('model target locked to') ||
+        lowCleanText.includes('model locked to cloud brain') ||
         lowCleanText.includes('supported voices')) {
       this.stopTTS(true);
       return;
@@ -9475,6 +10964,12 @@ export class GdmLiveAudio extends LitElement {
       window.speechSynthesis.cancel();
       this.playingTTSIndex = null;
       this.ttsPlaybackState = 'stopped';
+      if (this.voiceCallState !== 'off') {
+        // A voice call owns turn-taking right now: stopping speech
+        // (e.g. a skip) must not drop into the ambient idle flow.
+        this.micPausedByTTS = false;
+        return;
+      }
       if (this.isContinuousActive) {
         soundFX.playComputerReady();
         this.startRecording();
@@ -9506,14 +11001,19 @@ export class GdmLiveAudio extends LitElement {
       this.ttsDuration = 0;
     }
     
-    // Resume recording if paused for TTS
+    // Resume recording if paused for TTS — but never while a voice
+    // call is live: the call runs its own recognition instance.
     this.recognitionPausedByTTS = false;
-    if (this.recognition && !this.isRecognitionActive) {
+    if (this.recognition && !this.isRecognitionActive && this.voiceCallState === 'off') {
       try {
         this.recognition.start();
       } catch (e) {}
     }
 
+    if (this.voiceCallState !== 'off') {
+      this.micPausedByTTS = false;
+      return;
+    }
     if (this.isContinuousActive) {
       soundFX.playComputerReady();
       this.startRecording();
@@ -9969,7 +11469,9 @@ export class GdmLiveAudio extends LitElement {
         console.warn('Terminal WS not connected. Re-initializing connection...');
         this.initTerminalWebSocket(true);
         let wsAttempts = 0;
-        while (wsAttempts < 15 && (!this.wsTerminal || this.wsTerminal.readyState !== WebSocket.OPEN)) {
+        // 5s of patience: right after a page refresh the socket may still
+        // be connecting, and the old 3s window could give up too early.
+        while (wsAttempts < 25 && (!this.wsTerminal || this.wsTerminal.readyState !== WebSocket.OPEN)) {
           await new Promise(r => setTimeout(r, 200));
           wsAttempts++;
         }
@@ -9989,7 +11491,7 @@ export class GdmLiveAudio extends LitElement {
         ...this.transcriptionHistory,
         {
           speaker: 'ai',
-          text: `**System Error**: ${err.message || 'Call failed'}.`,
+          text: 'Something went wrong sending that — please try again.',
           voiceName: this.piperVoice,
         },
       ];
@@ -10034,6 +11536,16 @@ export class GdmLiveAudio extends LitElement {
     this.missingModelDownloadError = null;
     this.needsUserConfirmation = true;
     this.requestUpdate();
+  }
+
+  private async _refreshModelSelector() {
+    // Refresh the model selector's list so a newly installed model shows
+    // as installed (and becomes selectable/routable) immediately instead
+    // of waiting for a manual rescan.
+    const selector = this.shadowRoot?.querySelector('lumin-model-selector') as any;
+    if (selector && typeof selector.fetchModels === 'function') {
+      try { await selector.fetchModels(); } catch { /* list refreshes on next rescan */ }
+    }
   }
 
   public async handleConfirmModelDownload(modelName: string) {
@@ -10084,6 +11596,10 @@ export class GdmLiveAudio extends LitElement {
                 this.needsUserConfirmation = false;
                 soundFX.playCommandAcknowledge();
 
+                // Refresh the selector list so the new model shows as
+                // installed right away.
+                await this._refreshModelSelector();
+
                 setTimeout(async () => {
                   this.missingModelPrompt = null;
                   this.activeModelName = clean;
@@ -10110,6 +11626,9 @@ export class GdmLiveAudio extends LitElement {
       this.missingModelDownloadStatus = `✓ Installed & Ready: ${clean}`;
       this.isDownloadingMissingModel = false;
       this.needsUserConfirmation = false;
+      // Refresh the selector list so the new model shows as installed
+      // right away.
+      await this._refreshModelSelector();
       setTimeout(async () => {
         this.missingModelPrompt = null;
         this.activeModelName = clean;
@@ -10324,7 +11843,9 @@ export class GdmLiveAudio extends LitElement {
     const tabs: Array<{ id: string; label: string; desc: string; icon: string }> = [
       { id: 'VOICE', label: 'Voice & Audio', desc: 'Mic, Hotwords & TTS', icon: '🎙️' },
       { id: 'MODELS', label: 'Models & Persona', desc: 'Inference & Identity', icon: '🧠' },
+      { id: 'CLOUD_BRAIN', label: 'Cloud Brain', desc: 'Frontier model when online', icon: '☁️' },
       { id: 'CONTEXT_SKILLS', label: 'Context & Skills', desc: 'Identity, Memory & Jobs', icon: '📁' },
+      { id: 'THREADS', label: 'Threads', desc: 'Long conversations, saved', icon: '💬' },
       { id: 'INTERFACE', label: 'Interface & 3D', desc: 'Visualizer, Themes & FX', icon: '🎨' },
       { id: 'ADVANCED', label: 'Advanced & MCP', desc: 'Tools, Guards & Backup', icon: '⚙️' },
     ];
@@ -10334,8 +11855,12 @@ export class GdmLiveAudio extends LitElement {
         ? 'VOICE'
         : this.activeSettingsTab === 'MODELS'
         ? 'MODELS'
+        : this.activeSettingsTab === 'CLOUD_BRAIN'
+        ? 'CLOUD_BRAIN'
         : this.activeSettingsTab === 'CONTEXT_SKILLS'
         ? 'CONTEXT_SKILLS'
+        : this.activeSettingsTab === 'THREADS'
+        ? 'THREADS'
         : this.activeSettingsTab === 'INTERFACE' ||
           this.activeSettingsTab === 'THEMES' ||
           this.activeSettingsTab === 'GEOMETRY' ||
@@ -10386,7 +11911,9 @@ export class GdmLiveAudio extends LitElement {
   private renderSettingsContent() {
     const isVoice = this.activeSettingsTab === "VOICE" || this.activeSettingsTab === "VOICE_COMMANDS";
     const isModels = this.activeSettingsTab === "MODELS";
+    const isCloudBrain = this.activeSettingsTab === "CLOUD_BRAIN";
     const isContextSkills = this.activeSettingsTab === "CONTEXT_SKILLS";
+    const isThreads = this.activeSettingsTab === "THREADS";
     const isInterface =
       this.activeSettingsTab === "INTERFACE" ||
       this.activeSettingsTab === "THEMES" ||
@@ -10401,8 +11928,12 @@ export class GdmLiveAudio extends LitElement {
           ? renderVoiceSettingsSection(this)
           : isModels
           ? renderModelSettingsSection(this)
+          : isCloudBrain
+          ? renderCloudBrainSettingsSection(this)
           : isContextSkills
           ? renderContextSkillsSettingsSection(this)
+          : isThreads
+          ? renderThreadsSettingsSection(this)
           : isInterface
           ? renderInterfaceSettingsSection(this)
           : renderAdvancedSettingsSection(this)}
@@ -10432,6 +11963,7 @@ export class GdmLiveAudio extends LitElement {
       customMainColor: this.customMainColor,
       customParticleColor: this.customParticleColor,
       showParticles: this.showParticles,
+      customVisualizerPresets: this.customVisualizerPresets,
       showMainVisualizer: this.showMainVisualizer,
       globalScale: this.globalScale,
       enableMicrophone: this.enableMicrophone,
@@ -10523,6 +12055,7 @@ export class GdmLiveAudio extends LitElement {
           if (config.customMainColor !== undefined) this.customMainColor = config.customMainColor;
           if (config.customParticleColor !== undefined) this.customParticleColor = config.customParticleColor;
           if (config.showParticles !== undefined) this.showParticles = config.showParticles;
+          if (Array.isArray(config.customVisualizerPresets)) this.customVisualizerPresets = config.customVisualizerPresets;
           if (config.showMainVisualizer !== undefined) this.showMainVisualizer = config.showMainVisualizer;
           if (config.globalScale !== undefined) this.globalScale = config.globalScale;
           if (config.enableMicrophone !== undefined) this.enableMicrophone = config.enableMicrophone;
@@ -10603,7 +12136,7 @@ export class GdmLiveAudio extends LitElement {
     this.separateCustomColors = false;
     this.customMainColor = '#00aaff';
     this.customParticleColor = '#ff2a2a';
-    this.showParticles = true;
+    this.showParticles = PARTICLES_ON_BY_DEFAULT;
     this.showMainVisualizer = true;
     this.globalScale = 1.0;
     this.afterimageEnabled = true;
@@ -10638,7 +12171,6 @@ export class GdmLiveAudio extends LitElement {
     this.offlineMode = false;
     this.ollamaModel = 'llama3';
     this.piperVoice = 'en-US-JennyNeural';
-    this.llmCommandTemplate = 'ollama run {model} "{prompt}"';
     this.cameraRotX = 0;
     this.cameraRotY = 0;
     this.cameraZoomMult = 1.0;
@@ -11277,8 +12809,8 @@ Available Effects:
               }}
               ?disabled=${this.isGeneratingResponse}></textarea>
             <button
-              class="mic-btn ${this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'recording' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
-              title="${this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Start Voice Input (Single tap: single turn, Double tap: continuous conversation)')}"
+              class="mic-btn ${this.dictationActive || this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'recording' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
+              title="${this.dictationActive ? (this.dictationStatus || 'Stop dictation') : this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Dictate into the input (Single tap: dictate, Double tap: continuous conversation)')}"
               @click=${this.handleMicClick}
               ?disabled=${this.isGeneratingResponse && !this.isContinuousActive}
               style="outline: none;"
@@ -11308,7 +12840,11 @@ Available Effects:
           </div>
           
           <!-- Live console / agent connection status indicator positioned underneath user chat input area -->
-          <div style="display: flex; justify-content: flex-end; align-items: center; margin-top: 6px; padding: 0 4px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; padding: 0 4px; gap: 8px;">
+            <!-- Dictation status (Dec 16, 2026): shows Listening / Transcribing / errors so the mic button never looks dead. -->
+            <span style="font-family: monospace; font-size: 0.72rem; font-weight: bold; color: ${this.dictationActive ? '#ff3b30' : '#fbbf24'}; min-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%;">
+              ${this.dictationStatus || ''}
+            </span>
             <div class="terminal-status-indicator" style="display: flex; align-items: center; gap: 6px; font-family: monospace; font-size: 0.72rem; font-weight: bold; user-select: none;">
               <span class="terminal-status-dot ${this.isAgentRunning ? 'active' : this.isStartingAgent ? 'starting' : this.isStoppingAgent ? 'stopping' : ''}" style="width: 7px; height: 7px; display: inline-block; border-radius: 50%;"></span>
               <span style="color: ${this.isAgentRunning ? '#27c93f' : this.isStartingAgent ? '#ffaa00' : this.isStoppingAgent ? '#ff2a2a' : '#888'}; text-transform: uppercase; letter-spacing: 0.5px;">
@@ -11337,6 +12873,10 @@ Available Effects:
 
   private switchTab(tab: 'voice' | 'agent' | 'settings') {
     this.currentTab = tab;
+    // Keep-alive: once a tab has been shown, its surface stays
+    // mounted forever after; the switch itself is a pure CSS
+    // hide/show, so nothing remounts, re-fetches, or loses scroll.
+    this.visitedTabs.add(tab);
     localStorage.setItem('project_lumin_active_tab', tab);
     soundFX.playTabSwitch();
     this.isSettingsOpen = false;
@@ -11642,10 +13182,17 @@ Available Effects:
               .activeModelReason=${this.activeModelReason}
               @model-selected=${(e: CustomEvent) => {
                 const isAuto = e.detail.isAuto || e.detail.model === 'auto' || e.detail.model === 'Auto-Router' || e.detail.model === 'router';
-                this.activeModelName = isAuto ? 'Auto-Router' : e.detail.model;
-                this.activePlatform = isAuto ? 'Auto-Router' : 'Ollama';
+                const cloud = isAuto ? null : cloudLockDisplay(e.detail.model || '');
+                this.activeModelName = isAuto ? 'Auto-Router' : (cloud ? cloud.name : e.detail.model);
+                this.activePlatform = isAuto ? 'Auto-Router' : (cloud ? cloud.platform : 'Ollama');
                 localStorage.setItem('project_lumin_active_model', isAuto ? 'auto' : e.detail.model);
-                if (this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
+                // Cloud locks do NOT go through the chat-input sync:
+                // /api/models/switch already saved the lock and told
+                // the agent directly. Sending "model switch
+                // cloud_brain:..." as chat made the agent announce the
+                // lock as a response (and once sent it to the Ollama
+                // auto-pull). Local locks keep the existing sync.
+                if (!cloud && this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
                   this.wsTerminal.send(JSON.stringify({
                     type: 'input',
                     data: isAuto ? 'model auto' : `model switch ${e.detail.model}`
@@ -11724,12 +13271,11 @@ Available Effects:
     } catch (e) {
       console.warn('Failed to sync unrestricted_mode to backend config:', e);
     }
-    if (this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
-      this.wsTerminal.send(JSON.stringify({ 
-        type: 'input', 
-        data: val ? 'unrestricted on\n' : 'unrestricted off\n' 
-      }));
-    }
+    // No chat-input sync here (Dec 16, 2026): this used to also send
+    // 'unrestricted off' as a chat message, and the agent answered it
+    // with a sandbox status line that landed in the chat and was spoken
+    // aloud. The /api/config POST above is the whole sync — the agent
+    // reads unrestricted_mode from agent_config.json on every check.
     this.requestUpdate();
   }
 
@@ -12032,10 +13578,12 @@ Available Effects:
       }
     }
 
-    // In Agent mode when hidden, completely disappear from the canvas (controlled via toolbar Sphere selector)
-    if (!this.isVisualizerOnlyMode && this.currentTab === 'agent' && this.agentVisMode === 'hidden') {
-      return nothing;
-    }
+    // In Agent mode when hidden, the stage renders with the
+    // vis-hidden class and the `.mode-agent.vis-hidden` CSS rule hides
+    // it (Dec 16, 2026). It used to `return nothing` here, which
+    // unmounted the 3D visualizer and forced a full WebGL teardown +
+    // reinitialize when the user came back — the tab-switch orb
+    // reset. The component now stays mounted in every mode.
 
     return html`
       <div 
@@ -12191,13 +13739,14 @@ Available Effects:
           `
         ) : ''}
 
-        ${(!this.isVisualizerOnlyMode && this.currentTab === 'agent' && this.agentVisMode === 'minimal') ? '' : html`
+        <!-- The 3D visualizer element renders exactly once and is never swapped out (Dec 16, 2026): the Agent 'minimal' mode hides it via the .vis-minimal CSS rule instead of removing the element, so its WebGL scene is never torn down on a mode or tab switch. -->
           <gdm-live-audio-visuals-3d
             .isActive=${isVisualizerActive}
             .isSpeaking=${(this.ttsPlaybackState === 'playing' && (!!this.currentTTSSource || this.sources.size > 0)) || (window.speechSynthesis && window.speechSynthesis.speaking)}
             .isResizing=${this.isDraggingAgentPipResizer || this.isDraggingTerminalSideResizer || this.isDraggingTerminalPaneResizer}
             .inputNode=${this.inputNode}
             .outputNode=${this.outputNode}
+            .qualityMode=${this.visualizerQuality}
             .particleSize=${this.particleSize}
             .particleFormationScale=${this.particleFormationScale}
             .particleSpeed=${this.particleSpeed}
@@ -12304,7 +13853,6 @@ Available Effects:
             }}
             @silence-timeout=${this.stopEverythingAndGoToIdle}
           ></gdm-live-audio-visuals-3d>
-        `}
 
         ${(!this.isVisualizerOnlyMode && this.currentTab === 'agent' && this.agentVisMode === 'compact') ? html`
           <!-- Multi-Directional Corner Resize Handles -->
@@ -12389,14 +13937,14 @@ Available Effects:
             <div class="actions-container">
               <div class="actions-menu ${this.areActionsExpanded ? 'expanded' : ''}">
                 <button
-                  class="hud-button ${this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'active' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
-                  title="${this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Start Voice Input (Single tap: single turn, Double tap: continuous conversation)')}"
-                  @click=${this.handleMicClick}
+                  class="hud-button ${this.voiceCallState !== 'off' ? 'active call-active' : ''}"
+                  title="${this.voiceCallState !== 'off' ? 'End voice call' : 'Start voice call — talk to the visualizer, hands-free'}"
+                  @click=${this.handleVoiceCallToggle}
                   ?disabled=${this.isReconnecting}>
-                  ${this.isRecording || (this.isContinuousActive && this.micPausedByTTS)
+                  ${this.voiceCallState !== 'off'
                     ? html`<svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
                         <path d="M0 0h24v24H0V0z" fill="none" />
-                        <path d="M6 6h12v12H6V6z" />
+                        <path d="M12 9c-1.6 0-3.22.26-4.72.79v3.06c0 .39-.24.74-.61.9-.38.16-.82.13-1.17-.1l-2.03-1.27c-.34-.22-.5-.65-.4-1.05C3.79 8.97 7.61 7 12 7s8.21 1.97 9.93 4.33c.1.4-.06.83-.4 1.05l-2.03 1.27c-.35.23-.79.26-1.17.1-.37-.16-.61-.51-.61-.9V9.79C15.22 9.26 13.6 9 12 9z" />
                       </svg>`
                     : html`<svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
                         <path d="M0 0h24v24H0V0z" fill="none" />
@@ -12436,6 +13984,24 @@ Available Effects:
             </div>
           </div>
         </div>
+
+        ${this.voiceCallState !== 'off' ? html`
+          <div class="voice-call-bar">
+            <div class="voice-call-status">${this.voiceCallStatus}</div>
+            ${this.voiceCallHeard ? html`<div class="voice-call-heard">&ldquo;${this.voiceCallHeard}&rdquo;</div>` : ''}
+            <div class="voice-call-actions">
+              ${this.voiceCallTapToTalk ? html`
+                <button class="voice-call-talk" @click=${this.handleCallTalkButton}>
+                  ${this.voiceCallState === 'speaking' ? 'Skip' : (this.callSegmentActive ? 'Send' : 'Talk')}
+                </button>
+              ` : ''}
+              ${this.voiceCallState === 'speaking' && !this.voiceCallTapToTalk ? html`
+                <button class="voice-call-skip" @click=${this.handleCallSkip}>Skip</button>
+              ` : ''}
+              <button class="voice-call-end" @click=${() => this.endVoiceCall('Call ended.')}>End call</button>
+            </div>
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -12521,6 +14087,7 @@ Available Effects:
             @stop-agent=${() => this.stopAgent()}
           ></lumin-terminal-panel>
         ` : ''}
+
 
         <!-- Bottom Docked Terminal -->
         ${isDockedInAgentMode && this.terminalPosition === 'bottom' ? html`
@@ -12735,7 +14302,7 @@ Available Effects:
             @authorize-needs-user=${() => {
               if (!this.missingModelPrompt) {
                 this.promptMissingModel({
-                  model: this.activeModelName === 'Auto-Router' ? 'llama3.2:3b' : this.activeModelName,
+                  model: (this.activeModelName === 'Auto-Router' || this.activeModelName.startsWith('Cloud Brain')) ? 'llama3.2:3b' : this.activeModelName,
                   reason: 'Confirmation or model installation is required to proceed.'
                 });
               }
@@ -12751,14 +14318,14 @@ Available Effects:
           <!-- Continuous 3D Visualizer Stage (Adapts position and size per active mode) -->
           ${this.renderVisualizerStage(isVisualizerActive)}
 
-          <!-- Mode 1: Voice Mode Overlay (Hidden in Cinema Mode) -->
-          ${!this.isVisualizerOnlyMode && this.currentTab === 'voice' ? this.renderVoiceModeOverlay() : ''}
+          <!-- Mode 1: Voice Mode Overlay (Hidden in Cinema Mode) — keep-alive: mounted once visited, then hidden with CSS, never unmounted -->
+          ${!this.isVisualizerOnlyMode && this.visitedTabs.has('voice') ? html`<div class="tab-keepalive" ?hidden=${this.currentTab !== 'voice'}>${this.renderVoiceModeOverlay()}</div>` : ''}
 
-          <!-- Mode 2: Agent Workspace Surface (Hidden in Cinema Mode) -->
-          ${!this.isVisualizerOnlyMode && this.currentTab === 'agent' ? this.renderAgentModeSurface() : ''}
+          <!-- Mode 2: Agent Workspace Surface (Hidden in Cinema Mode) — keep-alive, same rule -->
+          ${!this.isVisualizerOnlyMode && this.visitedTabs.has('agent') ? html`<div class="tab-keepalive" ?hidden=${this.currentTab !== 'agent'}>${this.renderAgentModeSurface()}</div>` : ''}
 
-          <!-- Mode 3: Settings Workspace Surface (Hidden in Cinema Mode) -->
-          ${!this.isVisualizerOnlyMode && this.currentTab === 'settings' ? this.renderSettingsModeSurface() : ''}
+          <!-- Mode 3: Settings Workspace Surface (Hidden in Cinema Mode) — keep-alive, same rule -->
+          ${!this.isVisualizerOnlyMode && this.visitedTabs.has('settings') ? html`<div class="tab-keepalive" ?hidden=${this.currentTab !== 'settings'}>${this.renderSettingsModeSurface()}</div>` : ''}
         </main>
 
         <!-- Missing Model Yes/No Dialog Prompt -->
@@ -12835,6 +14402,7 @@ Available Effects:
             </div>
           </div>
         ` : ''}
+
       </div>
     `;
   }

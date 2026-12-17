@@ -5,28 +5,42 @@
     width="256"
   />
   <h1 align="center">Lumin</h1>
-  <h4 align="center">Experimental Local-First Voice AI Assistant, 3D Audio Visualizer & Coding Agent</h4>
+  <h4 align="center">A local AI that talks back like a person, stays quiet like a wingman, and tells you when it doesn't know.</h4>
 </div>
 
 <div align="center">
 
 [![Status](https://img.shields.io/badge/Status-Early%20Prototype-orange)](https://github.com/Montyscripts/Project-Lumin)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python: 3.11–3.13](https://img.shields.io/badge/Python-3.11--3.13-3776AB.svg?logo=python&logoColor=white)](https://python.org)
+[![Python: 3.11–3.14](https://img.shields.io/badge/Python-3.11--3.14-3776AB.svg?logo=python&logoColor=white)](https://python.org)
 [![Node.js: 20+](https://img.shields.io/badge/Node.js-20+-339933.svg?logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Ollama: Local Inference](https://img.shields.io/badge/Ollama-Local--First-black.svg?logo=ollama&logoColor=white)](https://ollama.com)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-Experimental-7057ff.svg)](#-model-context-protocol-dual-mcp-engine)
 [![Platform: Windows | Linux | macOS | Docker](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Docker-blueviolet.svg)](#-quick-start)
 
-**Lumin is an early-stage experiment in building a fully local AI desktop companion.**  
-It pairs a real-time 3D audio-reactive sphere with voice interaction, local LLM orchestration via Ollama, coding tools, and dual Model Context Protocol (MCP) support.
+**Lumin is a local-first AI desktop companion — a voice assistant, 3D audio visualizer, and coding agent that runs entirely on your own hardware, with local models via Ollama. No account, no cloud, no data leaving your machine by default.**
 
-> **Current status**: Early prototype. Many features work on the author’s machine. Cross-platform reliability and polish are still limited. This is not a production-ready product. 
+> **Current status**: Early prototype. The core features work on the author's machine; cross-platform reliability and polish are still limited. This is not a production-ready product.
 
-[Quick Start](#-quick-start) • [Current Capabilities](#-current-capabilities) • [Interface & Modes](#-workspace-modes) • [Dual MCP Engine](#-model-context-protocol-dual-mcp-engine) • [System Architecture](#-system-architecture-the-4-pillars) • [Roadmap](#-roadmap--current-status) • [Contributing](#-contributing--community)
+[Quick Start](#-quick-start) • [Why star this?](#-why-star-this) • [Current Capabilities](#-current-capabilities) • [Interface & Modes](#-workspace-modes) • [Dual MCP Engine](#-model-context-protocol-dual-mcp-engine) • [System Architecture](#-system-architecture-the-4-pillars) • [Roadmap](#-roadmap--current-status) • [Contributing](#-contributing--community)
 
 ---
 </div>
+
+## ⭐ Why star this?
+
+Most local LLM projects give you a chat box and a model. Lumin is built around a different idea — **an AI that behaves like a good one should**:
+
+| What makes it different | How it works |
+|---|---|
+| **🙅 Honest offline** | When Lumin is offline and can't verify something, it says so plainly — *"I can't verify this offline, go online and ask me again"* — instead of inventing a forecast, a fact, or a link. No hallucinated answers, no fake confidence. |
+| **⚡ Fast, direct chat** | Casual chat runs on a small, fast local model (`llama3.2:3b` by default) so "how was your day" gets a short, first-person answer in seconds on CPU — not a 20-second essay. Bigger models stay for the hard work (code, reasoning, writing). |
+| **🔌 Connect-anything hub** | A real MCP client *and* MCP server, plus a plugin system. Connect Lumin to any MCP server, let Claude Desktop or Cursor use Lumin's tools, or wrap any API as a connector. Built-ins include weather (Open-Meteo, no key), news, notes, Runway, ElevenLabs, Google Workspace, and SQLite. |
+| **🧵 Talk while it works** | Long tasks run in the background while the conversation keeps going. Ask it to research something, keep talking, and it brings the result back when it's done — instead of making you wait in silence. |
+| **🎛️ Models you can manage** | Pick the active model per task from inside the app, or type any model name and install it right there — it pulls from Ollama with real progress and becomes usable immediately. No terminal required. |
+| **🎨 3D audio-reactive interface** | A Three.js GLSL sphere that reacts to your voice and its own speech, with bloom post-processing and a cinema mode. It looks alive while you talk. |
+
+**In one line:** most local AI projects answer questions. Lumin is trying to be an AI you'd actually enjoy using — fast, honest, quiet when it should be, and connected to whatever you want.
 
 <div align="center">
 
@@ -39,7 +53,7 @@ It pairs a real-time 3D audio-reactive sphere with voice interaction, local LLM 
   <br>
 
   <p><strong>🚀 Install</strong></p>
-  <p>Requires Python 3.11–3.13, Node.js 20+, and Ollama (pull a model like <code>llama3.2:3b</code>).<br>
+  <p>Requires Python 3.11–3.14, Node.js 20+, and Ollama (pull a model like <code>llama3.2:3b</code>).<br>
   From download to running in under a minute once those are installed.</p>
   <img src="assets/Install - Lumin - Tut.gif" alt="Lumin Install" width="900">
 
@@ -71,15 +85,17 @@ It pairs a real-time 3D audio-reactive sphere with voice interaction, local LLM 
 
 ## 💡 Why Lumin?
 
-Most voice assistants rely on continuous cloud telemetry, high-latency API roundtrips, and disconnected command shells. Lumin explores what is possible when everything runs locally for developers who value privacy and desktop control:
+Most voice assistants send your voice to the cloud, answer slowly, and can't touch your desktop. Lumin is built on a different idea: everything runs locally, for developers who want privacy and real desktop control:
 
-1. **Local-First Engine** — Runs via Ollama with dynamic model routing (`qwen2.5-coder`, `llama3.2`, `phi4-mini`, `gemma3`, `minicpm-v`). No required cloud API keys and no data leaving your machine by default.
-2. **Audio-Reactive 3D Visualizer** — A Three.js GLSL vertex-deformed sphere with custom fragment shaders and bloom post-processing that responds to microphone input and TTS audio streams.
-3. **Voice Pipeline** — Conversational voice with STT, Edge-TTS neural speech, and basic feedback handling during playback. Continuous duplex mode exists but is still fragile.
-4. **First-Class Context Workspace** — File-backed markdown store (`lumin_context/USER.md`, `IDENTITY.md`, `RULES.md`, `MEMORY.md`) injected into reasoning cycles.
-5. **Reusable Skills Registry** — Structured capability packs with natural-language and 1-click style triggers (Morning Brief, Daily Status, Diagnostics, Research, and custom packs).
-6. **Developer & Coding Tools** — File editing, basic AST structural extraction, shell execution, and live terminal streaming. Advanced autonomous coding features are still early.
-7. **Dual MCP Engine** — Experimental JSON-RPC 2.0 implementation that can act as both an MCP server (exposing local tools) and an MCP client.
+1. **Local-First Engine** — Runs via Ollama with dynamic model routing (`qwen2.5-coder`, `llama3.2`, `phi4-mini`, `gemma3`, `minicpm-v`). No required cloud API keys and no data leaving your machine by default. Casual chat defaults to the fast `llama3.2:3b`; heavier models handle code, reasoning, and writing.
+2. **Honest by design** — Factual questions are grounded in web search with source links. Offline, Lumin says it doesn't know instead of guessing. It never invents facts, dates, prices, or links.
+3. **Audio-Reactive 3D Visualizer** — A Three.js GLSL vertex-deformed sphere with custom fragment shaders and bloom post-processing that responds to microphone input and TTS audio streams.
+4. **Voice Pipeline** — Conversational voice with STT, Edge-TTS neural speech, and basic feedback handling during playback. Continuous duplex mode exists but is still fragile.
+5. **First-Class Context Workspace** — File-backed markdown store (`lumin_context/USER.md`, `IDENTITY.md`, `RULES.md`, `MEMORY.md`) injected into reasoning cycles, so Lumin remembers who you are across sessions.
+6. **Reusable Skills Registry** — Structured capability packs with natural-language and 1-click style triggers (Morning Brief, Daily Status, Diagnostics, Research, and custom packs).
+7. **Developer & Coding Tools** — File editing, basic AST structural extraction, shell execution, and live terminal streaming. Advanced autonomous coding features are still early.
+8. **Connector Hub & Dual MCP** — A real MCP client (Streamable HTTP and stdio transports) and MCP server (stdio and an HTTP bridge), plus a pluggable connector system so any service can plug into Lumin. See [CONNECTORS.md](CONNECTORS.md).
+9. **Background multitasking** — Long tasks run on background threads while the conversation keeps going; results are delivered the moment they're ready.
 
 ---
 
@@ -87,14 +103,19 @@ Most voice assistants rely on continuous cloud telemetry, high-latency API round
 
 | Capability                        | Current Status     | Description                                                                 |
 |-----------------------------------|--------------------|-----------------------------------------------------------------------------|
-| **Local-First Voice Agent**       | Working            | Microphone STT + Edge-TTS with caching. Continuous duplex mode works under good conditions but remains fragile. |
-| **3D Audio-Reactive Visualizer**  | Working            | Three.js WebGL canvas with GLSL audio-reactive sphere, particles, lighting, and bloom. |
+| **Fast casual chat**              | Working            | `llama3.2:3b` default for chat — short, first-person answers in seconds on CPU. Greetings can never route to the wrong model. |
+| **Honest offline**                | Working            | Offline + can't verify = a plain "I can't verify this offline" — never a made-up answer or invented link. |
+| **Web-grounded research**         | Working            | Factual questions search the web first and answer from the results, with source links cited. |
+| **Background multitasking**       | Working            | Long tasks run in the background; keep talking and the result comes back when it's done. |
+| **In-app model management**       | Working            | Pick the active model per task, or type any model name to install it from inside the app (real pull progress, auto-activates). |
+| **Local-First Voice Agent**       | Working            | Microphone STT + Edge-TTS with caching. Tap the mic on the Voice tab for a hands-free voice call: talk to the visualizer, it answers out loud, talk over it to interrupt, and the whole conversation lands in the chat history. |
+| **3D Audio-Reactive Visualizer**  | Working            | Three.js WebGL canvas with GLSL audio-reactive sphere, particles, lighting, and bloom. The sphere dances to the agent's voice only, and rendering quality adapts to your hardware — full quality on capable machines, lighter tiers on older ones. |
 | **Ollama Auto-Router**            | Working            | Task-based routing to different local models for coding, vision, documents, and general chat. |
 | **First-Class Context Layer**     | Working            | Persistent markdown workspace (`USER.md`, `IDENTITY.md`, `RULES.md`, `MEMORY.md`) with disk sync. |
 | **Skills System**                 | Working            | Reusable capability packs with natural-language and simple triggers. |
 | **Tool Registry**                 | Working            | File I/O, basic AST mapping, terminal execution, and simple browser tools. |
 | **Live Terminal & Dev Console**   | Working            | Real-time WebSocket terminal streaming and subprocess management. |
-| **Dual MCP Engine**               | Experimental       | JSON-RPC 2.0 server + client implementation. Functional but not yet hardened. |
+| **Dual MCP Engine**               | Experimental       | Real MCP client (Streamable HTTP + stdio) and MCP server (stdio + HTTP bridge), plus a pluggable connector system. New in this build; not yet hardened. |
 | **Universal File & Doc Parser**   | Working            | Extraction support for PDF, DOCX, XLSX, PPTX, text files, and ZIP archives. |
 | **Cross-platform reliability**    | Limited            | Primarily validated on the author’s Windows setup. Expect rough edges elsewhere. |
 
@@ -127,11 +148,11 @@ Lumin provides three primary workspace modes plus an ambient presentation mode:
 
 | Requirement | Version | Download |
 |-------------|---------|----------|
-| **Python** | 3.11, 3.12, or 3.13 | [python.org](https://www.python.org/downloads/) |
+| **Python** | 3.11, 3.12, 3.13, or 3.14 | [python.org](https://www.python.org/downloads/) |
 | **Node.js** | LTS (20+) | [nodejs.org](https://nodejs.org/) |
 | **Ollama** | Latest | [ollama.com](https://ollama.com/) |
 
-> **Important**: Python 3.14+ is not supported (C-extension / NumPy compatibility issues).  
+> **Important**: Python 3.11–3.14 is supported.  
 > After installing Ollama, pull a starter model:  
 > `ollama pull llama3.2:3b`
 
@@ -174,7 +195,7 @@ It does **not** install Python, Node.js, or Ollama — those must already be pre
 
 ```bash
 # 1. Install prerequisites
-#    Python 3.11–3.13, Node.js 20+, Ollama
+#    Python 3.11–3.14, Node.js 20+, Ollama
 
 # 2. Clone and set up
 git clone https://github.com/Montyscripts/Project-Lumin.git
@@ -216,9 +237,21 @@ Access the UI at **http://localhost:3000**.
 
 ---
 
+### ✅ Try this first (60 seconds)
+
+Once it's running, these three questions show what Lumin is about:
+
+1. **"How was your day?"** — a short, human answer in seconds, not a meta-essay about AI.
+2. **"What's the weather in Tulsa right now?"** — a real answer from the built-in weather connector, not a guess.
+3. **Turn off Wi-Fi, then ask "What's the latest news?"** — Lumin says it can't verify that offline instead of making something up.
+
+If those three land, you get the idea. If any of them doesn't, [open an issue](https://github.com/Montyscripts/Project-Lumin/issues) — that's the fastest way to make it better.
+
+---
+
 ## 🔌 Model Context Protocol (Dual MCP Engine)
 
-Lumin includes an experimental dual MCP implementation (JSON-RPC 2.0):
+Lumin's connector hub speaks real MCP (JSON-RPC 2.0). The client connects out to any MCP server over Streamable HTTP or stdio; the server exposes Lumin's own tools to any MCP-compatible client over stdio or an HTTP bridge. A plugin system (`connectors/`) wraps ordinary APIs and local services the same way. See [CONNECTORS.md](CONNECTORS.md) for the full guide.
 
 ```
                        ┌─────────────────────────┐
@@ -258,9 +291,9 @@ Lumin includes an experimental dual MCP implementation (JSON-RPC 2.0):
   }
   ```
 
-* **Connect Lumin to External MCP Servers**: Configure connections in `external_mcp_servers.json` or through the Settings panel.
+* **Connect Lumin to External MCP Servers**: Add a server in `external_mcp_servers.json` or through the Settings panel — an HTTP URL for Streamable HTTP, or a command (e.g. `npx -y @modelcontextprotocol/server-filesystem <dir>`) for stdio. Lumin probes the server on connect, so a dead endpoint is reported instead of silently registered. Ordinary APIs can also plug in as connectors in `connectors/` — see [CONNECTORS.md](CONNECTORS.md).
 
-This part of the system is functional but still early and not fully hardened for production use.
+This part of the system works, but it is still early and not fully hardened for production use.
 
 ---
 
@@ -281,7 +314,14 @@ Project-Lumin/
 │   ├── runtime_context.py    # Dynamic prompt context injection
 │   ├── resource_governor.py  # Sandboxing policy & resource monitor
 │   ├── capabilities.py       # Capability registry & diagnostics
+│   ├── background_tasks.py   # Background tasks: talk while Lumin works
 │   └── writing.py            # Longform text & structured documentation
+├── connectors/               # Connector hub: pluggable service connectors
+│   ├── registry.py           # Discovery, config & routing for connectors
+│   ├── base.py               # Base class every connector subclasses
+│   ├── weather.py            # Example: Open-Meteo (no key)
+│   ├── news.py               # Example: Hacker News (no key)
+│   └── notes.py              # Example: local notes (no network)
 ├── llm/                      # Pillar 1: Model Brain & Inference
 │   └── client.py             # Ollama local inference client
 ├── audio/
@@ -333,20 +373,25 @@ Results vary significantly with model size, quantization, and system load.
 ## 📍 Roadmap & Current Status
 
 **Currently working / mostly working**
-* [x] Task-driven dynamic Ollama model routing
+* [x] Task-driven dynamic Ollama model routing (fast 3B model for chat, bigger models for hard tasks)
+* [x] Fast, direct casual chat — short first-person answers, no meta-narration
+* [x] Honest offline — says "I don't know" instead of hallucinating
+* [x] Web-grounded research answers with source links
+* [x] Background multitasking — talk while Lumin works
+* [x] In-app model management — install any model by name, from inside the app
 * [x] Live markdown context workspace (`lumin_context/`)
 * [x] Basic skills system
 * [x] 3D audio-reactive GLSL visualizer
 * [x] Core voice pipeline (STT + Edge-TTS)
 * [x] File, document, and terminal tools
-* [x] Experimental dual MCP (server + client)
+* [x] Connector hub: real MCP client/server plus a plugin system for any service
+* [x] 330 automated tests passing
 
 **Still early / needs significant work**
 * [ ] Reliable continuous duplex voice (echo cancellation, barge-in, robust turn-taking)
 * [ ] Clean cross-platform installation experience
 * [ ] Stronger coding agent capabilities and multi-file editing
 * [ ] Better error handling, recovery, and observability
-* [ ] Meaningful automated test coverage
 * [ ] Performance and resource usage under sustained load
 * [ ] Local multimodal speech-to-speech
 * [ ] Native mobile / PWA companion
@@ -388,5 +433,4 @@ This project is open-source software licensed under the [**MIT License**](LICENS
 ---
 
 **Final note**  
-Lumin is an exploration of local voice + agent + visualization design. It is not yet a polished or production-ready system. Expect rough edges. Useful feedback that improves reliability and clarity is more valuable right now than feature requests.
-```
+Lumin is an exploration of local voice, agent, and visualization design. It is not a polished or production-ready system yet — expect rough edges. Feedback that improves reliability and clarity is more valuable right now than feature requests.

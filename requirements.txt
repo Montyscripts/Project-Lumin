@@ -3,19 +3,26 @@
 # ==============================================================================
 
 # --- LLM & Agent Framework ---
-langchain>=0.3.0,<0.4.0
-langchain-core>=0.3.0,<0.4.0
-langchain-ollama>=0.2.0,<0.3.0
-langchain-community>=0.3.0,<0.4.0
-langgraph>=0.2.0,<0.3.0
+# Only langchain-core is used (the @tool decorator in core/agent.py).
+# langchain, langchain-community, langchain-ollama, and langgraph were removed:
+# nothing in the codebase imports them, and their 0.3.x/0.2.x lines reached
+# end of support in December 2026. (langchain-core 1.x is the current line.)
+langchain-core>=1.0.0,<2.0.0
 
 # --- Audio & Speech Processing ---
 SpeechRecognition>=3.10.0
-openai-whisper>=20231117
+# PyAudio is REQUIRED for microphone input (SpeechRecognition mic capture)
+# and voice input mode. Without it STT reports DEGRADED and the mic is
+# disabled. Prebuilt wheels exist for Python 3.11-3.13 on Windows, so pip
+# installs it with no compiler needed.
+PyAudio>=0.2.14
+# Single Whisper engine: faster-whisper (maintained). openai-whisper was
+# removed — it is effectively unmaintained (last release 20231117) and
+# duplicated this engine. See core/upload_pipeline.py.
 faster-whisper>=1.0.0
 sounddevice>=0.4.6
 edge-tts>=7.2.0
-numpy>=1.26.0,<2.3.0
+numpy>=1.26.0,<3.0.0
 
 # --- Multimodal & File Parsing ---
 pillow>=10.0.0
@@ -35,9 +42,10 @@ psutil>=5.9.0
 requests>=2.31.0
 ddgs>=5.0
 selenium>=4.15.0
-webdriver-manager>=4.0.0
+# NOTE: webdriver-manager was removed — Selenium 4.15+ manages the browser
+# driver automatically via Selenium Manager. GPUtil was also removed — it
+# was unmaintained since 2020 and never actually used (see core/agent.py).
 rich>=13.0.0
-GPUtil>=1.4.0
 
 # --- Optional Advanced Extras (Generative Diffusion & Experimental Stacks) ---
 # Note: Generative image/video diffusion is optional and not part of the default LUMIN experience.

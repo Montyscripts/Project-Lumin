@@ -256,7 +256,11 @@ class ModelManager:
         installed = self.list_installed_models()
         healthy = self.provider.is_healthy() if self.provider and hasattr(self.provider, "is_healthy") else False
         target = (model_name or self.get_active_model_setting() or "llama3.2:3b").strip()
-        if target in ("auto", "router", "auto-router"):
+        if target in ("auto", "router", "auto-router") or target == "cloud_brain" or target.startswith("cloud_brain:"):
+            # 'auto' — and a Cloud Brain lock, which is not an Ollama
+            # model — both mean readiness is about the local starter
+            # model the app falls back to, never about "downloading"
+            # the cloud provider.
             target = "llama3.2:3b"
 
         is_target_installed = any(

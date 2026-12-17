@@ -33,6 +33,11 @@ MODEL_SIZE_GB = {
     "codegemma:7b":          5.0,
     "qwen2.5vl:7b":          4.7,
     "minicpm-v:8b":          5.5,
+    "minicpm-v":             5.5,
+    "llama3.1:8b":           4.9,
+    "llama3.1":              4.9,
+    "dolphin3":              4.9,
+    "dolphin3:latest":       4.9,
     "dolphin-llama3:8b":     4.9,
     "dolphin-mistral:7b-v2.6-dpo-laser": 4.1,
 }
@@ -193,6 +198,21 @@ class ResourceGovernor:
         has_cuda = hw.get("cuda_available", False)
 
         overrides = []
+
+        # RAM-based model cap (CPU path): Ollama loads the whole model into
+        # system RAM, so a machine with plenty of free RAM can run much larger
+        # models than its GPU-less class cap suggests. Allow 40% of currently
+        # free RAM, capped at 12GB: a 32GB machine with 23.7GB free allows
+        # ~9.5GB models, while a genuinely low-RAM machine stays capped.
+        # The low-RAM fallbacks below can still clamp this back down.
+        ram_cap_gb = max(2.0, min(ram_free * 0.4, 12.0))
+        if ram_cap_gb > base["max_model_size_gb"]:
+            overrides.append(
+                f"RAM-BASED CAP: {ram_free}GB free RAM allows models up to "
+                f"{round(ram_cap_gb, 1)}GB on CPU (class cap was "
+                f"{base['max_model_size_gb']}GB)."
+            )
+            base["max_model_size_gb"] = round(ram_cap_gb, 1)
 
         # Forced Low-Memory / High CPU Load Fallback Logic:
         if ram_free < 3.0 or cpu_load > 90.0:

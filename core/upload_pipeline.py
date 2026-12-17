@@ -135,7 +135,6 @@ class UploadPipeline:
         self.metadata_store: Dict[str, UploadMetadata] = {}
         self.project_index: Dict[str, Any] = {}
         self.session_chunks: List[Dict[str, Any]] = []
-        self._whisper_models: Dict[str, Any] = {}
         self._faster_whisper_models: Dict[str, Any] = {}
 
         self._init_workspace()
@@ -143,11 +142,6 @@ class UploadPipeline:
 
     def cleanup(self):
         """Safely releases cached STT models and clears references to prevent native resource leaks."""
-        if hasattr(self, "_whisper_models") and self._whisper_models:
-            for k in list(self._whisper_models.keys()):
-                m = self._whisper_models.pop(k, None)
-                del m
-            self._whisper_models.clear()
         if hasattr(self, "_faster_whisper_models") and self._faster_whisper_models:
             for k in list(self._faster_whisper_models.keys()):
                 m = self._faster_whisper_models.pop(k, None)
@@ -1786,8 +1780,8 @@ class UploadPipeline:
     def parse_audio(self, file_path: str, max_duration_sec: float = 10800.0, query_hint: Optional[str] = None) -> Tuple[str, str]:
         """
         Parses audio media files (.mp3, .wav, .ogg, .flac, .m4a, .aac, .wma, .aiff, .aif, .opus, .amr, .mp2, .ac3)
-        and generates a local speech-to-text transcription using openai-whisper (medium -> small -> base),
-        faster-whisper, or SpeechRecognition with duration bounding, anti-hallucination settings,
+        and generates a local speech-to-text transcription using faster-whisper
+        (medium -> small -> base) or SpeechRecognition with duration bounding, anti-hallucination settings,
         PCM 16kHz audio normalization via ffmpeg, and honest reporting when no reliable speech is detected.
         """
         filename = os.path.basename(file_path)
@@ -1884,18 +1878,12 @@ class UploadPipeline:
 
         if not is_clean_wav and not ffmpeg_path:
             try:
-                import whisper  # noqa: F401
-                has_whisper = True
-            except Exception:
-                has_whisper = False
-
-            try:
                 from faster_whisper import WhisperModel  # noqa: F401
                 has_fw = True
             except Exception:
                 has_fw = False
 
-            if not has_whisper and not has_fw and ext != ".wav":
+            if not has_fw and ext != ".wav":
                 msg = (
                     f"Audio Media: {filename}\n\n"
                     f"Audio format '{ext.upper()[1:] if ext else 'Audio'}' requires ffmpeg for decoding and normalization to 16kHz PCM.\n\n"
@@ -1948,8 +1936,6 @@ class UploadPipeline:
         attempted_stt = False
         last_whisper_error = None
 
-        if not hasattr(self, "_whisper_models"):
-            self._whisper_models = {}
         if not hasattr(self, "_faster_whisper_models"):
             self._faster_whisper_models = {}
 
@@ -1986,105 +1972,6 @@ class UploadPipeline:
         flush_stdout()
 
         try:
-            # Determine whether openai-whisper is explicitly mocked or preferred
-            has_mocked_whisper = False
-            whisper_mod = sys.modules.get("whisper")
-            if whisper_mod is not None:
-                if hasattr(whisper_mod, "load_model") or hasattr(whisper_mod, "_mock_name") or isinstance(whisper_mod, MagicMock):
-                    has_mocked_whisper = True
-
-            has_mocked_fw = False
-            fw_mod = sys.modules.get("faster_whisper")
-            if fw_mod is not None:
-                if hasattr(fw_mod, "WhisperModel") or hasattr(fw_mod, "_mock_name") or isinstance(fw_mod, MagicMock):
-                    has_mocked_fw = True
-
-            prefer_openai_first = has_mocked_whisper and not has_mocked_fw
-
-            def _try_openai_whisper():
-                nonlocal transcript_text, engine_name, attempted_stt, last_whisper_error
-                try:
-                    import whisper
-                    if whisper is None:
-                        return False
-                    for model_size in candidate_models:
-                        try:
-                            attempted_stt = True
-                            w_model = self._whisper_models.get(model_size)
-                            if w_model is None:
-                                print(f"[STT] Loading Whisper {model_size}...")
-                                flush_stdout()
-                                logger.info(f"[STT] Loading Whisper {model_size} (first run may take a minute)...")
-                                dev = "cpu"
-                                try:
-                                    import torch
-                                    if torch.cuda.is_available():
-                                        dev = "cuda"
-                                except Exception:
-                                    dev = "cpu"
-
-                                try:
-                                    if dev == "cuda":
-                                        w_model = whisper.load_model(model_size, device="cuda")
-                                    else:
-                                        w_model = whisper.load_model(model_size)
-                                except Exception as we_dev:
-                                    if dev == "cuda":
-                                        logger.warning(f"[STT] openai-whisper load with cuda failed ({we_dev}), retrying on cpu...")
-                                        w_model = whisper.load_model(model_size, device="cpu")
-                                    else:
-                                        raise
-                                self._whisper_models[model_size] = w_model
-
-                            use_fp16 = False
-                            try:
-                                import torch
-                                use_fp16 = bool(torch.cuda.is_available()) and str(getattr(w_model, "device", "")).startswith("cuda")
-                            except Exception:
-                                use_fp16 = False
-
-                            print(f"[STT] Transcribing with Whisper {model_size}...")
-                            flush_stdout()
-                            logger.info(f"[STT] Transcribing with Whisper {model_size}...")
-                            transcribe_kwargs = {
-                                "beam_size": 1,
-                                "temperature": 0.0,
-                                "condition_on_previous_text": False,
-                                "no_speech_threshold": 0.6,
-                                "fp16": use_fp16,
-                            }
-                            is_english = False
-                            if query_hint and any(kw in query_hint.lower() for kw in ("english", "en", "lyrics", "words to this song", "transcribe")):
-                                if "english" in query_hint.lower() or " en" in query_hint.lower() or query_hint.lower().startswith("en "):
-                                    is_english = True
-                            if any(kw in filename.lower() for kw in ("english", "en_", "_en", "test_audio", "lumin_test")):
-                                is_english = True
-
-                            if is_english or (query_hint and "english" in query_hint.lower()):
-                                transcribe_kwargs["language"] = "en"
-
-                            res = w_model.transcribe(target_audio_path, **transcribe_kwargs)
-                            raw_text = (res.get("text", "") or "").strip()
-                            if raw_text:
-                                transcript_text = raw_text
-                                engine_name = f"OpenAI Whisper {model_size} (Local)"
-                                last_whisper_error = None
-                                return True
-                            else:
-                                last_whisper_error = None
-                                if not engine_name:
-                                    engine_name = f"OpenAI Whisper {model_size} (Local)"
-                                logger.debug(f"openai-whisper model '{model_size}' returned empty text, trying next fallback...")
-                        except Exception as me:
-                            last_whisper_error = f"openai-whisper ({model_size}): {me}"
-                            logger.warning(f"[STT] openai-whisper model '{model_size}' failed: {me}")
-                            continue
-                except Exception as we:
-                    if not last_whisper_error:
-                        last_whisper_error = f"openai-whisper unavailable: {we}"
-                    logger.debug(f"openai-whisper package unavailable: {we}")
-                return False
-
             def _try_faster_whisper():
                 nonlocal transcript_text, engine_name, attempted_stt, last_whisper_error
                 try:
@@ -2162,14 +2049,10 @@ class UploadPipeline:
                     logger.debug(f"faster-whisper package unavailable: {fwe}")
                 return False
 
-            if prefer_openai_first:
-                _try_openai_whisper()
-                if not transcript_text and not (attempted_stt and not last_whisper_error and engine_name):
-                    _try_faster_whisper()
-            else:
-                _try_faster_whisper()
-                if not transcript_text and not (attempted_stt and not last_whisper_error and engine_name):
-                    _try_openai_whisper()
+            # Single STT engine: faster-whisper (the maintained Whisper
+            # implementation). openai-whisper was removed: it is effectively
+            # unmaintained and duplicated this engine.
+            _try_faster_whisper()
 
             # Honest empty / failed transcription handling (no invented lyrics)
             NO_RELIABLE_SPEECH_MSG = (
@@ -2189,7 +2072,7 @@ class UploadPipeline:
                         f"Audio file '{filename}' was uploaded and registered.\n\n"
                         f"Notice: Whisper Speech-to-Text could not transcribe this file{diag}.\n\n"
                         f"To verify or install offline speech transcription:\n"
-                        f"1. Run: `pip install faster-whisper` or `pip install openai-whisper`\n"
+                        f"1. Run: `pip install faster-whisper`\n"
                         f"2. Ensure ffmpeg is available on your system PATH for audio stream decoding.\n\n"
                         f"Once Whisper is active, LUMIN will automatically transcribe spoken audio accurately."
                     )

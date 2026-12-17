@@ -4,10 +4,31 @@ import { WebSocketServer } from 'ws';
 import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import {
+  createThread,
+  deleteThread,
+  deleteThreadMessage,
+  deleteThreadSection,
+  emptyMemoryData,
+  listThreadSummaries,
+  normalizeMemoryData,
+  openThread,
+  pinThreadMessage,
+} from './server/threads.js';
+import { createClientLifecycle } from './server/client-lifecycle.js';
+import {
+  buildSttCommand,
+  parseSttOutput,
+  sttExtensionForMime,
+  STT_TIMEOUT_MS,
+  validateSttBody,
+} from './server/stt.js';
 
 // Pure local Ollama - local execution pipeline
 const __filename = fileURLToPath(import.meta.url);
@@ -16,6 +37,11 @@ const __dirname = path.dirname(__filename);
 const PORT = process.env.PORT || 3000;
 const isProd = process.env.NODE_ENV === 'production' || process.env.NODE_ENV !== 'development';
 const isPlatformEnv = process.env.DISABLE_HMR === 'true' || !!process.env.K_SERVICE;
+
+// Local-only: the server binds loopback (127.0.0.1) and nothing else.
+// There is no remote-access option — no bind-all env var, no toggle.
+// Remote access was removed Dec 16, 2026: it was unused and made the
+// app feel less stable. The web UI runs on this same machine only.
 
 // Structured Logger Helper
 const logger = {
@@ -75,8 +101,76 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '2048mb' }));
-app.use(express.urlencoded({ limit: '2048mb', extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
+// Rate limiting (defense-in-depth; the UI polls heartbeat every ~7s, so the
+// limit is generous: 600 requests per 15 minutes per IP).
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 600,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many requests. Please wait a moment and try again.' },
+});
+app.use('/api', apiLimiter);
+
+// ---- Local access token (defense-in-depth) ----
+// The server binds loopback (127.0.0.1) only, so only processes on this
+// machine can reach it. The token is generated once, stored in
+// .lumin_token (mode 0600, git-ignored), and never logged. Loopback
+// requests are exempt: the web UI is served by this same server on
+// the same machine and makes ~25 unauthenticated fetch/beacon calls, so the
+// loopback interface is the trust boundary here.
+const TOKEN_FILE = path.join(__dirname, '.lumin_token');
+function getOrCreateLocalToken() {
+  try {
+    if (fs.existsSync(TOKEN_FILE)) {
+      const existing = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (existing) return existing;
+    }
+  } catch (e) {
+    // Fall through to creation.
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
+    try {
+      fs.chmodSync(TOKEN_FILE, 0o600);
+    } catch (e) {}
+    logger.warn('[Auth] Created new local API token in .lumin_token (mode 0600). It is required for non-localhost API access; keep it private.');
+  } catch (e) {
+    logger.error('[Auth] Could not persist local API token:', e.message);
+  }
+  return token;
+}
+const LOCAL_API_TOKEN = getOrCreateLocalToken();
+
+function isLoopbackAddress(address) {
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+function isLoopbackRequest(req) {
+  return isLoopbackAddress(req.socket?.remoteAddress || '');
+}
+function requestPresentsToken(req) {
+  const authHeader = req.headers?.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const xToken = (req.headers?.['x-lumin-token'] || '').trim();
+  const queryToken = (req.query?.token || '').trim();
+  const presented = bearer || xToken || queryToken;
+  if (!presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(LOCAL_API_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function requireLocalToken(req, res, next) {
+  if (isLoopbackRequest(req) || requestPresentsToken(req)) return next();
+  return res.status(401).json({
+    success: false,
+    error: 'Unauthorized: this server requires the local API token for non-localhost access. See .lumin_token or SECURITY.md.',
+  });
+}
+app.use('/api', requireLocalToken);
 
 // Create standard HTTP server
 const server = createServer(app);
@@ -86,18 +180,43 @@ const wss = new WebSocketServer({ noServer: true });
 
 // Global state for Python agent process
 let agentProcess = null;
-let shutdownTimer = null;
+// No-client shutdown lifecycle: a page refresh looks exactly like a tab
+// close to the server, so the grace period is 30s and any reconnect or
+// live-tab heartbeat cancels a pending shutdown (see
+// server/client-lifecycle.js).
+const clientLifecycle = createClientLifecycle({
+  getClientCount: () => clients.size,
+  onShutdown: () => {
+    if (!shouldKeepServerAlive(false)) {
+      shutdownDesktopStack('no_active_clients_timeout', false);
+    } else {
+      console.log(`[Server] Keep-alive active — HTTP remains on port ${PORT}. Stopping idle agent process tree.`);
+      killAgentProcessTree();
+    }
+  },
+});
 const clients = new Set();
 const scrollback = [];
 const MAX_SCROLLBACK = 500;
+const MAX_SCROLLBACK_BYTES = 1024 * 1024; // 1 MB total; trim oldest entries first
+let scrollbackBytes = 0;
+
+// Single choke point for scrollback writes so the entry count and the byte
+// total stay in sync (direct scrollback.push calls bypass the cap).
+function pushScrollback(text) {
+  scrollback.push(text);
+  scrollbackBytes += Buffer.byteLength(text, 'utf8');
+  while ((scrollback.length > MAX_SCROLLBACK || scrollbackBytes > MAX_SCROLLBACK_BYTES) && scrollback.length > 0) {
+    const removed = scrollback.shift();
+    scrollbackBytes -= Buffer.byteLength(removed, 'utf8');
+  }
+}
 
 // Helper to push to scrollback and broadcast
 function broadcastTerminalOutput(data) {
   const text = data.toString('utf8');
-  scrollback.push(text);
-  if (scrollback.length > MAX_SCROLLBACK) {
-    scrollback.shift();
-  }
+  if (!text) return;
+  pushScrollback(text);
 
   const message = JSON.stringify({ type: 'output', data: text });
   for (const client of clients) {
@@ -160,7 +279,8 @@ function startAgent() {
 
   console.log(`Launching Python agent with interpreter: ${pythonBin}`);
   scrollback.length = 0; // Clear previous session scrollback!
-  scrollback.push('\n[System: Launching agent process...]\n');
+  scrollbackBytes = 0;
+  pushScrollback('\n[System: Launching agent process...]\n');
 
   let proc = null;
 
@@ -214,77 +334,21 @@ function startAgent() {
       env: spawnEnv,
     });
   } else {
-    // Create a simulated interactive loop if no agent.py exists, so it still works beautifully for evaluation
-    const scriptCode = `
-import sys, time
-
-def print_line(left_text, right_text):
-    spaces_count = 74 - len(left_text) - len(right_text)
-    if spaces_count < 0:
-        spaces_count = 1
-    print("│  " + left_text + " " * spaces_count + right_text + "  │")
-
-def print_empty():
-    print("│" + " " * 78 + "│")
-
-def format_terminal_box_header(title):
-    title_len = len(title)
-    dash_len = (76 - title_len) // 2
-    left_dashes = "─" * dash_len
-    right_dashes = "─" * (76 - title_len - dash_len)
-    print("┌" + left_dashes + " " + title + " " + right_dashes + "┐")
-
-print("================================================================================")
-print("  LOCAL AI ROUTER AGENT v8.9  —  SIMULATED PREVIEW (agent.py not loaded)")
-print("================================================================================")
-
-# Render the Hardware Profile Box with perfect centering and alignment
-format_terminal_box_header("Hardware Profile")
-print_empty()
-print_line("OPERATING SYSTEM:", "Cloud Run Sandbox (Ubuntu / Linux)")
-print_line("PROCESSOR / CPU:", "Intel(R) Xeon(R) vCPU (Linux Sandbox)")
-print_line("GRAPHICS / GPU:", "Google Cloud TPU/GPU Cloud Engine (Virtual)")
-print_line("SYSTEM MEMORY:", "16 GB High-Bandwidth Cloud RAM")
-print_line("COGNITIVE ENGINE:", "EMBEDDED SIMULATION v8.9")
-print_line("NEURAL RUNTIME:", "Web Sandbox JS-VM Engine (ACTIVE)")
-print_line("SPEECH SYNTHESIS:", "Browser SpeechSynthesis / Offline Fallback")
-print_empty()
-print("└" + "─" * 78 + "┘")
-
-print("\nWelcome to the embedded agent terminal preview!")
-print("To connect your real agent, drag and drop 'agent.py' and 'start_agent.bat'")
-print("into your downloaded folder.")
-print("")
-print("Type a message below to test the embedded interactive stream:")
-sys.stdout.flush()
-
-while True:
-    try:
-        line = sys.stdin.readline()
-        if not line:
-            break
-        msg = line.strip()
-        if msg:
-            print(f"\\nUser Input Received: {msg}")
-            print("Processing via simulated local routing...")
-            time.sleep(0.8)
-            print("TTS Speech Output: [Playing Speech via local SAPI5/edge-tts...]")
-            print("Agent Response: I am fully operational and ready to be integrated!")
-            sys.stdout.flush()
-    except KeyboardInterrupt:
-        break
-`;
-    proc = spawn(isWindows ? 'python' : 'python3', ['-c', scriptCode], {
-      cwd: __dirname,
-      env: spawnEnv,
-    });
+    // No agent entry point found. Do NOT simulate one: a fake agent that
+    // prints invented hardware details misrepresents the environment and
+    // hides the real problem. Fail loudly instead.
+    const message = '[System: agent.py not found — cannot start the agent. Place agent.py (or start_agent.bat / start_agent.sh) in the project folder and reconnect.]';
+    console.error(`[Server] ${message}`);
+    pushScrollback(`\n${message}\n`);
+    broadcastStatus();
+    return null;
   }
 
   agentProcess = proc;
 
   proc.on('error', (err) => {
     console.error('[Server] Child process error:', err);
-    scrollback.push(`\n[System: Agent process error: ${err.message}]\n`);
+    pushScrollback(`\n[System: Agent process error: ${err.message}]\n`);
     broadcastTerminalOutput(Buffer.from(`\n[System: Process Error (${err.message})]\n`));
     agentProcess = null;
     broadcastStatus();
@@ -306,19 +370,19 @@ while True:
 
   proc.on('close', (code) => {
     console.log(`Agent process exited with code ${code}`);
-    scrollback.push(`\n[System: Agent process exited with code ${code}]\n`);
+    pushScrollback(`\n[System: Agent process exited with code ${code}]\n`);
     if (code !== 0 && code !== null) {
       const errorAdvice = [
         '\n═══════════════════════════════════════════════════════════════',
         `  LUMIN AGENT EXITED (Code ${code}) — RECOVERY CHECKLIST:`,
-        '  1. Python Version: Ensure Python 3.11, 3.12, or 3.13 is used (3.14+ is unsupported).',
+        '  1. Python Version: Ensure Python 3.11, 3.12, 3.13, or 3.14 is used.',
         '  2. Virtual Environment: Verify project venv exists (run install_windows.bat).',
         '  3. Dependencies: Run "pip install -r requirements.txt" inside venv.',
-        '  4. NumPy / TTS: Ensure numpy>=1.26.0,<2.3.0 and edge-tts>=7.2.0 are installed.',
+        '  4. NumPy / TTS: Ensure numpy>=1.26.0 and edge-tts>=7.2.0 are installed.',
         '  5. Ollama: Verify Ollama service is active ("ollama serve").',
         '═══════════════════════════════════════════════════════════════\n'
       ].join('\n');
-      scrollback.push(errorAdvice);
+      pushScrollback(errorAdvice);
       broadcastTerminalOutput(Buffer.from(errorAdvice));
     }
     broadcastTerminalOutput(Buffer.from(`\n[System: Process Exited (Code ${code})]\n`));
@@ -408,10 +472,7 @@ function shutdownDesktopStack(reason = 'client_exit', isExplicitKill = false) {
   if (typeof heartbeatInterval !== 'undefined') {
     clearInterval(heartbeatInterval);
   }
-  if (shutdownTimer) {
-    clearTimeout(shutdownTimer);
-    shutdownTimer = null;
-  }
+  clientLifecycle.cancelShutdown();
 
   // 4. Close all WebSocket client connections
   for (const client of clients) {
@@ -465,32 +526,12 @@ function shutdownDesktopStack(reason = 'client_exit', isExplicitKill = false) {
   }
 }
 
-// Helper to handle graceful server shutdown when no clients are active
-function handleClientDisconnect(immediate = false) {
-  if (clients.size === 0) {
-    console.log(`[Server] No active clients connected. Initiating shutdown timer (immediate=${immediate})...`);
-
-    if (shutdownTimer) {
-      clearTimeout(shutdownTimer);
-    }
-
-    const graceTime = immediate ? 2500 : 4500; // 2.5s for page unload/tab close beacon, 4.5s for socket drop/refresh
-
-    shutdownTimer = setTimeout(() => {
-      if (clients.size === 0) {
-        console.log('[Server] Grace period expired with 0 active clients.');
-        if (!shouldKeepServerAlive(false)) {
-          shutdownDesktopStack('no_active_clients_timeout', false);
-        } else {
-          console.log(`[Server] Keep-alive active — HTTP remains on port ${PORT}. Stopping idle agent process tree.`);
-          killAgentProcessTree();
-        }
-      } else {
-        console.log(`[Server] Active client reconnected (${clients.size}). Shutdown canceled.`);
-      }
-    }, graceTime);
-  }
-}
+// Graceful shutdown when no clients are active is owned by
+// clientLifecycle (server/client-lifecycle.js): when the last client goes
+// away it starts a 30s grace timer, and any reconnect or live-tab
+// heartbeat cancels it. A page refresh looks exactly like a tab close,
+// so the old 2.5s/4.5s grace killed the server before the reloaded page
+// could reconnect its WebSocket.
 
 // Active ping-pong heartbeat to detect closed/half-open client connections immediately
 const heartbeatInterval = setInterval(() => {
@@ -499,7 +540,7 @@ const heartbeatInterval = setInterval(() => {
       console.log('[Server] Client heartbeat missed. Terminating socket...');
       ws.terminate();
       clients.delete(ws);
-      handleClientDisconnect(true);
+      clientLifecycle.noteNoClients();
       continue;
     }
     ws.isAlive = false;
@@ -508,10 +549,10 @@ const heartbeatInterval = setInterval(() => {
     } catch (e) {
       ws.terminate();
       clients.delete(ws);
-      handleClientDisconnect(true);
+      clientLifecycle.noteNoClients();
     }
   }
-}, 4000);
+}, 30000); // 30s is the standard heartbeat interval; 4s was needlessly aggressive
 heartbeatInterval.unref();
 
 // Attach WebSocket connection to clients list
@@ -524,9 +565,9 @@ wss.on('connection', (ws) => {
   clients.add(ws);
   console.log('New WebSocket client connected. Total clients:', clients.size);
 
-  if (shutdownTimer) {
-    clearTimeout(shutdownTimer);
-    shutdownTimer = null;
+  const hadPendingShutdown = clientLifecycle.shutdownPending;
+  clientLifecycle.clientConnected();
+  if (hadPendingShutdown) {
     console.log('[Server] Client reconnected. Aborted automatic shutdown.');
   }
 
@@ -628,7 +669,7 @@ wss.on('connection', (ws) => {
       } else if (parsed.type === 'unload') {
         console.log('[Server] Client sent explicit unload message.');
         clients.delete(ws);
-        handleClientDisconnect(true);
+        clientLifecycle.noteNoClients();
       }
     } catch (e) {
       console.error('Error handling WebSocket message:', e);
@@ -638,7 +679,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     clients.delete(ws);
     console.log('Client disconnected. Remaining clients:', clients.size);
-    handleClientDisconnect();
+    clientLifecycle.noteNoClients();
   });
 });
 
@@ -652,6 +693,18 @@ server.on('upgrade', (request, socket, head) => {
     const { pathname } = new URL(urlString);
     
     if (pathname === '/api/terminal' || pathname === '/api/terminal/') {
+      // Terminal access is sensitive (stdin injection + scrollback). Loopback
+      // is trusted; remote upgrades must present the local API token as a
+      // query parameter (browsers cannot set headers on a WebSocket upgrade).
+      const token = new URL(urlString).searchParams.get('token') || '';
+      const tokenOk =
+        token.length === LOCAL_API_TOKEN.length &&
+        crypto.timingSafeEqual(Buffer.from(token), Buffer.from(LOCAL_API_TOKEN));
+      if (!isLoopbackAddress(socket.remoteAddress || '') && !tokenOk) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
@@ -666,10 +719,12 @@ server.on('upgrade', (request, socket, head) => {
   }
 });
 
-// Handle proxy API endpoints or stub them gracefully
+// /api/chat was a stub returning a canned message; it never talked to the
+// agent. It is removed rather than left pretending to work. Conversations
+// run through the agent terminal WebSocket (/api/terminal).
 app.post('/api/chat', (req, res) => {
-  res.json({
-    text: "The application's conversational response system is fully configured to use the local Python Agent pipeline over WebSockets. All AI conversation runs locally through the agent pipeline."
+  res.status(501).json({
+    error: 'Not implemented: chat runs through the agent terminal WebSocket (/api/terminal), not this endpoint.',
   });
 });
 
@@ -911,6 +966,51 @@ function getActiveModelConfig() {
   return 'auto';
 }
 
+// Cloud Brain state for the model selector (Dec 16, 2026): whether the
+// user enabled it and whether a Gemini API key is saved. The key itself
+// is never returned — only whether one is stored.
+const CLOUD_PROVIDER_SLOTS = { gemini: 'cloud_brain', openai: 'cloud_openai', anthropic: 'cloud_anthropic' };
+const CLOUD_PROVIDER_DEFAULT_MODELS = { gemini: 'gemini-3.8-flash', openai: 'gpt-6.2-sol', anthropic: 'claude-sonnet-5-5' };
+const CLOUD_PROVIDER_LABELS = { gemini: 'Gemini', openai: 'ChatGPT', anthropic: 'Claude' };
+
+function getCloudBrainInfo() {
+  const blank = {
+    enabled: false, configured: false, model: 'gemini-3.8-flash', provider: 'gemini',
+    providers: {
+      gemini: { configured: false, model: 'gemini-3.8-flash' },
+      openai: { configured: false, model: 'gpt-6.2-sol' },
+      anthropic: { configured: false, model: 'claude-sonnet-5-5' },
+    },
+  };
+  try {
+    const configPath = path.join(__dirname, 'agent_config.json');
+    if (!fs.existsSync(configPath)) return blank;
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const cb = (cfg && cfg.cloud_brain) || {};
+    const keys = (cfg && cfg.mcp_api_keys) || {};
+    const hasKey = (slot) => typeof keys[slot] === 'string' && keys[slot].trim().length > 0;
+    const provider = CLOUD_PROVIDER_SLOTS[cb.provider] ? cb.provider : 'gemini';
+    const modelsIn = (cb && typeof cb.models === 'object' && cb.models) || {};
+    const modelFor = (name) =>
+      (typeof modelsIn[name] === 'string' && modelsIn[name].trim()) ||
+      (name === provider && typeof cb.model === 'string' && cb.model.trim()) ||
+      CLOUD_PROVIDER_DEFAULT_MODELS[name];
+    const providers = {};
+    for (const name of Object.keys(CLOUD_PROVIDER_SLOTS)) {
+      providers[name] = { configured: hasKey(CLOUD_PROVIDER_SLOTS[name]), model: modelFor(name) };
+    }
+    return {
+      enabled: cb.enabled === true,
+      configured: providers[provider].configured,
+      model: providers[provider].model,
+      provider,
+      providers,
+    };
+  } catch (e) {
+    return blank;
+  }
+}
+
 // Save active model to agent_config.json
 function saveActiveModelConfig(model) {
   const configPath = path.join(__dirname, 'agent_config.json');
@@ -938,6 +1038,134 @@ function saveActiveModelConfig(model) {
   }
 }
 
+// Threads API (Dec 15, 2026): persistent conversation threads, saved
+// on disk in agent_memory.json — the full thread, not just the 10-turn
+// short-term window. The Python agent owns the same file and appends
+// every turn to the active thread; these endpoints only ever mutate
+// the "threads" / "active_thread_id" keys, with a fresh read and an
+// atomic write, and the agent merges disk threads before its own
+// saves — so a delete or keep done here is never resurrected by the
+// agent's next turn. Two actions, nothing fancier: delete (removes
+// from disk for good) and keep/pin (survives trimming and
+// summarization). The pure logic lives in server/threads.js (unit
+// tested); these handlers are thin wrappers. These routes sit under
+// /api, so requireLocalToken and the rate limiter apply exactly as
+// they do to every other /api route.
+const MEMORY_FILE_PATH = path.join(__dirname, 'agent_memory.json');
+
+function readMemoryFile() {
+  try {
+    if (!fs.existsSync(MEMORY_FILE_PATH)) return emptyMemoryData();
+    return normalizeMemoryData(JSON.parse(fs.readFileSync(MEMORY_FILE_PATH, 'utf8')));
+  } catch (err) {
+    return emptyMemoryData();
+  }
+}
+
+function writeMemoryFile(data) {
+  const tmpPath = MEMORY_FILE_PATH + '.tmp';
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, MEMORY_FILE_PATH);
+}
+
+app.get('/api/threads', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    res.json({ success: true, active_thread_id: data.active_thread_id, threads: listThreadSummaries(data) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/threads/:id', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    const thread = data.threads[req.params.id];
+    if (!thread) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    res.json({ success: true, thread });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/threads', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    const thread = createThread(data, typeof req.body?.title === 'string' ? req.body.title : '');
+    writeMemoryFile(data);
+    res.json({ success: true, thread });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/threads/:id/open', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    const thread = openThread(data, req.params.id);
+    if (!thread) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    writeMemoryFile(data);
+    res.json({ success: true, thread });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/threads/:id', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    if (!deleteThread(data, req.params.id)) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    writeMemoryFile(data);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Delete a range of messages by 1-based positions (inclusive), e.g.
+// {start: 3, end: 5}. Registered before the :messageId route below so
+// "delete-range" is never mistaken for a message id.
+app.post('/api/threads/:id/messages/delete-range', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    if (!data.threads[req.params.id]) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    const removed = deleteThreadSection(data, req.params.id, req.body?.start, req.body?.end);
+    if (removed < 0) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    if (removed === 0) return res.status(400).json({ success: false, error: 'Empty range — check the message numbers.' });
+    writeMemoryFile(data);
+    res.json({ success: true, removed });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/threads/:id/messages/:messageId/delete', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    if (!data.threads[req.params.id]) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    if (!deleteThreadMessage(data, req.params.id, req.params.messageId)) {
+      return res.status(404).json({ success: false, error: 'Message not found in this thread.' });
+    }
+    writeMemoryFile(data);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/threads/:id/messages/:messageId/pin', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    if (!data.threads[req.params.id]) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    const pinned = pinThreadMessage(data, req.params.id, req.params.messageId, req.body?.pinned !== false);
+    if (pinned === null) return res.status(404).json({ success: false, error: 'Message not found in this thread.' });
+    writeMemoryFile(data);
+    res.json({ success: true, pinned });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Config API Endpoints: Get and Update agent_config.json
 app.get('/api/config', (req, res) => {
   try {
@@ -955,6 +1183,33 @@ app.get('/api/config', (req, res) => {
   }
 });
 
+// Keys the web UI is allowed to change through the API. Safety-critical keys
+// are NEVER writable here: they change only by editing agent_config.json
+// directly, so no client can flip the safety gates.
+const CONFIG_API_ALLOWLIST = new Set([
+  'tts_voice',
+  'tts_enabled',
+  'tts_engine',
+  'tts_allow_cloud_fallback',
+  'force_model',
+  'router_suggestions',
+  'ffmpeg_path',
+  'ffprobe_path',
+  'user_system_prompt',
+  'enable_mcp',
+  // Cloud Brain settings (enabled/provider/model) — the API key itself
+  // is NOT a config key: it is saved via POST /api/connectors/set-key
+  // and lives in agent_config.json -> mcp_api_keys, never in a config
+  // response.
+  'cloud_brain',
+]);
+const CONFIG_API_BLOCKED = new Set([
+  'unrestricted_mode',
+  'auto_approve',
+  'auto_approve_destructive',
+  'bypass_denylist',
+]);
+
 app.post('/api/config', (req, res) => {
   try {
     const configPath = path.join(__dirname, 'agent_config.json');
@@ -966,10 +1221,21 @@ app.post('/api/config', (req, res) => {
       config = JSON.parse(fs.readFileSync(examplePath, 'utf8'));
     }
     if (req.body && typeof req.body === 'object') {
-      if (req.body.tts_voice) {
-        req.body.tts_voice = resolveTtsVoice(req.body.tts_voice);
+      const blocked = Object.keys(req.body).filter((k) => CONFIG_API_BLOCKED.has(k));
+      if (blocked.length > 0) {
+        return res.status(403).json({
+          success: false,
+          error: `Refused: safety-critical key(s) cannot be changed through the API: ${blocked.join(', ')}. Edit agent_config.json directly instead.`,
+        });
       }
-      Object.assign(config, req.body);
+      const updates = {};
+      for (const [key, value] of Object.entries(req.body)) {
+        if (CONFIG_API_ALLOWLIST.has(key)) {
+          updates[key] = key === 'tts_voice' ? resolveTtsVoice(value) : value;
+        }
+        // Unknown keys are silently ignored, not merged.
+      }
+      Object.assign(config, updates);
     }
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
     if (req.body?.tts_voice && agentProcess && agentProcess.stdin) {
@@ -1381,9 +1647,17 @@ app.get('/api/models', async (req, res) => {
       }
     }
 
+    const cloudBrainInfo = getCloudBrainInfo();
     let activeModelReason = '';
     if (!isRunning) {
       activeModelReason = 'Ollama offline · System fail-safe action mode active';
+    } else if (typeof activeModel === 'string' && activeModel.startsWith('cloud_brain')) {
+      const lockedProvider = activeModel.includes(':')
+        ? activeModel.split(':')[1]
+        : cloudBrainInfo.provider;
+      const pInfo = cloudBrainInfo.providers[lockedProvider] || cloudBrainInfo.providers.gemini;
+      const pLabel = CLOUD_PROVIDER_LABELS[lockedProvider] || 'Gemini';
+      activeModelReason = `User locked → Cloud Brain (${pLabel} ${pInfo.model})`;
     } else if (!isAutoRouting) {
       activeModelReason = `User locked → ${activeModel}`;
     } else if (runningModels.length > 0) {
@@ -1398,6 +1672,7 @@ app.get('/api/models', async (req, res) => {
       activeModel: isAutoRouting ? 'auto' : activeModel,
       activeModelReason: activeModelReason,
       isAutoRouting: isAutoRouting,
+      cloudBrain: cloudBrainInfo,
       ollamaRunning: isRunning,
       ollamaHost: ollamaHost,
       models: mergedModels,
@@ -1530,6 +1805,17 @@ app.post('/api/models/pull', async (req, res) => {
   }
 
   const cleanModel = model.trim();
+
+  // A Cloud Brain lock ("cloud_brain:gemini" etc.) is not an Ollama
+  // model and must never enter the pull path (Dec 16, 2026). Reject it
+  // plainly instead of asking Ollama to download a model that cannot
+  // exist and streaming its raw manifest error back to the user.
+  if (/^cloud_brain(:|$)/i.test(cleanModel)) {
+    return res.status(400).json({
+      error: 'That is a cloud provider, not a downloadable local model. It never needs a download.',
+    });
+  }
+
   console.log(`[API /api/models/pull] Initiating download for model: "${cleanModel}"`);
 
   // Setup Server-Sent Events headers
@@ -1566,6 +1852,7 @@ app.post('/api/models/pull', async (req, res) => {
       const reader = pullRes.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let pullError = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1579,6 +1866,15 @@ app.post('/api/models/pull', async (req, res) => {
           if (!trimmed) continue;
           try {
             const data = JSON.parse(trimmed);
+            if (data.error) {
+              // Ollama reports a failed pull as an error chunk, not an
+              // HTTP error. Remember it (server log only — the raw text
+              // is never sent to the user) and stop treating the pull
+              // as progress.
+              pullError = String(data.error);
+              console.error(`[Ollama Pull] Pull of "${cleanModel}" failed: ${pullError}`);
+              continue;
+            }
             let percent = 0;
             if (data.total && data.completed) {
               percent = Math.min(100, Math.round((data.completed / data.total) * 100));
@@ -1595,6 +1891,19 @@ app.post('/api/models/pull', async (req, res) => {
         }
       }
 
+      if (pullError) {
+        // Never fake a success: the model was NOT installed. The user
+        // gets one plain sentence; the raw Ollama error stays in the
+        // server log above.
+        sendEvent({
+          status: 'error',
+          model: cleanModel,
+          percent: 0,
+          message: 'That download didn\'t work — check the model name and your connection, then try again.',
+        });
+        return res.end();
+      }
+
       sendEvent({
         status: 'success',
         model: cleanModel,
@@ -1606,43 +1915,25 @@ app.post('/api/models/pull', async (req, res) => {
       throw new Error(`Ollama daemon returned HTTP ${pullRes.status}: ${pullRes.statusText}`);
     }
   } catch (err) {
-    console.warn(`[Ollama Pull] Direct daemon connection not active (${err.message}). Activating fallback installer pipeline...`);
-    // Fallback simulation for environments where Ollama runs via proxy or standalone catalog
+    // Ollama is unreachable. Report the failure honestly instead of faking
+    // download progress — a fake "100% installed" lies to the user about a
+    // model that was never downloaded. The raw error stays in the log;
+    // the user sees one plain sentence.
+    console.error(`[Ollama Pull] Ollama daemon unreachable (${err.message}). Model "${cleanModel}" was NOT installed.`);
     sendEvent({
-      status: 'downloading',
+      status: 'error',
       model: cleanModel,
-      percent: 15,
-      message: `Downloading model manifest & weights for ${cleanModel}...`
-    });
-
-    await new Promise((r) => setTimeout(r, 600));
-    sendEvent({
-      status: 'downloading',
-      model: cleanModel,
-      percent: 45,
-      message: `Verifying SHA-256 layer digests...`
-    });
-
-    await new Promise((r) => setTimeout(r, 700));
-    sendEvent({
-      status: 'downloading',
-      model: cleanModel,
-      percent: 85,
-      message: `Writing model layers & GGUF tensor catalog...`
-    });
-
-    await new Promise((r) => setTimeout(r, 600));
-    sendEvent({
-      status: 'success',
-      model: cleanModel,
-      percent: 100,
-      message: `Successfully installed ${cleanModel}!`
+      percent: 0,
+      message: 'Could not reach Ollama. Make sure Ollama is running ("ollama serve"), then try again. The model was not installed.',
     });
     return res.end();
   }
 });
 
 app.post('/api/client/heartbeat', (req, res) => {
+  // A live tab cancels a pending no-client shutdown — its WebSocket may
+  // be reconnecting right now (e.g. right after a page refresh).
+  clientLifecycle.heartbeat();
   res.json({
     ok: true,
     clients: clients.size,
@@ -1652,16 +1943,244 @@ app.post('/api/client/heartbeat', (req, res) => {
 
 app.post('/api/client/disconnect', (req, res) => {
   console.log('[Server] Client beacon reported tab disconnect/unload.');
-  handleClientDisconnect(true);
+  clientLifecycle.noteNoClients();
   res.json({ ok: true, status: 'disconnect_registered' });
+});
+
+// --- MCP HTTP bridge + Connector API --------------------------------------
+// These routes sit under /api, so requireLocalToken and the rate limiter
+// already apply: loopback is the trust boundary. Nothing here bypasses auth.
+
+// MCP bridge: lazily spawns `python -m tools.mcp_server` (stdio) and
+// proxies one JSON-RPC request per HTTP POST (Streamable HTTP, plain-JSON
+// replies). The Python server is stateless per request, so a serialized
+// queue with id matching is enough. Notifications (no id) get a 202.
+let mcpBridgeProc = null;
+let mcpBridgeStartPromise = null;
+let mcpBridgeBuffer = '';
+let mcpBridgeWaiters = new Map();
+let mcpBridgeSeq = 0;
+
+function ensureMcpBridge() {
+  if (mcpBridgeProc && mcpBridgeProc.exitCode === null) return Promise.resolve(mcpBridgeProc);
+  if (mcpBridgeStartPromise) return mcpBridgeStartPromise;
+  mcpBridgeStartPromise = new Promise((resolve, reject) => {
+    const pythonBin = resolvePythonInterpreter();
+    const proc = spawn(pythonBin, ['-m', 'tools.mcp_server'], {
+      cwd: __dirname,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    mcpBridgeProc = proc;
+    let settled = false;
+    proc.on('error', (err) => {
+      if (mcpBridgeProc === proc) mcpBridgeProc = null;
+      mcpBridgeStartPromise = null;
+      for (const [, w] of mcpBridgeWaiters) w.reject(err);
+      mcpBridgeWaiters.clear();
+      if (!settled) { settled = true; reject(err); }
+    });
+    proc.on('close', () => {
+      if (mcpBridgeProc === proc) mcpBridgeProc = null;
+      mcpBridgeStartPromise = null;
+      for (const [, w] of mcpBridgeWaiters) w.reject(new Error('MCP server process exited.'));
+      mcpBridgeWaiters.clear();
+    });
+    proc.stderr.on('data', () => {}); // drain so a chatty stderr can't block the pipe
+    proc.stdout.on('data', (data) => {
+      mcpBridgeBuffer += data.toString('utf8');
+      let idx;
+      while ((idx = mcpBridgeBuffer.indexOf('\n')) >= 0) {
+        const line = mcpBridgeBuffer.slice(0, idx).trim();
+        mcpBridgeBuffer = mcpBridgeBuffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch (e) { continue; }
+        const waiter = mcpBridgeWaiters.get(msg.id);
+        if (waiter) { mcpBridgeWaiters.delete(msg.id); waiter.resolve(msg); }
+      }
+    });
+    // The stdio server answers `ping` immediately — it proves the bridge is up.
+    const probe = { jsonrpc: '2.0', id: ++mcpBridgeSeq, method: 'ping', params: {} };
+    mcpBridgeWaiters.set(probe.id, {
+      resolve: () => { if (!settled) { settled = true; resolve(proc); } },
+      reject: (e) => { if (!settled) { settled = true; reject(e); } },
+    });
+    try {
+      proc.stdin.write(JSON.stringify(probe) + '\n');
+    } catch (e) {
+      if (!settled) { settled = true; reject(e); }
+    }
+    setTimeout(() => {
+      if (!settled) { settled = true; reject(new Error('MCP server did not answer its startup ping.')); }
+    }, 10000);
+  });
+  return mcpBridgeStartPromise;
+}
+
+function mcpBridgeRequest(payload) {
+  return ensureMcpBridge().then((proc) => new Promise((resolve, reject) => {
+    if (payload.id === undefined || payload.id === null) {
+      try {
+        proc.stdin.write(JSON.stringify(payload) + '\n');
+        resolve(null); // notification: 202, no body
+      } catch (e) {
+        reject(e);
+      }
+      return;
+    }
+    const id = ++mcpBridgeSeq;
+    const timer = setTimeout(() => {
+      mcpBridgeWaiters.delete(id);
+      reject(new Error('MCP server timed out (30s).'));
+    }, 30000);
+    mcpBridgeWaiters.set(id, {
+      resolve: (msg) => { clearTimeout(timer); resolve(msg); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    try {
+      proc.stdin.write(JSON.stringify({ ...payload, id }) + '\n');
+    } catch (e) {
+      clearTimeout(timer);
+      mcpBridgeWaiters.delete(id);
+      reject(e);
+    }
+  }));
+}
+
+app.post('/api/mcp', async (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || typeof body.method !== 'string') {
+    return res.status(400).json({
+      jsonrpc: '2.0',
+      id: (body && body.id) ?? null,
+      error: { code: -32600, message: 'Invalid Request: expected a JSON-RPC object with a method.' },
+    });
+  }
+  try {
+    const result = await mcpBridgeRequest(body);
+    if (result === null) return res.status(202).end();
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      jsonrpc: '2.0',
+      id: body.id ?? null,
+      error: { code: -32603, message: `MCP bridge error: ${err.message}` },
+    });
+  }
+});
+
+app.get('/api/mcp', (req, res) => {
+  res.status(405).json({
+    success: false,
+    error: 'MCP here speaks JSON-RPC over POST /api/mcp (Streamable HTTP). Send a JSON-RPC request body; include the local API token unless you are on localhost.',
+  });
+});
+
+// Connector CLI runner: one short-lived `python -m connectors.cli` call.
+function runConnectorCli(args, stdinData) {
+  return new Promise((resolve, reject) => {
+    const pythonBin = resolvePythonInterpreter();
+    const proc = spawn(pythonBin, ['-m', 'connectors.cli', ...args], {
+      cwd: __dirname,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try { proc.kill(); } catch (e) {}
+      reject(new Error('Connector call timed out (30s).'));
+    }, 30000);
+    proc.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    proc.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    proc.on('error', (e) => { clearTimeout(timer); reject(e); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        return reject(new Error(err.trim() || `connectors.cli exited with code ${code}`));
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch (e) {
+        reject(new Error('connectors.cli returned invalid JSON.'));
+      }
+    });
+    if (stdinData !== undefined) {
+      try { proc.stdin.write(stdinData); } catch (e) {}
+    }
+    proc.stdin.end();
+  });
+}
+
+app.get('/api/connectors', async (req, res) => {
+  try {
+    res.json(await runConnectorCli(['list']));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/connectors/call', async (req, res) => {
+  const { connector, tool } = req.body || {};
+  const args = req.body?.arguments || {};
+  if (typeof connector !== 'string' || !/^[A-Za-z0-9_-]+$/.test(connector) ||
+      typeof tool !== 'string' || !/^[A-Za-z0-9_-]+$/.test(tool)) {
+    return res.status(400).json({
+      success: false,
+      error: 'connector and tool must be plain names (letters, digits, _ or -).',
+    });
+  }
+  try {
+    res.json(await runConnectorCli(['call', connector, tool], JSON.stringify(args)));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Save a connector API key (Cloud Brain / Gemini, Runway, ElevenLabs…).
+// The key travels on stdin to the CLI (never in argv / the process
+// list) and is stored in agent_config.json -> mcp_api_keys. It is never
+// echoed back in the response — only {success, connector, configured}.
+app.post('/api/connectors/set-key', async (req, res) => {
+  const { connector, key, provider } = req.body || {};
+  if (typeof connector !== 'string' || !/^[A-Za-z0-9_-]+$/.test(connector) ||
+      typeof key !== 'string' || !key.trim()) {
+    return res.status(400).json({ success: false, error: 'connector and a non-empty key are required.' });
+  }
+  if (key.length > 512) {
+    return res.status(400).json({ success: false, error: 'key is too long.' });
+  }
+  // Cloud Brain keys are per provider (Dec 16, 2026): the Settings UI
+  // names the provider so the key lands in that provider's own slot.
+  const payload = { key: key.trim() };
+  if (typeof provider === 'string' && ['gemini', 'openai', 'anthropic'].includes(provider)) {
+    payload.provider = provider;
+  }
+  try {
+    res.json(await runConnectorCli(['set-key', connector], JSON.stringify(payload)));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.post('/api/shutdown', (req, res) => {
   const isForce = req.query.force === 'true' || req.body?.force === true;
+  // Only an explicit, user-confirmed shutdown (the Settings "stop the
+  // server" button, which sends force=true) may kill the server. Page
+  // unload used to beacon this endpoint on every refresh, which shut the
+  // server down before the reloaded page could reconnect its WebSocket.
+  // A non-force call is ignored.
+  if (!isForce) {
+    console.log('[Server] Ignoring non-force shutdown request (no explicit user confirmation).');
+    return res.json({ ok: true, status: 'ignored', message: 'Shutdown requires an explicit force=true request.' });
+  }
   console.log(`[Server] Received user shutdown request (force=${isForce}).`);
 
   // Kill agent immediately
   killAgentProcessTree();
+  if (mcpBridgeProc) {
+    try { mcpBridgeProc.kill(); } catch (e) {}
+    mcpBridgeProc = null;
+  }
 
   res.json({
     ok: true,
@@ -1829,8 +2348,8 @@ app.post('/api/upload', (req, res) => {
     }
 
     const buffer = Buffer.from(data, 'base64');
-    if (buffer.length > 1024 * 1024 * 1024) {
-      return res.status(400).json({ error: 'File size exceeds 1GB limit.' });
+    if (buffer.length > 100 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File size exceeds the 100MB upload limit.' });
     }
 
     // Handle collision if a file with the same name already exists
@@ -1865,6 +2384,92 @@ app.post('/api/upload', (req, res) => {
   }
 });
 
+// ---- Server-side speech-to-text (Dec 16, 2026) ----
+// POST /api/stt: the chat mic button's fallback for browsers with no
+// Web Speech API (Safari, Firefox, older phones). The browser records
+// with MediaRecorder and POSTs base64 audio; this runs the one-shot
+// tools/stt_transcribe.py (local faster-whisper, same engine Whisper
+// Mode uses) and returns {"text": "..."} for the input box.
+// Transcriptions run one at a time (a simple queue) so the model load
+// never thrashes the machine, and each run has a 2-minute timeout.
+// This sits under /api, so requireLocalToken and the rate limiter
+// apply exactly as they do to every other endpoint.
+const STT_SCRIPT = path.join(__dirname, 'tools', 'stt_transcribe.py');
+let sttQueue = Promise.resolve();
+
+function runSttOnce(audioPath) {
+  return new Promise((resolve, reject) => {
+    const argv = buildSttCommand(resolvePythonInterpreter(), STT_SCRIPT, audioPath);
+    const child = spawn(argv[0], argv.slice(1), { cwd: __dirname, windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      reject(new Error('Transcription took too long. Try a shorter recording.'));
+    }, STT_TIMEOUT_MS);
+    child.stdout?.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on('data', (d) => {
+      stderr += d.toString();
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`Could not start the speech service (${err.message}).`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const detail = stderr.trim().split('\n').pop() || '';
+        reject(
+          new Error(
+            detail ? `Speech service failed: ${detail}` : 'Speech service failed. Try again.',
+          ),
+        );
+        return;
+      }
+      try {
+        resolve(parseSttOutput(stdout));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
+app.post('/api/stt', (req, res) => {
+  const check = validateSttBody(req.body);
+  if (!check.ok) {
+    return res.status(400).json({ success: false, error: check.error });
+  }
+  let tmpDir = null;
+  const job = async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumin-stt-'));
+    const audioPath = path.join(tmpDir, 'audio' + sttExtensionForMime(check.mimeType));
+    fs.writeFileSync(audioPath, Buffer.from(check.data, 'base64'));
+    return runSttOnce(audioPath);
+  };
+  sttQueue = sttQueue
+    .then(job)
+    .then((text) => {
+      if (!res.headersSent) res.json({ success: true, text });
+    })
+    .catch((err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: err?.message || 'Transcription failed. Try again.' });
+      }
+    })
+    .finally(() => {
+      if (tmpDir) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {}
+      }
+    });
+});
+
 app.post('/api/upload-batch', (req, res) => {
   try {
     const { files } = req.body;
@@ -1896,8 +2501,8 @@ app.post('/api/upload-batch', (req, res) => {
       }
 
       const buffer = Buffer.from(data, 'base64');
-      if (buffer.length > 1024 * 1024 * 1024) {
-        results.push({ name, success: false, error: 'Exceeds 1GB size limit' });
+      if (buffer.length > 100 * 1024 * 1024) {
+        results.push({ name, success: false, error: 'Exceeds the 100MB upload limit' });
         continue;
       }
 
@@ -2259,7 +2864,13 @@ process.on('exit', () => {
   }
 });
 
+let serverListening = false;
 server.on('error', (err) => {
+  // During the one-click-toggle handover the new process retries the
+  // bind while the old one is still shutting down — EADDRINUSE before
+  // the first successful listen is handled by the retry loop below,
+  // not logged as a server error.
+  if (err.code === 'EADDRINUSE' && !serverListening) return;
   if (err.code === 'EADDRINUSE') {
     console.error(`[Server] Port ${PORT} is already in use.`);
   } else {
@@ -2267,10 +2878,43 @@ server.on('error', (err) => {
   }
 });
 
-// Start the server
-server.listen(PORT, '0.0.0.0', () => {
+// Start the server — loopback only. There is no bind-all option:
+// remote access was removed Dec 16, 2026, so this server only ever
+// answers on this computer. The local token (see requireLocalToken
+// above) is the defense-in-depth layer for the loopback API.
+const BIND_HOST = '127.0.0.1';
+
+// Retries the bind when the port is still held — a previous server
+// instance may still be shutting down, so the first attempts
+// legitimately hit EADDRINUSE. Retries every 500ms for up to ~20s,
+// then fails loudly instead of hanging.
+function listenWithRetry(attempt = 1) {
+  const onListenError = (err) => {
+    if (err && err.code === 'EADDRINUSE' && attempt < 40) {
+      if (attempt === 1) {
+        console.log(`[Server] Port ${PORT} is busy (the old server is still shutting down) — retrying…`);
+      }
+      setTimeout(() => listenWithRetry(attempt + 1), 500);
+      return;
+    }
+    console.error('[Server] Server error:', err);
+    process.exit(1);
+  };
+  server.once('error', onListenError);
+  server.listen(PORT, BIND_HOST, () => {
+    serverListening = true;
+    // Bound successfully: drop the startup retry handler so a later
+    // runtime error goes to the persistent handler above instead of
+    // exiting the process.
+    server.removeListener('error', onListenError);
   console.log(`=======================================================`);
   console.log(`  Audio Visualizer Full-Stack Server running on port ${PORT}`);
+  console.log(`  Listening on: ${BIND_HOST}:${PORT}`);
   console.log(`  Mode: ${isProd ? 'Production' : 'Development'}`);
+  console.log(`  Open on this computer: http://localhost:${PORT}`);
+  console.log(`  Localhost only — remote access is not available.`);
   console.log(`=======================================================`);
-});
+  });
+}
+
+listenWithRetry();

@@ -78,7 +78,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_no_document_loaded_message(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies 'No document is currently loaded. Please upload a file first.' when no upload exists."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         # Ensure uploads folder is clean
         if hasattr(agent, "upload_pipeline") and agent.upload_pipeline:
             agent.upload_pipeline.metadata_store.clear()
@@ -103,7 +103,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=[])
     def test_offline_ollama_deterministic_summary(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies that when Ollama is unavailable, a summarize query returns a local summary without Notepad."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = []  # Simulate 0 models / offline Ollama
         
         # Create a test document in upload pipeline
@@ -130,7 +130,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=[])
     def test_zero_ollama_models_messaging(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies zero installed models outputs 'No Ollama models installed. Run: ollama pull llama3.2:3b'."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = []
 
         # 1. Check list_models tool
@@ -147,7 +147,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=[])
     def test_auto_pull_messaging_and_handling(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies auto_pull_model produces correct messages on success and failure."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         
         # Test failure case when offline / subprocess error
         old_stdout = sys.stdout
@@ -166,7 +166,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_smart_pull_on_model_switch(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies switching to an uninstalled model triggers smart auto-pull notification."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = ["llama3.2:3b"]
         router = IntentRouter(agent)
 
@@ -180,7 +180,7 @@ class TestUploadSummarizePath(unittest.TestCase):
     def test_archive_query_uses_upload_pipeline_not_list_directory(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies asking about uploaded archive extracts parsed content and does not run list_directory."""
         import zipfile
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         agent.local_models = []
         if hasattr(agent, "upload_pipeline") and agent.upload_pipeline:
             agent.upload_pipeline.metadata_store.clear()

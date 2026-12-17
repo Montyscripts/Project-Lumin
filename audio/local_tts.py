@@ -181,24 +181,32 @@ class LocalTTSEngine:
     def get_candidate_engines(self) -> List[str]:
         """
         Determines ordered candidate engines according to user settings and fallback policy.
-        
-        CRITICAL RULES:
+
+        CRITICAL RULES (Dec 16, 2026: the system-default robot voice must
+        NEVER be the silent fallback — speaking in a voice the user never
+        picked is exactly what happened to Caleb before, and it must never
+        happen for chat replies):
         1. Default resolution order when tts_engine is "auto" or unset:
            - edge_tts (if internet available AND edge_tts installed)
            - local_piper (if piper binary/model available)
-           - os_native (Windows SAPI / macOS say / Linux espeak)
-        2. If user explicitly set tts_engine to local_piper or os_native -> Edge TTS is NEVER included in candidates!
+           - os_native is NOT in the chain anymore.
+        2. If the user explicitly set tts_engine to local_piper -> Edge TTS
+           is NEVER included in candidates.
+        3. os_native (Windows SAPI / macOS say / Linux espeak) is used
+           ONLY when the user explicitly chose it as tts_engine — because
+           the user chose that voice. It is never a fallback for a
+           configured Piper/Edge voice that failed: when the configured
+           engines fail, speak_text returns False and logs
+           clearly, instead of speaking in a voice the user never picked.
         """
         norm = str(self.engine_type or "auto").lower().strip()
 
         # Local mode 1: Piper explicitly requested
         if norm in ("local_piper", "piper", "piper local"):
-            candidates = ["local_piper"]
-            if self.auto_fallback:
-                candidates.append("os_native")
-            return candidates
+            return ["local_piper"]
 
-        # Local mode 2: OS Native explicitly requested
+        # Local mode 2: OS Native explicitly requested — the ONLY case
+        # where the system-default voice speaks, because the user chose it.
         if norm in ("os_native", "native", "windows native", "os native"):
             return ["os_native"]
 
@@ -206,17 +214,17 @@ class LocalTTSEngine:
         if norm in ("edge_tts", "cloud", "edge", "microsoft edge tts"):
             candidates = ["edge_tts"]
             if self.auto_fallback:
-                candidates.extend(["local_piper", "os_native"])
+                candidates.append("local_piper")
             return candidates
 
         # Auto mode / Unset / Default:
         # 1. edge_tts (if internet available)
         # 2. local_piper
-        # 3. os_native
+        # (os_native is deliberately NOT a fallback here.)
         if self.allow_cloud and self.check_internet_connection():
-            return ["edge_tts", "local_piper", "os_native"]
+            return ["edge_tts", "local_piper"]
         else:
-            return ["local_piper", "os_native"]
+            return ["local_piper"]
 
     def cancel_playback(self):
         """Cancels and immediately stops any ongoing synthesis or speech playback subprocesses."""
@@ -243,11 +251,15 @@ class LocalTTSEngine:
             return True
         return False
 
-    def speak_text(self, text: str, voice: Optional[str] = None, tts_cache: Any = None) -> bool:
+    def speak_text(self, text: str, voice: Optional[str] = None, tts_cache: Any = None,
+                   volume: Optional[str] = None, use_cache: bool = True) -> bool:
         """
         Synchronously speaks text using a SINGLE TTS engine per response.
         Enforces strict engine locking, queue management, cancellation, duplicate prevention,
         and priority fallback.
+
+        ``volume`` is an edge-tts volume string such as "-50%" (quiet).
+        ``use_cache`` False skips the audio cache — skipped when a cached file must not be reused.
         """
         if not text or not text.strip():
             return False
@@ -276,7 +288,7 @@ class LocalTTSEngine:
                 cache_mgr = tts_cache or self.tts_cache
 
                 # Step 1: Check audio cache
-                if cache_mgr:
+                if use_cache and cache_mgr:
                     cached_file = cache_mgr.get_cached_audio(clean_text, voice=effective_voice)
                     if cached_file and os.path.exists(cached_file):
                         logger.info(f"TTS Cache HIT: '{clean_text[:30]}...' -> {cached_file}")
@@ -301,7 +313,7 @@ class LocalTTSEngine:
                     success = False
 
                     if engine == "edge_tts":
-                        success = self._speak_with_edge_tts(clean_text, voice=effective_voice, cache_mgr=cache_mgr)
+                        success = self._speak_with_edge_tts(clean_text, voice=effective_voice, cache_mgr=cache_mgr, volume=volume)
                     elif engine == "local_piper":
                         success = self._speak_with_piper(clean_text, voice=effective_voice, cache_mgr=cache_mgr)
                     elif engine == "os_native":
@@ -312,12 +324,52 @@ class LocalTTSEngine:
                         logger.info(f"TTS Speech completed successfully using engine: '{engine}'")
                         return True
 
-                logger.warning("All candidate TTS engines failed or were unavailable.")
+                logger.warning(
+                    "All candidate TTS engines failed or were unavailable "
+                    f"(configured engine: {self.engine_type}, voice: {effective_voice}). "
+                    "No speech was played — the system-default robot voice is "
+                    "never used as a silent fallback. Check Voice & Audio "
+                    "settings: pick Edge-TTS (needs internet) or install a "
+                    "Piper voice model for local speech."
+                )
                 return False
             finally:
                 self._is_playing = False
 
-    def _speak_with_edge_tts(self, text: str, voice: str, cache_mgr: Any = None) -> bool:
+    def resolve_piper_model(self, voice: str) -> Optional[str]:
+        """Resolve a configured voice name to a Piper .onnx model file.
+
+        Piper's ``--model`` takes a FILE PATH, not a voice name — passing
+        a name like "en-US-JennyNeural" (an Edge-TTS voice name) always
+        fails, which is how the Dec 16, 2026 robot-voice bug happened:
+        Piper failed silently and the code fell back to SAPI. Looks for
+        ``<voice>.onnx`` in piper_voices/ (project root and working dir),
+        in the user's Piper voice folder, and next to the piper binary.
+        Returns None when no model file exists — the caller must NOT
+        fall back to the system robot voice."""
+        v = (voice or "").strip()
+        if not v:
+            return None
+        if os.path.isfile(v):
+            return v
+        names = [v] if v.endswith(".onnx") else [v + ".onnx"]
+        search_dirs = [
+            os.path.join(os.getcwd(), "piper_voices"),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "piper_voices"),
+            os.path.expanduser(os.path.join("~", ".local", "share", "piper")),
+        ]
+        piper_bin = shutil.which(self.piper_path) if self.piper_path else None
+        if piper_bin:
+            search_dirs.append(os.path.dirname(piper_bin))
+        for d in search_dirs:
+            for name in names:
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    def _speak_with_edge_tts(self, text: str, voice: str, cache_mgr: Any = None,
+                             volume: Optional[str] = None, store_cache: bool = True) -> bool:
         """Synthesizes speech using Microsoft Edge Neural TTS."""
         try:
             import edge_tts  # type: ignore
@@ -327,7 +379,10 @@ class LocalTTSEngine:
 
             async def _async_edge():
                 v = voice if ("-" in voice and "Neural" in voice) else "en-US-JennyNeural"
-                communicate = edge_tts.Communicate(text, v)
+                if volume:
+                    communicate = edge_tts.Communicate(text, v, volume=volume)
+                else:
+                    communicate = edge_tts.Communicate(text, v)
                 await communicate.save(mp3_path)
 
             def _thread_worker():
@@ -343,7 +398,7 @@ class LocalTTSEngine:
             t.join(timeout=15)
 
             if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100:
-                if cache_mgr:
+                if cache_mgr and store_cache:
                     try:
                         with open(mp3_path, "rb") as f:
                             data = f.read()
@@ -351,6 +406,15 @@ class LocalTTSEngine:
                     except Exception as ce:
                         logger.debug(f"Failed storing Edge-TTS audio in cache: {ce}")
 
+                if self._cancelled:
+                    # Playback was cancelled during synthesis (the UI
+                    # stop control): do not start playing audio that
+                    # has already been cut off.
+                    try:
+                        os.remove(mp3_path)
+                    except Exception:
+                        pass
+                    return False
                 played = self._play_audio_file(mp3_path)
                 try:
                     os.remove(mp3_path)
@@ -361,13 +425,59 @@ class LocalTTSEngine:
             logger.error(f"Edge-TTS synthesis failed: {e}")
         return False
 
-    def _speak_with_piper(self, text: str, voice: str, cache_mgr: Any = None) -> bool:
-        """Synthesizes speech using local Piper ONNX binary."""
+    def _attenuate_wav(self, wav_path: str, scale: float) -> bool:
+        """Scales a 16-bit WAV file's samples in place."""
         try:
+            import wave
+            import array
+            with wave.open(wav_path, "rb") as wf:
+                params = wf.getparams()
+                frames = wf.readframes(wf.getnframes())
+            samples = array.array("h")
+            samples.frombytes(frames)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            for i in range(len(samples)):
+                v = int(samples[i] * scale)
+                samples[i] = max(-32768, min(32767, v))
+            if sys.byteorder == "big":
+                samples.byteswap()
+            with wave.open(wav_path, "wb") as wf:
+                wf.setparams(params)
+                wf.writeframes(samples.tobytes())
+            return True
+        except Exception as e:
+            logger.debug(f"Failed to attenuate WAV: {e}")
+            return False
+
+
+    def _speak_with_piper(self, text: str, voice: str, cache_mgr: Any = None,
+                          volume_scale: float = 1.0) -> bool:
+        """Synthesizes speech using local Piper ONNX binary.
+
+        ``volume_scale`` < 1.0 attenuates the WAV before playback.
+
+        The voice is resolved to a real .onnx model file first: Piper's
+        --model takes a FILE PATH, and passing a voice name (e.g. the
+        Edge-TTS name "en-US-JennyNeural") always fails. When no model
+        file exists this returns False with a clear log — it never
+        invokes piper with a bogus path, and the caller must not fall
+        back to the system robot voice."""
+        try:
+            model_path = self.resolve_piper_model(voice)
+            if model_path is None:
+                logger.warning(
+                    f"Piper voice model not found for '{voice}' — Piper needs "
+                    "a .onnx voice file (e.g. piper_voices/en_US-lessac-medium.onnx). "
+                    "Edge-TTS voice names like en-US-JennyNeural are not Piper "
+                    "models. No Piper speech; pick Edge-TTS in Voice & Audio "
+                    "settings or install a Piper voice."
+                )
+                return False
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
                 wav_path = tf.name
 
-            cmd = [self.piper_path, "--model", voice, "--output_file", wav_path]
+            cmd = [self.piper_path, "--model", model_path, "--output_file", wav_path]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             
             with self._process_lock:
@@ -387,6 +497,17 @@ class LocalTTSEngine:
                     except Exception as ce:
                         logger.debug(f"Failed storing Piper audio in cache: {ce}")
 
+                if volume_scale != 1.0:
+                    self._attenuate_wav(wav_path, volume_scale)
+                if self._cancelled:
+                    # Playback was cancelled during synthesis (the UI
+                    # stop control): do not start playing audio that
+                    # has already been cut off.
+                    try:
+                        os.remove(wav_path)
+                    except Exception:
+                        pass
+                    return False
                 played = self._play_audio_file(wav_path)
                 try:
                     os.remove(wav_path)
@@ -397,21 +518,40 @@ class LocalTTSEngine:
             logger.debug(f"Piper local synthesis failed: {e}")
         return False
 
-    def _speak_with_os_native(self, text: str) -> bool:
-        """Synthesizes speech directly using OS-native TTS tools (Windows SAPI5, macOS say, Linux espeak)."""
+    def _speak_with_os_native(self, text: str, volume: Optional[int] = None) -> bool:
+        """Synthesizes speech directly using OS-native TTS tools (Windows SAPI5, macOS say, Linux espeak).
+
+        ``volume`` is a best-effort quiet level (SAPI 0-100, espeak amplitude
+        0-200, macOS: rendered to a file and played back at low volume).
+        """
         try:
+            tmp_aiff = None
             if sys.platform == "win32":
                 clean_text = text.replace('"', '""').replace("'", "''")
+                vol = f"$synth.Volume = {int(volume)}; " if volume is not None else ""
                 ps_script = (
                     f'Add-Type -AssemblyName System.Speech; '
                     f'$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; '
-                    f'$synth.Speak("{clean_text}")'
+                    f'{vol}$synth.Speak("{clean_text}")'
                 )
                 proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_script])
             elif sys.platform == "darwin":
-                proc = subprocess.Popen(["say", text])
+                if volume is not None:
+                    # `say` has no volume flag: render to a file, play quietly.
+                    tmp_aiff = tempfile.NamedTemporaryFile(suffix=".aiff", delete=False).name
+                    synth = subprocess.run(["say", "-o", tmp_aiff, text], timeout=30)
+                    if synth.returncode != 0 or not os.path.exists(tmp_aiff):
+                        return False
+                    vol = max(0.05, min(1.0, volume / 100.0))
+                    proc = subprocess.Popen(["afplay", "-v", str(vol), tmp_aiff])
+                else:
+                    proc = subprocess.Popen(["say", text])
             else:
-                proc = subprocess.Popen(["espeak", text])
+                args = ["espeak"]
+                if volume is not None:
+                    args += ["-a", str(int(volume))]
+                args.append(text)
+                proc = subprocess.Popen(args)
 
             with self._process_lock:
                 self._active_processes.add(proc)
@@ -421,6 +561,11 @@ class LocalTTSEngine:
             finally:
                 with self._process_lock:
                     self._active_processes.discard(proc)
+                if tmp_aiff:
+                    try:
+                        os.remove(tmp_aiff)
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug(f"OS native TTS failed: {e}")
         return False
@@ -441,7 +586,12 @@ class LocalTTSEngine:
                     f"Start-Sleep -Milliseconds 200; "
                     f"$player.Play(); "
                     f"Start-Sleep -Milliseconds 200; "
-                    f"$timeout = 45; "
+                    # Long replies (a full story is minutes of audio)
+                    # must play to the end: the old 45s cap cut speech
+                    # off mid-answer and desynced the speaking state
+                    # from the audio the room could still hear. The
+                    # loop still exits the moment playback finishes.
+                    f"$timeout = 900; "
                     f"while ($timeout -gt 0) {{ "
                     f"  if ($player.NaturalDuration.HasTimeSpan) {{ "
                     f"    if ($player.Position -ge $player.NaturalDuration.TimeSpan) {{ break; }} "
@@ -455,7 +605,7 @@ class LocalTTSEngine:
                 with self._process_lock:
                     self._active_processes.add(proc)
                 try:
-                    ret = proc.wait(timeout=45)
+                    ret = proc.wait(timeout=900)
                     played = (ret == 0)
                 finally:
                     with self._process_lock:
@@ -466,7 +616,7 @@ class LocalTTSEngine:
                 with self._process_lock:
                     self._active_processes.add(proc)
                 try:
-                    ret = proc.wait(timeout=45)
+                    ret = proc.wait(timeout=900)
                     played = (ret == 0)
                 finally:
                     with self._process_lock:
@@ -483,7 +633,7 @@ class LocalTTSEngine:
                         with self._process_lock:
                             self._active_processes.add(proc)
                         try:
-                            ret = proc.wait(timeout=45)
+                            ret = proc.wait(timeout=900)
                             if ret == 0:
                                 played = True
                                 break

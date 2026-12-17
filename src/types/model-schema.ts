@@ -18,12 +18,24 @@ export interface OllamaModelInfo {
   badgeColor?: string;
 }
 
+export interface CloudBrainProviderInfo {
+  configured: boolean; // whether that provider's API key is saved
+  model: string;
+}
+
 export interface ModelSelectorState {
-  activeModel: string; // e.g. "llama3.2:3b" or "auto"
+  activeModel: string; // e.g. "llama3.2:3b", "auto", or a cloud lock "cloud_brain:openai"
   activeModelReason?: string;
   isAutoRouting: boolean;
   ollamaRunning: boolean;
   ollamaHost: string;
   models: OllamaModelInfo[];
   runningModels: string[];
+  cloudBrain?: {
+    enabled: boolean;
+    configured: boolean;
+    provider: string;
+    model: string;
+    providers: { [provider: string]: CloudBrainProviderInfo };
+  };
 }

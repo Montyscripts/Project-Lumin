@@ -108,6 +108,16 @@ export class LuminTerminalPanel extends LitElement {
       box-shadow: var(--lumin-shadow-lg, 8px 0 24px rgba(0, 0, 0, 0.5));
     }
 
+    /* Phones: a 390px min-width overflows a 360px viewport (min-width
+       beats max-width in CSS), so side docks go full-width instead. */
+    @media (max-width: 768px) {
+      :host([dock='right']),
+      :host([dock='left']) {
+        min-width: 0;
+        max-width: 100vw;
+      }
+    }
+
     /* Terminal Header */
     .terminal-header {
       padding: 5px 8px;
@@ -588,7 +598,7 @@ export class LuminTerminalPanel extends LitElement {
       position: absolute;
       bottom: 45px;
       right: 12px;
-      width: 360px;
+      width: min(360px, calc(100vw - 24px));
       max-height: 380px;
       background: rgba(18, 18, 26, 0.98);
       border: 1px solid rgba(0, 170, 255, 0.3);
@@ -1171,9 +1181,18 @@ export class LuminTerminalPanel extends LitElement {
       this.style.width = '100%';
       this.style.height = `${this.panelHeight}px`;
     } else {
-      this.style.width = `${this.panelWidth}px`;
+      // Phones: the panel is a full-width overlay, never wider than the
+      // screen. The saved width (min 400px) would otherwise overflow a
+      // 360px viewport — inline style beats the stylesheet, so clamp here.
+      this.style.width = `${this.clampedPanelWidth()}px`;
       this.style.height = '100%';
     }
+  }
+
+  /** Panel width, capped at the viewport on small screens. */
+  private clampedPanelWidth(): number {
+    if (typeof window === 'undefined') return this.panelWidth;
+    return Math.min(this.panelWidth, window.innerWidth);
   }
 
   updated(changedProperties: Map<string, any>) {
@@ -1192,7 +1211,7 @@ export class LuminTerminalPanel extends LitElement {
         this.style.width = '100%';
         this.style.height = `${this.panelHeight}px`;
       } else {
-        this.style.width = `${this.panelWidth}px`;
+        this.style.width = `${this.clampedPanelWidth()}px`;
         this.style.height = '100%';
       }
     }

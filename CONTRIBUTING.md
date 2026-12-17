@@ -57,7 +57,7 @@ python -m py_compile agent.py core/agent.py llm/client.py tools/mcp_server.py
 ## 🌿 Git Branching & Pull Request Guidelines
 
 ### Branch Naming
-- `feature/short-description` — New features or tool integrations (e.g. `feature/whisper-offline-stt`)
+- `feature/short-description` — New features or tool integrations (e.g. `feature/offline-stt-dictation`)
 - `fix/short-description` — Bug fixes (e.g. `fix/mic-feedback-guard`)
 - `docs/short-description` — Documentation improvements (e.g. `docs/mcp-setup-guide`)
 

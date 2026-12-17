@@ -8,14 +8,13 @@ import sys
 import os
 import traceback
 
-# Enforce Python Version Policy: Support 3.11, 3.12, 3.13 only
-if sys.version_info < (3, 11) or sys.version_info >= (3, 14):
+# Enforce Python Version Policy: Support 3.11, 3.12, 3.13, 3.14
+if sys.version_info < (3, 11) or sys.version_info >= (3, 15):
     print("=" * 76)
     print(f" [FATAL ERROR] Unsupported Python version: {sys.version.split()[0]}")
-    print(" LUMIN AI Agent officially supports Python 3.11, 3.12, and 3.13 only.")
-    print(" Python 3.14+ breaks C-extensions and causes NumPy longdouble OverflowErrors.")
+    print(" LUMIN AI Agent officially supports Python 3.11, 3.12, 3.13, and 3.14.")
     print(" Python < 3.11 lacks required typing and modern async language features.")
-    print(" RECOVERY ACTION: Install Python 3.12 or 3.13 from https://python.org and re-run.")
+    print(" RECOVERY ACTION: Install Python 3.12, 3.13, or 3.14 from https://python.org and re-run.")
     print("=" * 76)
     sys.exit(1)
 
@@ -73,7 +72,7 @@ def main():
         traceback.print_exc()
         print("=" * 76)
         print(" LUMIN RECOVERY CHECKLIST:")
-        print(" 1. Python Version: Run with Python 3.11, 3.12, or 3.13 (Python 3.14 is unsupported).")
+        print(" 1. Python Version: Run with Python 3.11, 3.12, 3.13, or 3.14.")
         print(" 2. Virtual Env: Ensure running inside the project venv (venv\\Scripts\\python.exe).")
         print(" 3. Dependencies: Run 'pip install -r requirements.txt' inside the venv.")
         print(" 4. Audio/NumPy: Verify numpy>=1.26.0,<2.3.0 and edge-tts>=7.2.0 are installed.")

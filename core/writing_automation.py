@@ -104,7 +104,14 @@ class WritingAutomationEngine:
             if target_app == "word":
                 if sys.platform == "win32":
                     if file_path and os.path.exists(file_path):
-                        proc = subprocess.Popen([r"start", '""', f'"{file_path}"'], shell=True)
+                        # Launch Word directly (list form, no shell) instead
+                        # of routing a user-controlled path through cmd.exe.
+                        try:
+                            proc = subprocess.Popen(["winword.exe", file_path])
+                        except FileNotFoundError:
+                            # Word not on PATH — open with the registered handler.
+                            os.startfile(file_path)
+                            proc = None
                         return True, proc
                     else:
                         proc = subprocess.Popen(["winword.exe"])

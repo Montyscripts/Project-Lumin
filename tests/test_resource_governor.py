@@ -93,6 +93,42 @@ class TestResourceGovernor(unittest.TestCase):
         gpu_ok, _ = gov.is_feature_permitted("gpu_acceleration")
         self.assertFalse(gpu_ok)
 
+    def test_high_ram_no_gpu_raises_model_cap(self):
+        """A 32GB-RAM machine with no GPU can run 4-5GB models on CPU.
+
+        Regression test for the Windows log: 23.7GB free RAM with no GPU was
+        classed "Laptop / Low-Resource" and capped at 3.0GB, so a 4.7GB model
+        warned on every turn even though it fits in RAM easily. The cap now
+        accounts for free RAM.
+        """
+        mock_high_ram = {
+            "cpu_name": "Intel Core i7-7700",
+            "cpu_cores": 8,
+            "cpu_load_pct": 10.0,
+            "ram_total_gb": 32.0,
+            "ram_available_gb": 23.7,
+            "disk_free_gb": 126.5,
+            "os": "Windows 11",
+            "gpu_name": "None",
+            "gpu_vram_gb": 0.0,
+            "vram_free_gb": 0.0,
+            "cuda_available": False
+        }
+        gov = ResourceGovernor(override_profile=mock_high_ram)
+
+        # 4.7-4.9GB chat/code models fit in 23.7GB free RAM
+        ok_coder, _ = gov.is_model_allowed("qwen2.5-coder:7b")
+        self.assertTrue(ok_coder)
+        ok_dolphin, _ = gov.is_model_allowed("dolphin3:latest")
+        self.assertTrue(ok_dolphin)
+        ok_llama, _ = gov.is_model_allowed("llama3.1:8b")
+        self.assertTrue(ok_llama)
+        self.assertGreaterEqual(gov.active_constraints["max_model_size_gb"], 4.9)
+
+        # The cap is RAM-derived (~9.5GB here), not the 3.0GB class floor —
+        # and it stays sane: it never exceeds 12GB from RAM alone.
+        self.assertLessEqual(gov.active_constraints["max_model_size_gb"], 12.0)
+
     def test_agent_model_routing_with_resource_governor(self):
         agent = LuminAgent()
 

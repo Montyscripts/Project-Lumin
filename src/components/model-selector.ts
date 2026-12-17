@@ -176,6 +176,24 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
   },
 ];
 
+// Cloud Brain providers in the selector (Dec 16, 2026): picking one
+// locks the chat to that provider ("cloud_brain:<provider>" in
+// force_model). Each needs its own API key in Settings → Cloud Brain.
+const CLOUD_PROVIDERS: Array<{ id: string; lock: string; label: string; org: string }> = [
+  { id: 'gemini', lock: 'cloud_brain:gemini', label: 'Gemini', org: 'Google · free tier' },
+  { id: 'openai', lock: 'cloud_brain:openai', label: 'ChatGPT', org: 'OpenAI' },
+  { id: 'anthropic', lock: 'cloud_brain:anthropic', label: 'Claude', org: 'Anthropic' },
+];
+
+function cloudLockLabel(activeModel: string): string | null {
+  const m = (activeModel || '').toLowerCase().trim();
+  for (const p of CLOUD_PROVIDERS) {
+    if (m === p.lock) return `Cloud Brain (${p.label})`;
+  }
+  if (m === 'cloud_brain') return 'Cloud Brain (Gemini)';
+  return null;
+}
+
 @customElement('lumin-model-selector')
 export class LuminModelSelector extends LitElement {
   @property({ type: String }) activeModel = 'auto';
@@ -194,6 +212,7 @@ export class LuminModelSelector extends LitElement {
   @state() private customModelInput = '';
   @state() private downloadingModels: { [modelName: string]: { percent: number; status: string; error?: string } } = {};
   @state() private switchNotification: { text: string; type: 'success' | 'info' | 'error' } | null = null;
+  @state() private cloudBrainProviders: { [provider: string]: { configured: boolean; model: string } } | null = null;
   private notificationTimeout: any = null;
 
   static styles = css`
@@ -1006,6 +1025,9 @@ export class LuminModelSelector extends LitElement {
         if (data.activeModelReason) {
           this.activeModelReason = data.activeModelReason;
         }
+        if (data.cloudBrain && data.cloudBrain.providers) {
+          this.cloudBrainProviders = data.cloudBrain.providers;
+        }
       }
     } catch (err) {
       console.info('Operating with local model catalog & neural router.');
@@ -1108,16 +1130,26 @@ export class LuminModelSelector extends LitElement {
                 this.models = this.models.map(m => m.name === clean ? { ...m, isInstalled: true } : m);
                 this.showToast(`✓ Installed & Activated: ${clean}`, 'success');
                 soundFX.playCommandAcknowledge();
-                
+
+                // Refresh the list from the server first, so a brand-new
+                // custom model (not in the curated catalog) appears with
+                // real server metadata before it is activated. If the
+                // refresh fails, activation still proceeds from the
+                // local update above.
+                try { await this.fetchModels(); } catch { /* keep local state */ }
+
                 // Auto-activate the downloaded model immediately
                 await this.switchModel(clean);
                 return;
               } else if (data.status === 'error') {
+                // The server logs the real reason; the user gets one
+                // plain sentence, never the raw pull error.
+                console.error('Model pull failed:', data.error || data.message || 'unknown');
                 this.downloadingModels = {
                   ...this.downloadingModels,
-                  [clean]: { percent, status: 'Download failed', error: data.error || 'Failed' }
+                  [clean]: { percent, status: 'Download failed', error: 'Check the model name and your connection, then try again.' }
                 };
-                this.showToast(`Failed downloading ${clean}`, 'error');
+                this.showToast(`That download didn't work — check the model name and your connection, then try again.`, 'error');
                 return;
               } else {
                 this.downloadingModels = {
@@ -1137,14 +1169,17 @@ export class LuminModelSelector extends LitElement {
       this.downloadingModels = nextDownloads;
       this.models = this.models.map(m => m.name === clean ? { ...m, isInstalled: true } : m);
       this.showToast(`✓ Installed & Activated: ${clean}`, 'success');
+      // Refresh the list from the server first (see the SSE success path
+      // above) so a brand-new custom model appears before activation.
+      try { await this.fetchModels(); } catch { /* keep local state */ }
       await this.switchModel(clean);
     } catch (err: any) {
       console.error('Model pull error:', err);
       this.downloadingModels = {
         ...this.downloadingModels,
-        [clean]: { percent: 0, status: 'Download failed', error: err.message || 'Error' }
+        [clean]: { percent: 0, status: 'Download failed', error: 'Check the model name and your connection, then try again.' }
       };
-      this.showToast(`Failed: ${err.message || 'Download error'}`, 'error');
+      this.showToast('That download didn\'t work — check the model name and your connection, then try again.', 'error');
     }
   }
 
@@ -1154,10 +1189,49 @@ export class LuminModelSelector extends LitElement {
     const isAutoMode = !raw || raw === 'auto' || raw === 'auto-router' || raw === 'router' || raw === 'smart router';
     const targetModel = isAutoMode ? 'auto' : modelName.trim();
 
+    // Cloud Brain lock: not an Ollama model — never look it up in the
+    // installed list and never try to pull it. Just save the lock.
+    if (raw.startsWith('cloud_brain')) {
+      const label = cloudLockLabel(raw) || 'Cloud Brain';
+      this.activeModel = targetModel;
+      this.isAutoRouting = false;
+      this.isOpen = false;
+      this.isModalOpen = false;
+      localStorage.setItem('project_lumin_active_model', targetModel);
+      this.requestUpdate();
+      try {
+        await fetch('/api/models/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: targetModel }),
+        });
+      } catch (err) { /* the chat command below still applies the lock */ }
+      this.showToast(`Active engine: ☁ ${label}`, 'success');
+      this.dispatchEvent(new CustomEvent('model-selected', {
+        detail: { model: targetModel, isAuto: false },
+        bubbles: true,
+        composed: true,
+      }));
+      return;
+    }
+
     // Check if model is not installed yet and not auto mode
     if (!isAutoMode) {
-      const modelObj = this.models.find(m => m.name === targetModel || m.name.toLowerCase() === raw);
-      if (modelObj && modelObj.isInstalled === false) {
+      let modelObj = this.models.find(m => m.name === targetModel || m.name.toLowerCase() === raw);
+      if (!modelObj) {
+        // Unknown name (e.g. a custom model): the list may be stale, so
+        // refresh it once from the server. If the model is STILL unknown
+        // after that, it is not installed — install it through the
+        // backend (ollama pull) instead of locking a model that does
+        // not exist. Never silently activate a non-existent model.
+        try { await this.fetchModels(); } catch { /* fall through to pull */ }
+        modelObj = this.models.find(m => m.name === targetModel || m.name.toLowerCase() === raw);
+        if (!modelObj) {
+          await this.pullModel(targetModel);
+          return;
+        }
+      }
+      if (modelObj.isInstalled === false) {
         this.isOpen = false;
         this.isModalOpen = false;
         this.dispatchEvent(new CustomEvent('prompt-missing-model', {
@@ -1215,10 +1289,27 @@ export class LuminModelSelector extends LitElement {
 
   private handleCustomModelSubmit() {
     const trimmed = this.customModelInput.trim();
-    if (trimmed) {
-      this.switchModel(trimmed);
-      this.customModelInput = '';
+    if (!trimmed) return;
+    // Ollama model names look like "llama3.2:3b" or "dolphin3" (optionally
+    // with a registry path, e.g. "hf.co/org/model"). Reject whitespace and
+    // shell metacharacters — the name goes to the backend pull, which must
+    // never receive a command injection.
+    if (/\s/.test(trimmed) || /[^a-zA-Z0-9._\-/:@]/.test(trimmed)) {
+      this.showToast('Invalid model name — use a name like llama3.2:3b (no spaces or special characters).', 'error');
+      return;
     }
+    const known = this.models.find(m => m.name === trimmed || m.name.toLowerCase() === trimmed.toLowerCase());
+    if (known && known.isInstalled) {
+      // Already installed: switch straight to it.
+      this.switchModel(trimmed);
+    } else {
+      // Curated but not installed, or a brand-new custom name: install it
+      // through the backend (ollama pull) with progress, then activate it.
+      // Typing a name here is an explicit install request, so no
+      // confirmation dialog — the dialog is for accidental list clicks.
+      this.pullModel(trimmed);
+    }
+    this.customModelInput = '';
   }
 
   private showToast(text: string, type: 'success' | 'info' | 'error' = 'info') {
@@ -1233,6 +1324,7 @@ export class LuminModelSelector extends LitElement {
 
   private getActiveModelInfo(): OllamaModelInfo | null {
     if (this.isAuto()) return null;
+    if (cloudLockLabel(this.activeModel)) return null;
     const current = (this.activeModel || '').toLowerCase().trim();
     return this.models.find(m => {
       const name = m.name.toLowerCase();
@@ -1243,8 +1335,9 @@ export class LuminModelSelector extends LitElement {
   render() {
     const isCurrentAuto = this.isAuto();
     const activeInfo = this.getActiveModelInfo();
-    const displayName = isCurrentAuto ? 'Auto-Router' : (activeInfo?.displayName || this.activeModel);
-    const vramStatus = isCurrentAuto ? '⚡ AUTO' : (activeInfo?.isLoadedInVram ? 'VRAM' : (activeInfo ? activeInfo.parameterSize : 'ACTIVE'));
+    const cloudLabel = cloudLockLabel(this.activeModel);
+    const displayName = isCurrentAuto ? 'Auto-Router' : (cloudLabel || activeInfo?.displayName || this.activeModel);
+    const vramStatus = isCurrentAuto ? '⚡ AUTO' : (cloudLabel ? '☁ CLOUD' : (activeInfo?.isLoadedInVram ? 'VRAM' : (activeInfo ? activeInfo.parameterSize : 'ACTIVE')));
 
     // Filter models
     const filteredModels = this.models.filter(m => {
@@ -1368,6 +1461,41 @@ export class LuminModelSelector extends LitElement {
                     <span class="active-indicator-badge auto">✓ ACTIVE</span>
                   ` : ''}
                 </div>
+              ` : ''}
+
+              <!-- Cloud Brain Providers (lock the chat to one AI) -->
+              ${(this.selectedCategory === 'all') && !this.searchQuery ? html`
+                <div style="padding: 8px 12px 2px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; color: #7dd3fc; text-transform: uppercase;">☁ Cloud Brain — pick your AI</div>
+                ${CLOUD_PROVIDERS.map((p) => {
+                  const info = this.cloudBrainProviders ? this.cloudBrainProviders[p.id] : null;
+                  const isActive = !isCurrentAuto && (this.activeModel || '').toLowerCase().trim() === p.lock;
+                  const modelName = info?.model || '';
+                  const keyNote = info ? (info.configured ? 'key saved ✓' : 'no key yet — add it in Settings → Cloud Brain') : '';
+                  return html`
+                    <div
+                      class="model-option-row cloud-brain-row ${isActive ? 'is-active' : ''}"
+                      @click=${() => this.switchModel(p.lock)}
+                      role="option"
+                      aria-selected="${isActive}"
+                      id="model-option-cloud-${p.id}"
+                    >
+                      <div class="option-info">
+                        <div class="option-title-line">
+                          <span style="color: #38bdf8; font-size: 0.82rem;">☁</span>
+                          <span class="option-name" style="color: #e0f2fe;">${p.label}</span>
+                          <span class="cat-badge cat-auto">CLOUD</span>
+                          ${modelName ? html`<span class="option-tag">${modelName}</span>` : ''}
+                        </div>
+                        <div class="option-details-line">
+                          <span style="color: #bae6fd;">${p.org}${keyNote ? ` • ${keyNote}` : ''}</span>
+                        </div>
+                      </div>
+                      ${isActive ? html`
+                        <span class="active-indicator-badge auto">✓ ACTIVE</span>
+                      ` : ''}
+                    </div>
+                  `;
+                })}
               ` : ''}
 
               <!-- Local & Catalog Models List -->

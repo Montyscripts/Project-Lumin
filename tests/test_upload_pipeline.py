@@ -72,7 +72,7 @@ class TestUploadPipelineSummarize(unittest.TestCase):
 
     def test_agent_no_doc_loaded_message(self):
         import io, sys
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         # Ensure uploads folder clean
         if hasattr(agent, "upload_pipeline") and agent.upload_pipeline:
             agent.upload_pipeline.metadata_store.clear()
@@ -164,7 +164,7 @@ class TestUploadPipelineSummarize(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_pdf_analysis_success_path(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies PDF analysis returns main claims, numerical data, and page references on a text-extractable PDF."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         pdf_path = os.path.join(self.temp_dir, "sample_text.pdf")
         
         # Minimal valid PDF stream with extractable text and numerical data
@@ -218,7 +218,7 @@ startxref
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_pdf_analysis_image_only_honest_failure(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies image-only or streamless PDF returns honest 'no extractable text' failure."""
-        agent = LuminAgent()
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         pdf_path = os.path.join(self.temp_dir, "image_only.pdf")
         
         # Minimal valid PDF structure with no Tj/TJ text streams
@@ -456,11 +456,15 @@ startxref
             wf.setframerate(16000)
             wf.writeframes(struct.pack('<h', 0) * 16000)
 
-        mock_model = MagicMock()
-        mock_model.transcribe.return_value = {"text": "Speech recognition sample content."}
+        mock_fw_instance = MagicMock()
+        mock_seg = MagicMock()
+        mock_seg.text = "Speech recognition sample content."
+        mock_fw_instance.transcribe.return_value = ([mock_seg], MagicMock())
+        mock_fw_module = MagicMock()
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = False
-        with patch.dict("sys.modules", {"whisper": MagicMock(load_model=MagicMock(return_value=mock_model)), "faster_whisper": None, "torch": mock_torch}):
+        with patch.dict("sys.modules", {"faster_whisper": mock_fw_module, "torch": mock_torch}):
             meta = self.pipeline.process_file(audio_path, original_name="speech.wav")
             self.assertEqual(meta.file_type, "audio")
             self.assertEqual(meta.status, "parsed")
@@ -477,12 +481,14 @@ startxref
             wf.setframerate(16000)
             wf.writeframes(struct.pack('<h', 0) * 16000)
 
-        # Mock whisper transcribe returning empty text
-        mock_model = MagicMock()
-        mock_model.transcribe.return_value = {"text": "   "}
+        # Mock faster-whisper transcribe returning no segments (empty transcript)
+        mock_fw_instance = MagicMock()
+        mock_fw_instance.transcribe.return_value = ([], MagicMock())
+        mock_fw_module = MagicMock()
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = False
-        with patch.dict("sys.modules", {"whisper": MagicMock(load_model=MagicMock(return_value=mock_model)), "faster_whisper": None, "torch": mock_torch}):
+        with patch.dict("sys.modules", {"faster_whisper": mock_fw_module, "torch": mock_torch}):
             content, summary = self.pipeline.parse_audio(audio_path)
             self.assertIn("No reliable speech or lyrics could be transcribed from this audio", content)
             self.assertIn("no reliable speech detected", content)
@@ -497,21 +503,24 @@ startxref
             wf.setframerate(16000)
             wf.writeframes(struct.pack('<h', 0) * 16000)
 
-        mock_model = MagicMock()
-        mock_model.transcribe.return_value = {"text": "Hello, this is a clear recording of speech."}
+        mock_fw_instance = MagicMock()
+        mock_seg = MagicMock()
+        mock_seg.text = "Hello, this is a clear recording of speech."
+        mock_fw_instance.transcribe.return_value = ([mock_seg], MagicMock())
+        mock_fw_module = MagicMock()
+        mock_fw_module.WhisperModel.return_value = mock_fw_instance
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = False
-        with patch.dict("sys.modules", {"whisper": MagicMock(load_model=MagicMock(return_value=mock_model)), "faster_whisper": None, "torch": mock_torch}):
+        with patch.dict("sys.modules", {"faster_whisper": mock_fw_module, "torch": mock_torch}):
             content, summary = self.pipeline.parse_audio(audio_path)
             self.assertIn("Hello, this is a clear recording of speech.", content)
-            self.assertIn("OpenAI Whisper base (Local)", content)
-            mock_model.transcribe.assert_called_once_with(
+            self.assertIn("Faster-Whisper base (Local)", content)
+            mock_fw_instance.transcribe.assert_called_once_with(
                 audio_path,
                 beam_size=1,
                 temperature=0.0,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                fp16=False
+                no_speech_threshold=0.6
             )
 
     def test_video_audio_extraction_and_transcription(self):

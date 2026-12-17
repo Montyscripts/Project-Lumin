@@ -1,11 +1,20 @@
 import unittest
 import os
+import shutil
+import tempfile
 from core.agent import Agent
 
 class TestBenchmarkLevels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.agent = Agent()
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        cls.temp_dir = tempfile.mkdtemp()
+        cls.agent = Agent(memory_file=os.path.join(cls.temp_dir, "agent_memory.json"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.temp_dir, ignore_errors=True)
 
     def test_level_1_theme_matrix(self):
         res = self.agent.process_query("Theme -> matrix")

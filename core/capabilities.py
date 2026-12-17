@@ -169,8 +169,8 @@ class CapabilityRegistry:
             recovery = None
         elif has_sr:
             status = CapabilityStatus.DEGRADED
-            details = "SpeechRecognition present, but PyAudio missing (mic input disabled)."
-            recovery = "Run 'pip install pyaudio' (or install portaudio system package) for microphone voice input."
+            details = "SpeechRecognition present, but PyAudio missing (mic input disabled). Fix: venv\\Scripts\\python -m pip install PyAudio"
+            recovery = "PyAudio is missing — mic input is disabled. Fix: run 'venv\\Scripts\\python -m pip install PyAudio' (or 'pip install PyAudio' inside the venv), then restart LUMIN."
         else:
             status = CapabilityStatus.UNAVAILABLE
             details = "Speech recognition dependencies not installed."
@@ -248,11 +248,11 @@ class CapabilityRegistry:
         elif has_selenium:
             status = CapabilityStatus.DEGRADED
             details = "Selenium installed, but Chrome or ChromeDriver executable not found in PATH."
-            recovery = "Install Google Chrome from https://google.com/chrome or run 'pip install webdriver-manager'."
+            recovery = "Install Google Chrome from https://google.com/chrome. Selenium 4.15+ manages the browser driver automatically via Selenium Manager."
         else:
             status = CapabilityStatus.UNAVAILABLE
             details = "Selenium package not installed."
-            recovery = "Run 'pip install selenium webdriver-manager' for automated browser interaction."
+            recovery = "Run 'pip install selenium' for automated browser interaction. (Selenium 4.15+ manages the browser driver automatically via Selenium Manager.)"
 
         return {
             "status": status,

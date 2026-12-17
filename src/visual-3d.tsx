@@ -23,6 +23,14 @@ import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
 import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
 import {fs as backdropFS, vs as backdropVS} from './backdrop-shader';
 import {vs as sphereVS} from './sphere-shader';
+import {
+  FpsQualityGovernor,
+  PARTICLES_ON_BY_DEFAULT,
+  detectCapabilityTier,
+  tierParams,
+  type VisualizerQualityMode,
+  type VisualizerQualityTier,
+} from './quality-tiers';
 
 // --- Professional Developer Shader Passes ---
 
@@ -528,6 +536,19 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   private filmPass!: FilmPass;
   private sphere!: THREE.Mesh;
   private dPR = 1.0;
+  // Adaptive quality (Dec 16, 2026): 'auto' starts at the tier the
+  // hardware detection picks and lets the live-FPS governor step down
+  // (and back up) from there. 'high' is byte-for-byte the pre-adaptive
+  // experience; lower tiers only make the same scene cheaper to render.
+  @property({type: String}) qualityMode: VisualizerQualityMode = 'auto';
+  private qualityTier: VisualizerQualityTier = 'high';
+  private detectedTier: VisualizerQualityTier = 'high';
+  private fpsGovernor: FpsQualityGovernor | null = null;
+  private currentFpsCap = 60;
+  private postProcessingEnabled = true;
+  private currentSphereSegments = 128;
+  private fpsFrameCount = 0;
+  private fpsWindowStart = 0;
   private resizeObserver: ResizeObserver | null = null;
   private isLoopRunning = false;
   private scene!: THREE.Scene;
@@ -649,7 +670,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   @property({type: Boolean}) isActive = false;
   @property({type: Boolean}) isSpeaking = false;
   @property({type: Boolean}) isResizing = false;
-  @property({type: Boolean}) showParticles = true;
+  @property({type: Boolean}) showParticles = PARTICLES_ON_BY_DEFAULT;
   @property({type: Boolean}) showMainVisualizer = true;
   @property({type: Number}) globalScale = 1.0;
   @property({type: String}) backdropTextureUrl: string | null = null;
@@ -699,6 +720,22 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   `;
 
   protected updated(changedProperties: PropertyValues) {
+    if (changedProperties.has('qualityMode') && this.renderer) {
+      // Manual override changed (or Auto re-selected): re-derive the
+      // active tier. In Auto the FPS governor restarts from the
+      // detected capability tier; a fixed mode pins the tier.
+      if (this.qualityMode === 'auto') {
+        this.fpsGovernor = new FpsQualityGovernor(this.detectedTier, this.detectedTier);
+        if (this.qualityTier !== this.detectedTier) {
+          this.applyQualityTier(this.detectedTier);
+        }
+      } else {
+        this.fpsGovernor = null;
+        if (this.qualityTier !== this.qualityMode) {
+          this.applyQualityTier(this.qualityMode);
+        }
+      }
+    }
     if (changedProperties.has('cameraRotX')) {
       this.targetUserRotX = this.cameraRotX;
     }
@@ -1196,9 +1233,13 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       });
     } else {
       // Revert to shader material
+      // Resolution follows the capped render pixel ratio (this.dPR), not
+      // the raw devicePixelRatio — on phones the buffer is 1x, so the
+      // shader must sample at 1x too.
+      const dpr = this.dPR || this.computePixelRatio(window.innerWidth);
       this.backdrop.material = new THREE.RawShaderMaterial({
         uniforms: {
-          resolution: {value: new THREE.Vector2(window.innerWidth * window.devicePixelRatio, window.innerHeight * window.devicePixelRatio)},
+          resolution: {value: new THREE.Vector2(window.innerWidth * dpr, window.innerHeight * dpr)},
           rand: {value: 0},
         },
         vertexShader: backdropVS,
@@ -1439,14 +1480,34 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     });
     this.renderer = renderer;
     renderer.setSize(window.innerWidth, window.innerHeight);
-    // Calculate performance-optimal device pixel ratio (dPR)
-    // Avoid heavy supersampling (>2.0) on high resolution displays to ensure high frame rates
-    this.dPR = window.innerWidth > 1920 ? 1.0 : Math.min(window.devicePixelRatio, 2.0);
+    // Adaptive quality (Dec 16, 2026): pick the starting tier from the
+    // hardware (Auto mode) or the user's fixed override, then take the
+    // pixel ratio / shadows / sphere segments from that tier. On a
+    // capable desktop the detected tier is 'high' and tierParams
+    // returns exactly the pre-adaptive values (legacy pixel-ratio
+    // rule, shadows on, 128 segments), so nothing changes there; on
+    // phones the detected tier reproduces the Dec 16 phone caps.
+    this.detectedTier = this.detectCapabilityTier();
+    this.qualityTier =
+      this.qualityMode === 'auto' ? this.detectedTier : this.qualityMode;
+    if (this.qualityMode === 'auto') {
+      this.fpsGovernor = new FpsQualityGovernor(this.qualityTier, this.detectedTier);
+    }
+    const initialParams = tierParams(
+      this.qualityTier,
+      window.innerWidth,
+      this.computePixelRatio(window.innerWidth),
+    );
+    this.currentFpsCap = initialParams.fpsCap;
+    this.postProcessingEnabled = initialParams.postProcessing;
+    this.dPR = initialParams.pixelRatio;
     renderer.setPixelRatio(this.dPR);
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = initialParams.shadows;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap; // Softer shadows
 
     let geometry;
+    const sphereSegments = initialParams.sphereSegments;
+    this.currentSphereSegments = sphereSegments;
     switch (this.visualizerShape) {
       case 'cube':
         geometry = new RoundedBoxGeometry(1.2, 1.2, 1.2, 32, 0.2); 
@@ -1460,7 +1521,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         break;
       case 'sphere':
       default:
-        geometry = new THREE.SphereGeometry(0.8, 128, 128);
+        geometry = new THREE.SphereGeometry(0.8, sphereSegments, sphereSegments);
         break;
     }
 
@@ -1635,6 +1696,14 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     this.composer = composer;
 
+    // Start with the tier's particle budget: a draw range over the
+    // existing particle field (all 3000 particles still exist and are
+    // simulated; fewer are rasterized on weaker tiers).
+    this.particleGeometry.setDrawRange(
+      0,
+      Math.floor(this.PARTICLE_COUNT * initialParams.particleFraction),
+    );
+
     let lastResizeW = 0;
     let lastResizeH = 0;
     let composerResizeTimer: any = null;
@@ -1665,8 +1734,13 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         lastResizeW = cw;
         lastResizeH = ch;
 
-        // Dynamically calculate optimal pixel ratio
-        this.dPR = cw > 1920 ? 1.0 : Math.min(window.devicePixelRatio, 2.0);
+        // Dynamically calculate optimal pixel ratio — from the active
+        // quality tier, so a resize never undoes an FPS step-down.
+        this.dPR = tierParams(
+          this.qualityTier,
+          cw,
+          this.computePixelRatio(cw),
+        ).pixelRatio;
         renderer.setPixelRatio(this.dPR);
 
         const dPR = renderer.getPixelRatio();
@@ -2213,6 +2287,132 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     colors.needsUpdate = true;
   }
 
+  /**
+   * Hardware capability probe for the starting quality tier: read the
+   * real GPU renderer string where the browser exposes it (software
+   * rasterizers like SwiftShader/llvmpipe mean "no real GPU"), plus
+   * core count, device memory, screen size and mobile UA. Pure
+   * decision logic lives in quality-tiers.ts (detectCapabilityTier).
+   */
+  private detectCapabilityTier(): VisualizerQualityTier {
+    let rendererInfo = '';
+    try {
+      const probe = document.createElement('canvas');
+      const gl = (probe.getContext('webgl2') ||
+        probe.getContext('webgl')) as WebGLRenderingContext | null;
+      if (gl) {
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (ext) {
+          rendererInfo = String(
+            gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '',
+          );
+        }
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+      }
+    } catch (e) {
+      // No WebGL info available — fall through with an empty string;
+      // the FPS governor will still step down if the scene lags.
+    }
+    return detectCapabilityTier({
+      width: window.innerWidth,
+      rendererInfo,
+      hardwareConcurrency: navigator.hardwareConcurrency || 0,
+      deviceMemoryGB: (navigator as any).deviceMemory || 0,
+      mobileUserAgent: /android|iphone|ipad|ipod|mobile/i.test(
+        navigator.userAgent || '',
+      ),
+    });
+  }
+
+  /**
+   * Apply a quality tier at runtime: pixel ratio, shadow pass, sphere
+   * tessellation, particle draw budget, post-processing and the FPS
+   * cap. Only rendering COST changes — geometry, shaders, colors and
+   * motion are untouched, so the visual identity is identical at
+   * every tier.
+   */
+  private applyQualityTier(tier: VisualizerQualityTier) {
+    this.qualityTier = tier;
+    const width = window.innerWidth;
+    const params = tierParams(tier, width, this.computePixelRatio(width));
+    this.currentFpsCap = params.fpsCap;
+    this.postProcessingEnabled = params.postProcessing;
+
+    if (this.renderer) {
+      this.dPR = params.pixelRatio;
+      this.renderer.setPixelRatio(this.dPR);
+      const parent = this.parentElement || this;
+      const cw = parent.clientWidth || width;
+      const ch = parent.clientHeight || window.innerHeight;
+      if (cw > 0 && ch > 0) {
+        this.renderer.setSize(cw, ch, false);
+        if (this.composer) {
+          this.composer.setPixelRatio(this.dPR);
+          this.composer.setSize(cw, ch);
+        }
+        if ((this.backdrop.material as any).isRawShaderMaterial) {
+          (this.backdrop.material as THREE.RawShaderMaterial).uniforms.resolution.value.set(
+            cw * this.dPR,
+            ch * this.dPR,
+          );
+        }
+      }
+      if (this.renderer.shadowMap.enabled !== params.shadows) {
+        this.renderer.shadowMap.enabled = params.shadows;
+        // Toggling the shadow map at runtime only takes effect once
+        // the materials recompile.
+        this.scene?.traverse((obj: any) => {
+          const mats = Array.isArray(obj.material)
+            ? obj.material
+            : obj.material
+              ? [obj.material]
+              : [];
+          mats.forEach((m: any) => (m.needsUpdate = true));
+        });
+      }
+    }
+
+    // Rebuild only the sphere tessellation (same radius, same
+    // material/shader — fewer vertices). Other shapes and custom
+    // models keep their geometry; their cost is dominated by the
+    // pixel ratio and post-processing anyway.
+    if (
+      this.sphere &&
+      this.visualizerShape === 'sphere' &&
+      this.geometrySource === 'builtin' &&
+      this.currentSphereSegments !== params.sphereSegments
+    ) {
+      const old = this.sphere.geometry;
+      this.sphere.geometry = new THREE.SphereGeometry(
+        0.8,
+        params.sphereSegments,
+        params.sphereSegments,
+      );
+      old.dispose();
+      this.currentSphereSegments = params.sphereSegments;
+    }
+
+    if (this.particleGeometry) {
+      this.particleGeometry.setDrawRange(
+        0,
+        Math.floor(this.PARTICLE_COUNT * params.particleFraction),
+      );
+    }
+  }
+
+  /**
+   * Performance-optimal device pixel ratio for a given viewport width.
+   * Phones (<=768px) render at 1.0: a full-screen WebGL scene with
+   * shadows and post-processing at dPR 2 is what makes old phones lag.
+   * Wide desktop (>1920px) also renders at 1.0 to avoid supersampling;
+   * everything else caps at 2.0.
+   */
+  private computePixelRatio(width: number): number {
+    if (width <= 768 || width > 1920) return 1.0;
+    return Math.min(window.devicePixelRatio, 2.0);
+  }
+
   private animation() {
     if (!this.isLoopRunning || document.hidden) {
       this.isLoopRunning = false;
@@ -2223,30 +2423,49 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     const now = performance.now();
     const elapsed = now - this.lastFrameTime;
-    const fpsInterval = 1000 / 60; // Max 60 FPS target
+    // Frame cap comes from the active quality tier (high keeps the
+    // original behavior: 60fps desktop / 30fps phones).
+    const fpsInterval = 1000 / this.currentFpsCap; // Max FPS target
 
     if (elapsed < fpsInterval) {
       return;
     }
     this.lastFrameTime = now - (elapsed % fpsInterval);
 
-    // Update analysers
-    if (this.inputAnalyser) this.inputAnalyser.update();
+    // Live FPS monitoring for adaptive quality (Auto mode only): over
+    // each ~2.5s window, compare the rendered frame rate against the
+    // cap; the governor steps the tier down when the GPU can't hold
+    // the cap and back up when there is real headroom.
+    this.fpsFrameCount++;
+    if (this.fpsWindowStart === 0) this.fpsWindowStart = now;
+    if (now - this.fpsWindowStart >= 2500) {
+      const measuredFps =
+        (this.fpsFrameCount * 1000) / (now - this.fpsWindowStart);
+      this.fpsFrameCount = 0;
+      this.fpsWindowStart = now;
+      if (this.fpsGovernor) {
+        const next = this.fpsGovernor.sample(measuredFps, this.currentFpsCap, now);
+        if (next && next !== this.qualityTier) {
+          this.applyQualityTier(next);
+        }
+      }
+    }
+
+    // Update the output analyser only. The user's microphone input is
+    // deliberately NEVER read here: per Caleb's rule the visualizer
+    // animates only with the agent's voice (TTS output), never with
+    // the user's mic.
     if (this.outputAnalyser) this.outputAnalyser.update();
 
     // Check raw sum of PCM output data (from TTS / speaker audio context)
     const rawOutputSum = this.outputAnalyser ? this.outputAnalyser.data.reduce((a, b) => a + b, 0) : 0;
-    
-    // Determine strict audio source mode: TTS vs Microphone
-    // TTS is active if this.isSpeaking is true, there is non-zero output audio, or browser native speech synthesis is speaking
+
+    // The agent's voice is active if this.isSpeaking is true, there is
+    // non-zero output audio, or browser native speech synthesis is speaking
     const isSpeechSynthesizing = window.speechSynthesis && window.speechSynthesis.speaking;
     const isTTSActive = this.isSpeaking || rawOutputSum > 0 || isSpeechSynthesizing;
 
     if (isTTSActive) {
-      // 1. TTS / Speaker mode: suspend microphone analysis completely
-      if (this.inputAnalyser) {
-        this.inputAnalyser.data.fill(0);
-      }
       // If native SpeechSynthesis is fallback-speaking with zero Web Audio output, generate a subtle smooth envelope
       if (rawOutputSum === 0 && isSpeechSynthesizing) {
         const timeMs = performance.now();
@@ -2257,7 +2476,8 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         }
       }
     } else {
-      // 2. Microphone / Input mode: suspend TTS analysis
+      // Nobody is speaking: silence the output data so the orb idles
+      // on its gentle ambient motion instead of reacting to anything.
       if (this.outputAnalyser) {
         this.outputAnalyser.data.fill(0);
       }
@@ -2265,7 +2485,6 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     // If the system is deactivated, completely zero out all audio data
     if (!this.isActive) {
-      if (this.inputAnalyser) this.inputAnalyser.data.fill(0);
       if (this.outputAnalyser) this.outputAnalyser.data.fill(0);
     }
 
@@ -2275,14 +2494,12 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     this.prevTime = t;
     this.visualizerTime += dt * 16.666 * this.visualizerSpeed;
 
-    // Calculate audio metrics based on the active channel
-    const inputSum = this.inputAnalyser ? this.inputAnalyser.data.reduce((a, b) => a + b, 0) : 0;
+    // Audio metrics come from the OUTPUT (agent's voice) only — the
+    // user's microphone never drives the visualizer (Caleb's rule).
     const outputSum = this.outputAnalyser ? this.outputAnalyser.data.reduce((a, b) => a + b, 0) : 0;
-    
-    const activeSum = isTTSActive ? outputSum : inputSum;
-    const activeLength = isTTSActive 
-      ? (this.outputAnalyser ? this.outputAnalyser.data.length : 32)
-      : (this.inputAnalyser ? this.inputAnalyser.data.length : 32);
+
+    const activeSum = outputSum;
+    const activeLength = this.outputAnalyser ? this.outputAnalyser.data.length : 32;
     
     const totalEnergy = activeSum / (activeLength * 255);
 
@@ -2297,19 +2514,14 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       this.lastSoundTime = t;
     }
 
-    // Get detailed frequency data for active source
-    const inputBass = this.inputAnalyser ? (this.inputAnalyser.data[0] + this.inputAnalyser.data[1]) / 2 / 255 : 0;
-    const inputMid = this.inputAnalyser ? (this.inputAnalyser.data[5] + this.inputAnalyser.data[6]) / 2 / 255 : 0;
-    const inputTreble = this.inputAnalyser ? (this.inputAnalyser.data[10] + this.inputAnalyser.data[11]) / 2 / 255 : 0;
-
+    // Detailed frequency data — output (agent's voice) only.
     const outputBass = this.outputAnalyser ? (this.outputAnalyser.data[0] + this.outputAnalyser.data[1]) / 2 / 255 : 0;
     const outputMid = this.outputAnalyser ? (this.outputAnalyser.data[5] + this.outputAnalyser.data[6]) / 2 / 255 : 0;
     const outputTreble = this.outputAnalyser ? (this.outputAnalyser.data[10] + this.outputAnalyser.data[11]) / 2 / 255 : 0;
 
-    // Strict single active source for particle and visualizer calculations
-    const bass = isTTSActive ? outputBass : inputBass;
-    const mid = isTTSActive ? outputMid : inputMid;
-    const treble = isTTSActive ? outputTreble : inputTreble;
+    const bass = outputBass;
+    const mid = outputMid;
+    const treble = outputTreble;
 
     // Update particles based on active audio energy and frequencies
     this.updateParticles(dt, totalEnergy, {bass, mid, treble});
@@ -2318,7 +2530,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     if ((this.backdrop.material as any).isRawShaderMaterial) {
       const backdropMaterial = this.backdrop.material as THREE.RawShaderMaterial;
       backdropMaterial.uniforms.rand.value = Math.random() * 10000;
-      backdropMaterial.uniforms.resolution.value.set(window.innerWidth * window.devicePixelRatio, window.innerHeight * window.devicePixelRatio);
+      backdropMaterial.uniforms.resolution.value.set(window.innerWidth * this.dPR, window.innerHeight * this.dPR);
     }
     const sphereMaterial = this.sphere.material as THREE.MeshStandardMaterial;
 
@@ -2411,10 +2623,8 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const blendedRough = THREE.MathUtils.lerp(baseRough, targetRough, this.currentMercuryProgress);
       sphereMaterial.roughness = blendedRough;
 
-      const targetPulse = Math.max(
-        this.outputAnalyser ? this.outputAnalyser.data[1] : 0,
-        this.inputAnalyser ? this.inputAnalyser.data[1] : 0
-      );
+      // Pulse from the agent's voice only (output channel).
+      const targetPulse = this.outputAnalyser ? this.outputAnalyser.data[1] : 0;
 
       this.smoothedPulseBase = THREE.MathUtils.lerp(
         this.smoothedPulseBase,
@@ -2537,8 +2747,9 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       // Always spin a minimum amount, and spin way more when there's audio energy
       const f = (0.005 + (maxEnergyNorm * 0.02)) * this.rotationSpeed;
       
-      const combinedData1 = Math.max(this.inputAnalyser.data[1], this.outputAnalyser.data[1]);
-      const combinedData2 = Math.max(this.inputAnalyser.data[2], this.outputAnalyser.data[2]);
+      // Camera spin follows the agent's voice only (output channel).
+      const combinedData1 = this.outputAnalyser.data[1];
+      const combinedData2 = this.outputAnalyser.data[2];
       
       // Add a base continuous drift to the camera rotation so it never stays strictly in one place
       const baseDrift = this.autoPanEnabled ? (dt * 0.002 * this.autoPanSpeed) : 0;
@@ -2601,18 +2812,20 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       this.camera.position.copy(vector);
       this.camera.lookAt(this.sphere.position);
 
-      // Ensure the shader time flows correctly for both audio sources.
-      // E.g. screen share uses the inputNode (so its data goes to inputAnalyser)
-      const maxData0 = Math.max(this.outputAnalyser.data[0], this.inputAnalyser.data[0]);
+      // Shader time flows with the agent's voice (output channel) only.
+      const maxData0 = this.outputAnalyser.data[0];
       
       shaderUniforms.time.value +=
         ((dt * 0.1 * maxData0) / 255 + (dt * 0.005)) * this.visualizerSpeed;
 
       // Smooth the frequency data for the shader to prevent abrupt snapping when audio stops
       const dataLerpFactor = 0.02;
-      this.smoothedInputData.x = THREE.MathUtils.lerp(this.smoothedInputData.x, inputBass, inputBass > this.smoothedInputData.x ? 0.2 : dataLerpFactor);
-      this.smoothedInputData.y = THREE.MathUtils.lerp(this.smoothedInputData.y, inputMid, inputMid > this.smoothedInputData.y ? 0.2 : dataLerpFactor);
-      this.smoothedInputData.z = THREE.MathUtils.lerp(this.smoothedInputData.z, inputTreble, inputTreble > this.smoothedInputData.z ? 0.2 : dataLerpFactor);
+      // The shader's inputData uniform is pinned to zero: it was the
+      // microphone channel, and the visualizer must never react to the
+      // user's mic. The output (agent voice) channel drives everything.
+      this.smoothedInputData.x = THREE.MathUtils.lerp(this.smoothedInputData.x, 0, 0.2);
+      this.smoothedInputData.y = THREE.MathUtils.lerp(this.smoothedInputData.y, 0, 0.2);
+      this.smoothedInputData.z = THREE.MathUtils.lerp(this.smoothedInputData.z, 0, 0.2);
       
       this.smoothedOutputData.x = THREE.MathUtils.lerp(this.smoothedOutputData.x, outputBass, outputBass > this.smoothedOutputData.x ? 0.2 : dataLerpFactor);
       this.smoothedOutputData.y = THREE.MathUtils.lerp(this.smoothedOutputData.y, outputMid, outputMid > this.smoothedOutputData.y ? 0.2 : dataLerpFactor);
@@ -2641,7 +2854,14 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       this.anamorphicFlarePass.uniforms['tint'].value.set(tintHex);
     }
 
-    this.composer.render();
+    // Low tier skips the post-processing composer entirely (the
+    // single biggest per-frame cost) and renders the scene directly —
+    // same orb, rings and colors, just without the effect passes.
+    if (this.postProcessingEnabled && this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   connectedCallback() {

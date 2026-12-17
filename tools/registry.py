@@ -21,6 +21,113 @@ from core.diagnostics import get_logger
 
 logger = get_logger("tools")
 
+# Words that carry no meaning for a search engine. Used only to score
+# result relevance — never to drop a query entirely.
+_SEARCH_STOPWORDS = frozenset(
+    "a an the and or of in on at to for from with by is are was were be been "
+    "it its this that what whats what's how how's when where who whom whose "
+    "why which do does did can could would should will shall may might "
+    "i me my you your he she they them we us our his her their "
+    "please tell show give get bring look find search open up like right "
+    "now today there here thing things stuff".split()
+)
+
+
+def clean_search_query(query: str) -> str:
+    """Turn a conversational question into a keyword query a search engine
+    can actually match.
+
+    Bing/DuckDuckGo match on the literal words they are given. A raw
+    question such as "What's the weather like in Tulsa, OK right now?"
+    makes the engine match on "what's" / "what" — which is how a weather
+    question came back with WhatsApp Web, a "WHAT" dictionary entry and a
+    "What What (In the Butt)" video instead of any weather. Stripping the
+    question scaffolding ("what's ... like", "open up", "right now",
+    trailing "?") leaves the content words ("weather Tulsa OK") that the
+    engine can match. Returns the cleaned query, or the original stripped
+    query if cleaning would leave nothing.
+    """
+    q = str(query or "").strip().strip("\"'?: ")
+    if not q:
+        return q
+    low = q.lower()
+    # "open up / show me / tell me ..." — an instruction, not a search term.
+    q = re.sub(
+        r"^(?:please\s+)?(?:open\s+up|show\s+me|tell\s+me|give\s+me|look\s+up|"
+        r"search\s+(?:the\s+web\s+)?for|find\s+(?:me\s+)?)\s+",
+        "", q, flags=re.IGNORECASE,
+    ).strip()
+    # "What's the weather like in Tulsa?" -> "weather in Tulsa".
+    q = re.sub(
+        r"^(?:what(?:'s| is)|how(?:'s| is)|what(?:'s| is) it)\s+(?:the\s+)?",
+        "", q, flags=re.IGNORECASE,
+    ).strip()
+    # Possessives add nothing for a search engine ("Tulsa's weather" ->
+    # "Tulsa weather") and the stray apostrophe confuses matching.
+    q = re.sub(r"'s\b", "", q)
+    # A leftover "like" ("what's the weather like") is question scaffolding,
+    # not a search term.
+    q = re.sub(r"\blike\b", "", q, flags=re.IGNORECASE)
+    q = re.sub(r"\s+", " ", q).strip()
+    # Trailing time filler ("right now", "today") — the engine treats it
+    # as a content word; "current/latest" already covers recency.
+    q = re.sub(r"\s+(?:right\s+now|at\s+the\s+moment)\s*$", "", q, flags=re.IGNORECASE).strip()
+    q = q.strip("\"'?:. ").strip()
+    q = re.sub(r"\s+", " ", q).strip()
+    return q or str(query or "").strip()
+
+
+def _search_content_words(query: str) -> set:
+    """Content words of a query (lowercased, stopwords removed)."""
+    words = re.findall(r"[a-z0-9]+", str(query or "").lower())
+    return {w for w in words if len(w) > 2 and w not in _SEARCH_STOPWORDS}
+
+
+def filter_search_results(results: list, query: str) -> list:
+    """Drop search results that share no content word with the query.
+
+    A generic engine can return high-authority but totally unrelated hits
+    (e.g. WhatsApp for a "what's the weather" question) when it matches
+    on stopwords. A result whose title + snippet contains none of the
+    query's content words is almost certainly one of those. If filtering
+    would leave nothing, the unfiltered list is returned — filtering must
+    never turn a working search into an empty one.
+    """
+    if not results:
+        return results
+    wanted = _search_content_words(query)
+    if not wanted:
+        return results
+    kept = []
+    for item in results:
+        hay = re.findall(r"[a-z0-9]+", str(item).lower())
+        if wanted & set(hay):
+            kept.append(item)
+    return kept or results
+
+
+def relevant_search_results(results: list, query: str) -> list:
+    """Strict relevance subset: only the results that share at least one
+    content word with the query. Unlike filter_search_results this MAY
+    return an empty list — that emptiness is information: it means the
+    provider's page was entirely off-topic (matched on stopwords or a
+    wrong topic altogether). web_search uses it to decide that a page of
+    junk is not a success worth passing on. If the query has no content
+    words, relevance cannot be judged and every result counts.
+    """
+    if not results:
+        return []
+    wanted = _search_content_words(query)
+    if not wanted:
+        return list(results)
+    kept = []
+    for item in results:
+        hay = re.findall(r"[a-z0-9]+", str(item).lower())
+        if wanted & set(hay):
+            kept.append(item)
+    return kept
+
+
 # Optional imports with safe fallback handling
 try:
     from PIL import ImageGrab
@@ -443,6 +550,8 @@ class ToolRegistry:
             "mcp_disconnect": self.mcp_disconnect,
             "mcp_list_servers": self.mcp_list_servers,
             "mcp_call_tool": self.mcp_call_tool,
+            "connector_list": self.connector_list,
+            "connector_call": self.connector_call,
         }
 
         # Lazy initialize MCP Client Manager
@@ -452,6 +561,14 @@ class ToolRegistry:
         except Exception as e:
             logger.warning(f"Failed to load MCPClientManager: {e}")
             self.mcp_client = None
+
+        # Lazy initialize Connector Registry (the plugin system)
+        try:
+            from connectors.registry import ConnectorRegistry
+            self.connectors = ConnectorRegistry(self.base_dir)
+        except Exception as e:
+            logger.warning(f"Failed to load ConnectorRegistry: {e}")
+            self.connectors = None
 
     def _init_config(self):
         """Initializes configuration file from agent_config.example.json or with safe defaults."""
@@ -631,6 +748,12 @@ class ToolRegistry:
     def execute_tool(self, tool_name, *args, **kwargs):
         """Executes a registered tool by name with arguments, returning a structured ToolResult."""
         if tool_name not in self.tools:
+            # Connector tools: <connector>_<tool>, or a plain tool name that
+            # exactly one connector provides. Keeps the agent able to call
+            # any connector tool without a central list to update.
+            conn_result = self._try_connector_tool(tool_name, args, kwargs)
+            if conn_result is not None:
+                return conn_result
             res = ToolResult(
                 status="failed",
                 tool=tool_name,
@@ -1154,16 +1277,27 @@ class ToolRegistry:
                             launched = True
                             break
                     if not launched:
-                        subprocess.Popen("start chrome", shell=True)
+                        # List form, no shell: 'start' is a cmd.exe builtin,
+                        # so invoke it through cmd.exe explicitly.
+                        subprocess.Popen(["cmd", "/c", "start", "", "chrome"])
                     return "Successfully launched Google Chrome."
                 elif app_clean in ("edge", "msedge", "msedge.exe"):
-                    subprocess.Popen("start msedge", shell=True)
+                    subprocess.Popen(["cmd", "/c", "start", "", "msedge"])
                     return "Successfully launched Microsoft Edge."
                 else:
                     if os.path.exists(app):
                         os.startfile(app)
                     else:
-                        subprocess.Popen(f'start "" "{app}"', shell=True)
+                        # Never pass a user-controlled app name through a
+                        # shell: reject shell metacharacters, then launch via
+                        # ShellExecute (os.startfile), falling back to cmd's
+                        # start builtin in list form.
+                        if re.search(r'[&|;<>^`$\n\r"]', app):
+                            return f"Launch failure: application name contains unsupported characters: {app}"
+                        try:
+                            os.startfile(app)
+                        except Exception:
+                            subprocess.Popen(["cmd", "/c", "start", "", app])
                     return f"Successfully sent launch command for: {app}"
             elif sys_name == "Darwin":
                 import subprocess
@@ -1668,7 +1802,7 @@ class ToolRegistry:
                 status="failed",
                 tool="browser_navigate",
                 failed=url,
-                error="Selenium is not installed. Please run 'pip install selenium webdriver-manager'."
+                error="Selenium is not installed. Please run 'pip install selenium'. (Selenium 4.15+ manages the browser driver automatically via Selenium Manager; no separate driver package is needed.)"
             )
             
         if not url.startswith(("http://", "https://")):
@@ -1894,6 +2028,11 @@ class ToolRegistry:
         if clean_q.lower().startswith("the "):
             clean_q = clean_q[4:].strip()
 
+        # Conversational question -> keyword query. Without this, Bing
+        # matches on the question words ("what's", "open") and returns
+        # unrelated high-authority hits (WhatsApp for a weather question).
+        clean_q = clean_search_query(clean_q)
+
         if not clean_q:
             return ToolResult(status="failed", tool="web_search", error="Empty search query provided.")
 
@@ -1937,8 +2076,15 @@ class ToolRegistry:
         except Exception as e:
             logger.warning(f"Bing search fetch failed: {e}")
 
-        # Provider 2: DuckDuckGo Fallback
-        if not results:
+        # Provider 2: DuckDuckGo Fallback. Runs when Bing returned nothing
+        # at all — and also when Bing returned a full page of IRRELEVANT
+        # results (Dec 16, 2026: from the user's machine, Bing served
+        # Reddit UPS package-tracking threads for "capital of Australia").
+        # A page of junk is not a success: downstream grounding treats
+        # "success" as truth, so junk snippets would force a refusal of a
+        # question the model can answer. Try the second provider before
+        # giving up; only its relevant results replace Bing's.
+        if not relevant_search_results(results, clean_q):
             try:
                 ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(clean_q)}"
                 urls_visited.append(ddg_url)
@@ -1946,14 +2092,28 @@ class ToolRegistry:
                 with urllib.request.urlopen(req, timeout=8) as response:
                     html_str = response.read().decode('utf-8', errors='replace')
                     hits = re.findall(r'<a class="result__snippet"[^>]*>(.*?)</a>', html_str, re.DOTALL)
+                    ddg_results = []
                     for h in hits[:5]:
                         clean = html.unescape(re.sub(r'<[^>]*>', '', h).strip())
                         if clean:
-                            results.append(f"• **Snippet**: {clean}")
+                            ddg_results.append(f"• **Snippet**: {clean}")
+                    if relevant_search_results(ddg_results, clean_q):
+                        results = ddg_results
             except Exception as e:
                 logger.warning(f"DuckDuckGo search fetch failed: {e}")
 
-        if results:
+        # Relevance filter: drop hits that share no content word with the
+        # query (e.g. WhatsApp pages for a weather question). Falls back
+        # to the unfiltered list if nothing survives, so a working search
+        # can never be emptied by this step.
+        results = filter_search_results(results, clean_q)
+
+        # Final gate: success requires at least one RELEVANT result. If
+        # every provider returned only off-topic pages, report failure so
+        # callers take their honest paths (a plain refusal for live info,
+        # or the model's own knowledge with no citations for general
+        # knowledge) instead of grounding an answer in junk.
+        if results and relevant_search_results(results, clean_q):
             res_text = "\n\n".join(results)
             return ToolResult(
                 status="success",
@@ -2123,6 +2283,75 @@ class ToolRegistry:
                 args = {"prompt": args}
         res = self.mcp_client.call_remote_tool(server_name, tool_name, args)
         return json.dumps(res, indent=2)
+
+    # ── Connector Hub ──────────────────────────────────────────────────────
+    def _try_connector_tool(self, tool_name, args, kwargs):
+        """Routes <connector>_<tool> (or a unique plain tool name) to the
+        connector registry. Returns a ToolResult, or None when no connector
+        provides the tool."""
+        connectors = getattr(self, "connectors", None)
+        if not connectors:
+            return None
+        arguments = {}
+        if args and isinstance(args[0], dict):
+            arguments = args[0]
+        elif kwargs:
+            arguments = dict(kwargs)
+        result = connectors.call_qualified(tool_name, arguments)
+        if result is None:
+            qualified = connectors.find_unique_tool(tool_name)
+            if qualified is None:
+                return None
+            result = connectors.call_qualified(qualified, arguments)
+        if result is None:
+            return None
+        if result.get("error"):
+            return ToolResult(
+                status="failed",
+                tool=tool_name,
+                planned=f"Execute connector tool '{tool_name}'",
+                attempted=f"Called connector tool '{tool_name}'",
+                failed=str(result.get("message", "Connector reported an error.")),
+                remaining_work="Check the connector's requirements (API key, network) and retry",
+            )
+        return ToolResult(
+            status="succeeded",
+            tool=tool_name,
+            planned=f"Execute connector tool '{tool_name}'",
+            attempted=f"Called connector tool '{tool_name}'",
+            succeeded=str(result.get("message", json.dumps(result, indent=2, default=str))),
+            details=json.dumps(result.get("data", {}), indent=2, default=str),
+        )
+
+    def connector_list(self):
+        """Lists all loaded connectors and their tools."""
+        connectors = getattr(self, "connectors", None)
+        if not connectors:
+            return "Connector registry is not available."
+        lines = ["━" * 60, "  LUMIN CONNECTORS", "━" * 60]
+        for entry in connectors.list_connectors():
+            status = "🟢 ACTIVE" if entry["enabled"] else "🔴 DISABLED"
+            key_note = " (API Key Missing)" if entry["needs_key"] else ""
+            lines.append(f"• {entry['label']} [{status}]{key_note}")
+            lines.append(f"  Category: {entry['category']}")
+            lines.append(f"  Tools:    {', '.join(entry['tools']) or 'none'}")
+            lines.append("")
+        lines.append("━" * 60)
+        return "\n".join(lines)
+
+    def connector_call(self, connector_name, tool_name, arguments=None):
+        """Calls one tool on one connector by name."""
+        connectors = getattr(self, "connectors", None)
+        if not connectors:
+            return "Connector registry is not available."
+        args = arguments or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {"input": args}
+        res = connectors.call(connector_name, tool_name, args)
+        return json.dumps(res, indent=2, default=str)
 
     def cleanup(self):
         """Free resources like Selenium browser sessions on exit."""

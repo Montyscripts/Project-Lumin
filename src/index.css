@@ -87,6 +87,21 @@ body {
   overscroll-behavior: none;
 }
 
+/* Phones (Dec 16, 2026): the global `touch-action: none` above kills
+   scroll and tap gestures on touch screens, which makes the app feel
+   frozen on older phones. `manipulation` still blocks double-tap zoom
+   delay and pull-to-refresh, but lets the page scroll and buttons tap
+   normally. Inner scroll containers (chat history, settings) keep their
+   own touch scrolling. */
+@media (max-width: 768px) {
+  body {
+    touch-action: manipulation;
+  }
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
 /* Global Selection Styling */
 ::selection {
   background: var(--glow-color-faded, rgba(0, 170, 255, 0.35));

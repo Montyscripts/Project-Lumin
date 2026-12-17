@@ -1,0 +1,369 @@
+"""Tests for the Dec 15, 2026 weather fix round.
+
+Caleb asked "What's the weather like in Tulsa, OK right now?" and "Open
+up Tulsa's weather." Both went to generic web_search, which matched on the
+question words ("what's", "open") and returned WhatsApp pages instead of
+weather. The agent honestly said it didn't know — but the user got no
+weather at all.
+
+These tests pin the fix:
+* weather questions route to the Open-Meteo weather connector (with place
+  geocoding), never to generic web_search;
+* the answer contains real structured weather data (temperature,
+  feels-like, conditions, wind, humidity);
+* the web_search query cleaner + relevance filter stop the WhatsApp-style
+  mismatches for any question that still reaches web_search;
+* offline, the honest-offline rule applies (no invented forecast).
+
+No real network is used anywhere in this file (urlopen is mocked).
+"""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from connectors.weather import WeatherConnector
+from core.agent import Agent
+from tools.registry import clean_search_query, filter_search_results
+
+
+class _FakeResponse:
+    """Minimal urlopen stand-in: a context manager returning canned bytes."""
+
+    def __init__(self, payload):
+        if isinstance(payload, (dict, list)):
+            payload = json.dumps(payload).encode("utf-8")
+        elif isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        self._payload = payload
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _weather_urlopen(request, timeout=10):
+    """Fake Open-Meteo geocoding + forecast endpoints."""
+    url = request.full_url if hasattr(request, "full_url") else str(request)
+    if "geocoding-api.open-meteo.com" in url:
+        return _FakeResponse({"results": [{
+            "name": "Tulsa", "admin1": "Oklahoma",
+            "country": "United States",
+            "latitude": 36.15, "longitude": -95.99,
+        }]})
+    if "api.open-meteo.com" in url and "daily=" in url:
+        return _FakeResponse({"daily": {
+            "time": ["2026-12-15", "2026-12-16", "2026-12-17"],
+            "temperature_2m_max": [55.0, 58.0, 52.0],
+            "temperature_2m_min": [34.0, 36.0, 30.0],
+            "weather_code": [0, 2, 61],
+        }})
+    if "api.open-meteo.com" in url:
+        return _FakeResponse({"current": {
+            # NOTE: the real key is `apparent_temperature` (no `_2m`).
+            # The old mock used `apparent_temperature_2m`, which is not a
+            # valid Open-Meteo `current` variable — the live API rejects
+            # the request with HTTP 400 (Dec 16, 2026).
+            "temperature_2m": 72.5, "apparent_temperature": 70.1,
+            "relative_humidity_2m": 40, "wind_speed_10m": 8.0,
+            "weather_code": 0,
+        }})
+    raise AssertionError(f"unexpected URL in test: {url}")
+
+
+# --------------------------------------------------------------------------
+# web_search query cleaning + relevance filter
+# --------------------------------------------------------------------------
+class TestCleanSearchQuery(unittest.TestCase):
+    def test_weather_question_becomes_keyword_query(self):
+        self.assertEqual(
+            clean_search_query("What's the weather like in Tulsa, OK right now?"),
+            "weather in Tulsa, OK",
+        )
+        self.assertEqual(
+            clean_search_query("Open up Tulsa's weather."),
+            "Tulsa weather",
+        )
+
+    def test_other_questions_keep_their_content_words(self):
+        self.assertEqual(
+            clean_search_query("What is the capital of France?"),
+            "capital of France",
+        )
+        self.assertEqual(
+            clean_search_query("who won the World Series"),
+            "who won the World Series",
+        )
+
+    def test_cleaning_never_empties_a_query(self):
+        self.assertTrue(clean_search_query("What's up?"))
+
+
+class TestFilterSearchResults(unittest.TestCase):
+    WHATSAPP = ("• **Title**: WhatsApp Web\n  **Source**: https://web.whatsapp.com/\n"
+                "  **Snippet**: Log in to WhatsApp Web for simple messaging.")
+    WEATHER = ("• **Title**: Weather Forecast and Conditions for Tulsa\n"
+               "  **Source**: https://weather.com/us/oklahoma/city/tulsa/today\n"
+               "  **Snippet**: Today's Tulsa weather forecast, conditions and radar.")
+
+    def test_unrelated_results_are_dropped(self):
+        kept = filter_search_results(
+            [self.WHATSAPP, self.WEATHER], "weather in Tulsa, OK")
+        self.assertEqual(kept, [self.WEATHER])
+
+    def test_filter_never_empties_a_working_search(self):
+        # If nothing matches, the unfiltered list comes back — filtering
+        # must never turn a search with results into an empty one.
+        kept = filter_search_results([self.WHATSAPP], "weather in Tulsa, OK")
+        self.assertEqual(kept, [self.WHATSAPP])
+
+
+class TestWebSearchRelevance(unittest.TestCase):
+    """End to end through web_search with a mocked Bing page: the WhatsApp
+    blocks that used to win must not survive."""
+
+    BING_HTML = """
+    <html><body><ul>
+    <li class="b_algo"><h2><a href="https://web.whatsapp.com/">WhatsApp Web</a></h2>
+    <p>Log in to WhatsApp Web for simple, reliable and private messaging.</p></li>
+    <li class="b_algo"><h2><a href="https://weather.com/us/oklahoma/city/tulsa/today">Weather Forecast and Conditions for Tulsa</a></h2>
+    <p>Today's and tonight's Tulsa, Oklahoma weather forecast, weather conditions and Doppler radar.</p></li>
+    </ul></body></html>
+    """
+
+    def test_weather_question_returns_weather_not_whatsapp(self):
+        from tools.registry import ToolRegistry
+        registry = ToolRegistry(base_dir=PROJECT_ROOT)
+        with patch("urllib.request.urlopen",
+                   return_value=_FakeResponse(self.BING_HTML)):
+            result = registry.web_search(
+                "What's the weather like in Tulsa, OK right now?")
+        self.assertEqual(result.status, "success")
+        self.assertIn("Tulsa", result.succeeded)
+        self.assertNotIn("WhatsApp", result.succeeded)
+
+
+# --------------------------------------------------------------------------
+# Weather connector: geocoding + feels-like
+# --------------------------------------------------------------------------
+class TestWeatherConnectorGeocode(unittest.TestCase):
+    def setUp(self):
+        self.conn = WeatherConnector(PROJECT_ROOT)
+
+    def test_geocode_place_returns_coordinates(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            res = self.conn.call_tool("geocode_place", {"place": "Tulsa, OK"})
+        self.assertTrue(res.get("success"))
+        self.assertEqual(res["data"]["latitude"], 36.15)
+        self.assertEqual(res["data"]["longitude"], -95.99)
+        self.assertIn("Tulsa", res["data"]["place"])
+
+    def test_geocode_unknown_place_is_an_error(self):
+        def _no_results(request, timeout=10):
+            return _FakeResponse({"results": []})
+        with patch("urllib.request.urlopen", side_effect=_no_results):
+            res = self.conn.call_tool("geocode_place", {"place": "Nowhereville"})
+        self.assertTrue(res.get("error"))
+
+    def test_current_weather_includes_feels_like(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            res = self.conn.call_tool(
+                "get_current_weather",
+                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+        self.assertTrue(res.get("success"))
+        self.assertIn("72.5", res["message"])
+        self.assertIn("70.1", res["message"])  # feels-like
+        self.assertEqual(res["data"]["current"]["apparent_temperature"], 70.1)
+
+
+# --------------------------------------------------------------------------
+# Agent routing: weather questions hit the connector, not web_search
+# --------------------------------------------------------------------------
+class TestWeatherRouting(unittest.TestCase):
+    def setUp(self):
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _assert_no_web_search(self):
+        """Patch the tool registry so ANY web_search call fails the test."""
+        return patch.object(
+            self.agent.tool_registry, "execute_tool",
+            side_effect=AssertionError("web_search must not be called for weather"))
+
+    def test_tulsa_weather_question_uses_connector(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent.process_query(
+                    "What's the weather like in Tulsa, OK right now?")
+        self.assertIn("72.5", out)
+        self.assertIn("70.1", out)  # feels-like
+        self.assertIn("clear sky", out.lower())
+        self.assertIn("Tulsa", out)
+        self.assertNotIn("WhatsApp", out)
+        self.assertNotIn("don't know", out.lower())
+
+    def test_open_up_tulsas_weather_uses_connector(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent.process_query("Open up Tulsa's weather.")
+        self.assertIn("72.5", out)
+        self.assertIn("Tulsa", out)
+
+    def test_weather_without_a_place_defaults_to_tulsa(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent.process_query("What's the weather like right now?")
+        self.assertIn("72.5", out)
+        self.assertIn("Tulsa", out)
+
+    def test_forecast_question_returns_forecast(self):
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent.process_query(
+                    "What's the weather forecast for Tulsa tomorrow?")
+        self.assertIn("forecast", out.lower())
+        self.assertIn("2026-12-16", out)
+        self.assertIn("58", out)
+
+    def test_grounded_research_handler_routes_weather_too(self):
+        # Defense in depth: any caller of the research handler gets the
+        # connector path, not a web search.
+        with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent._handle_grounded_research_query(
+                    "What's the weather like in Tulsa, OK right now?",
+                    "llama3.2:3b")
+        self.assertIn("72.5", out)
+
+    def test_offline_weather_is_honest_not_invented(self):
+        with patch("urllib.request.urlopen", side_effect=Exception("no route")):
+            with patch.object(self.agent, "_check_internet_available",
+                             return_value=False):
+                out = self.agent.process_query(
+                    "What's the weather like in Tulsa, OK right now?")
+        self.assertIn("offline", out.lower())
+        self.assertNotIn("72.5", out)
+        self.assertNotIn("°F,", out)  # no invented temperature
+
+    def test_detection(self):
+        self.assertTrue(self.agent._is_weather_query(
+            "What's the weather like in Tulsa, OK right now?"))
+        self.assertTrue(self.agent._is_weather_query("Open up Tulsa's weather."))
+        self.assertTrue(self.agent._is_weather_query("Is it raining in Tulsa?"))
+        self.assertTrue(self.agent._is_weather_query(
+            "What's the temperature outside today?"))
+        # Statements and hardware temperatures are not weather questions.
+        self.assertFalse(self.agent._is_weather_query(
+            "the weather is nice today"))
+        self.assertFalse(self.agent._is_weather_query(
+            "what's my CPU temperature"))
+        self.assertFalse(self.agent._is_weather_query("how was your day"))
+
+    def test_place_extraction(self):
+        self.assertEqual(
+            self.agent._extract_weather_place(
+                "What's the weather like in Tulsa, OK right now?"),
+            "Tulsa, OK")
+        self.assertEqual(
+            self.agent._extract_weather_place("Open up Tulsa's weather."),
+            "Tulsa")
+        self.assertEqual(
+            self.agent._extract_weather_place("What's the weather like?"),
+            "")
+
+
+# --------------------------------------------------------------------------
+# Regression: the request itself must be valid (Dec 16, 2026 live 400)
+# --------------------------------------------------------------------------
+class TestWeatherRequestIsValid(unittest.TestCase):
+    """The Dec 15 round verified the weather path with mocks, but the mocks
+    never validated the request — the connector asked Open-Meteo for
+    `apparent_temperature_2m`, which is not a valid `current` variable,
+    and the live API rejected the whole request with HTTP 400. These tests
+    pin the actual request URL, so a bad variable name can never slip
+    through mocks again."""
+
+    # Valid `current` variables per the Open-Meteo forecast API docs.
+    VALID_CURRENT_VARS = {
+        "temperature_2m", "relative_humidity_2m", "apparent_temperature",
+        "is_day", "precipitation", "rain", "showers", "snowfall",
+        "weather_code", "cloud_cover", "pressure_msl", "surface_pressure",
+        "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
+    }
+
+    def test_current_weather_requests_only_valid_current_variables(self):
+        import urllib.parse
+        captured = {}
+
+        def _capture(request, timeout=10):
+            url = request.full_url if hasattr(request, "full_url") else str(request)
+            if "api.open-meteo.com" in url:
+                captured["url"] = url
+            return _weather_urlopen(request, timeout)
+
+        conn = WeatherConnector(PROJECT_ROOT)
+        with patch("urllib.request.urlopen", side_effect=_capture):
+            res = conn.call_tool(
+                "get_current_weather",
+                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+        self.assertTrue(res.get("success"))
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(captured["url"]).query)
+        requested = query["current"][0].split(",")
+        for var in requested:
+            self.assertIn(
+                var, self.VALID_CURRENT_VARS,
+                f"Open-Meteo rejects unknown current variable {var!r} "
+                f"with HTTP 400 (full request: {captured['url']})")
+        # The feels-like variable must be requested under its real name.
+        self.assertIn("apparent_temperature", requested)
+        self.assertNotIn("apparent_temperature_2m", requested)
+
+    def test_live_shape_matches_real_open_meteo_response(self):
+        """The connector must read the feels-like value under the key the
+        real API returns (`apparent_temperature`), not the invented one."""
+        import urllib.parse
+        captured = {}
+
+        def _capture(request, timeout=10):
+            url = request.full_url if hasattr(request, "full_url") else str(request)
+            if "api.open-meteo.com" in url:
+                captured["url"] = url
+            # Return a payload shaped exactly like the real API returns
+            # for the fixed request (verified live Dec 16, 2026).
+            return _FakeResponse({"current": {
+                "temperature_2m": 41.6, "apparent_temperature": 32.6,
+                "relative_humidity_2m": 46, "wind_speed_10m": 9.3,
+                "weather_code": 0,
+            }})
+
+        conn = WeatherConnector(PROJECT_ROOT)
+        with patch("urllib.request.urlopen", side_effect=_capture):
+            res = conn.call_tool(
+                "get_current_weather",
+                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+        self.assertTrue(res.get("success"))
+        self.assertIn("41.6", res["message"])
+        self.assertIn("32.6", res["message"])  # feels-like from the real key
+
+
+if __name__ == "__main__":
+    unittest.main()

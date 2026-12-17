@@ -2,14 +2,23 @@
 Unit tests for LUMIN AI Agent Intent Router & Command Execution Layer.
 """
 
+import os
+import shutil
+import tempfile
 import unittest
 from core.router import IntentRouter, IntentType
 from core.agent import LuminAgent
 
 class TestIntentRouter(unittest.TestCase):
     def setUp(self):
-        self.agent = LuminAgent()
+        # Tmp memory file: a bare LuminAgent() writes turns into the
+        # repo's real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         self.router = IntentRouter(agent=self.agent)
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_intent_classification_categories(self):
         # 1. Application commands
@@ -78,6 +87,23 @@ class TestIntentRouter(unittest.TestCase):
         res_engine = self.router.execute_application_command("Change TTS engine to piper")
         self.assertEqual(self.agent.local_tts.engine_type, "local_piper")
         self.assertIn("local_piper", res_engine)
+
+    def test_bare_tts_config_assignment_is_intercepted(self):
+        """Bare 'auto_play_tts=true/false' typed as chat must be applied as a
+        TTS setting, never sent to the LLM (a code model hallucinates a video
+        context around it). Regression test for the Windows log."""
+        intent_type, _ = self.router.classify("auto_play_tts=true")
+        self.assertEqual(intent_type, IntentType.APPLICATION_COMMAND)
+
+        is_intercepted, res = self.router.route("auto_play_tts=true")
+        self.assertTrue(is_intercepted)
+        self.assertTrue(self.agent.tts_enabled)
+        self.assertIn("ON", res)
+
+        is_intercepted_off, res_off = self.router.route("auto_play_tts=false")
+        self.assertTrue(is_intercepted_off)
+        self.assertFalse(self.agent.tts_enabled)
+        self.assertIn("OFF", res_off)
 
     def test_natural_language_tts_mode_phrasings(self):
         # 1. Level-1 exact phrasing ("Speak the next reply using the short confirmation TTS mode")

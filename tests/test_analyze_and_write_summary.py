@@ -1,13 +1,17 @@
 import unittest
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from core.agent import Agent
 from core.upload_pipeline import UploadPipeline, UploadMetadata
 
 class TestAnalyzeAndWriteSummary(unittest.TestCase):
     def setUp(self):
-        self.agent = Agent()
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         # Set up a test upload record simulating an uploaded PDF
         desktop_dir = str(Path.home() / "Desktop")
         os.makedirs(desktop_dir, exist_ok=True)
@@ -45,6 +49,7 @@ class TestAnalyzeAndWriteSummary(unittest.TestCase):
         self.agent.last_analyzed_content = rec.parsed_content
 
     def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
         if os.path.exists(self.target_file):
             os.remove(self.target_file)
         if os.path.exists("/tmp/sample_lumin_architecture.pdf"):

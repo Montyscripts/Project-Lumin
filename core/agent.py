@@ -41,7 +41,7 @@ except ImportError:
 
 from llm.client import OllamaClient
 from llm.providers import get_provider, OllamaProvider, BaseModelProvider
-from memory.manager import MemoryManager
+from memory.manager import MemoryManager, query_references_code_or_files
 from tools.registry import ToolRegistry, ToolResult
 from core.results import AgentResult, _tool_result_to_display
 from audio.tts_cache import TTSCacheManager
@@ -50,7 +50,7 @@ from core.capabilities import CapabilityRegistry
 from core.resource_governor import ResourceGovernor
 from audio.local_tts import LocalTTSEngine, sanitize_text_for_tts
 from core.writing import WritingGenerator
-from core.router import IntentRouter, IntentType
+from core.router import IntentRouter, IntentType, is_deep_conversation
 from core.runtime_context import RuntimeContextManager
 from core.model_manager import ModelManager
 
@@ -82,13 +82,10 @@ try:
 except ImportError:
     REQUESTS_OK = False
 
-try:
-    import importlib
-    GPUtil = importlib.import_module("GPUtil")
-    GPU_OK = True
-except Exception:
-    GPUtil = None
-    GPU_OK = False
+# NOTE: GPU detection previously used GPUtil (unmaintained since 2020). The
+# imported module was never actually used anywhere (GPU_OK was dead code),
+# so the dependency was removed rather than replaced. If GPU telemetry is
+# needed later, use pynvml (nvidia-ml-py).
 
 try:
     import edge_tts
@@ -161,17 +158,69 @@ except ImportError:
 from core.prompts import (
     SYSTEM_PROMPT,
     UNCENSORED_DIRECTIVE,
+    PERSONA_VOICE_DIRECTIVE,
     SIMPLE_LANGUAGE_DIRECTIVE,
     DOC_FACTUAL_DIRECTIVE,
     VIDEO_MISSING_DIRECTIVE,
     DANGEROUS_KEYWORDS,
     FIREARM_KEYWORDS,
     UNCENSORED_KEYWORDS,
+    UNCENSORED_HARD_MARKERS,
+    UNCENSORED_SOFT_MARKERS,
     TASK_MODELS,
     MODEL_SIZE_GB,
     _IDEAL_SIZES,
     assemble_effective_system_prompt,
 )
+
+
+def _locked_model_matches_task(force_model: Optional[str], task: str) -> bool:
+    """True when a user-locked model is a good fit for the task at hand.
+
+    A locked CODE model (qwen2.5-coder, codegemma, ...) is honored only for
+    code tasks, and a locked vision model only for vision tasks. A locked
+    chat model is a generalist and is honored for any task. This stops a
+    locked code model from answering plain greetings — it once answered a
+    bare "hey" by asking what to do with a video that does not exist.
+    """
+    if not force_model:
+        return False
+    if _is_cloud_lock_value(force_model):
+        return False
+    locked = force_model.lower()
+    locked_is_code = any(k in locked for k in ("coder", "codegemma"))
+    locked_is_vision = any(k in locked for k in ("vl", "llava", "minicpm-v"))
+    if locked_is_code:
+        return task == "coding"
+    if locked_is_vision:
+        return task == "image_analysis"
+    return True
+
+
+# The force_model sentinel for the Cloud Brain lock (Dec 16, 2026): the
+# top-left model selector can lock the router to a cloud provider
+# instead of a local Ollama model. The bare value locks the configured
+# default provider; "cloud_brain:<provider>" locks one provider
+# (gemini / openai / anthropic). Stored in agent_config.json
+# force_model like any other lock, but never passed to Ollama as a
+# model name.
+CLOUD_BRAIN_LOCK = "cloud_brain"
+
+
+def _is_cloud_lock_value(value) -> bool:
+    """True when a force_model value is a Cloud Brain lock (the bare
+    sentinel or a per-provider "cloud_brain:<provider>" lock)."""
+    return isinstance(value, str) and (
+        value == CLOUD_BRAIN_LOCK or value.startswith("cloud_brain:")
+    )
+
+
+def _cloud_lock_provider_part(value):
+    """The provider named by a per-provider lock value, else None."""
+    if isinstance(value, str) and value.startswith("cloud_brain:"):
+        part = value.split(":", 1)[1].strip().lower()
+        return part or None
+    return None
 
 
 class LuminAgent:
@@ -180,23 +229,37 @@ class LuminAgent:
     Integrates direct command interceptors, local-first Ollama routing,
     robust fallback voice inputs (STT), and audio capabilities.
     """
-    def __init__(self):
+    def __init__(self, memory_file=None):
+        # memory_file is None in production (the repo's agent_memory.json).
+        # Tests pass a tmp path so a test run never writes turns or
+        # memorized snippets into the repo's real memory file — the
+        # video-refusal test used to pollute it on every full-suite run.
         # Initialize speaking thread lock and status at the absolute top of the instance lifecycle
         self._is_speaking = False
         self._speaking_lock = threading.Lock()
+        # Terminal voice-loop protection (Dec 16, 2026): the exact text
+        # most recently spoken (input to the self-echo filter) and
+        # when speech last ended in monotonic time (the post-speech
+        # gate tail). There is deliberately NO listening of any kind
+        # while speech plays — no skip monitor, no open mic stream —
+        # so the agent's own voice can never be captured mid-answer.
+        self._last_spoken_text = ""
+        self._last_speech_end_monotonic = 0.0
         self._active_processes = set()
         self._process_lock = threading.Lock()
-        
+
         self.api_key = None
+        self._cloud_brain_note = None
+        self._routing_note = None
         self.base_dir = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
-        
+
         self.router_learning_path = os.path.join(self.base_dir, "router_learning.json")
         self.config_path = os.path.join(self.base_dir, "agent_config.json")
-        
+
         # Modules & LLM Provider Abstraction
         self.provider: BaseModelProvider = OllamaProvider()
         self.ollama_client = self.provider
-        self.memory_manager = MemoryManager(client=self.ollama_client)
+        self.memory_manager = MemoryManager(client=self.ollama_client, memory_file=memory_file or "agent_memory.json")
         self.tool_registry = ToolRegistry(memory_manager=self.memory_manager, base_dir=self.base_dir)
         self.tts_cache = TTSCacheManager()
         
@@ -249,6 +312,14 @@ class LuminAgent:
         # Cancellation state & progress event tracking
         self.cancellation_requested = False
         self.progress_callback = None
+
+        # Background tasks (talk while Lumin works): long jobs run on
+        # worker threads so the conversation never blocks on them. The
+        # connector registry is created lazily — only when a question
+        # actually needs a connector (weather, news, notes, ...).
+        from core.background_tasks import BackgroundTaskManager
+        self.background_tasks = BackgroundTaskManager()
+        self._connector_registry = None
 
         # Diagnostics
         self.hw = self._detect_hardware_profile()
@@ -375,6 +446,16 @@ class LuminAgent:
 
     def auto_pull_model(self, model_name: str = "llama3.2:3b", is_starter: bool = False) -> bool:
         """Attempts to pull an Ollama model locally with live progress logging."""
+        # A Cloud Brain lock is not an Ollama model (Dec 16, 2026): it
+        # must NEVER be pulled. This is the choke point — every pull
+        # path (router auto-pull, starter-model ensure, UI requests)
+        # funnels through here, so the guard lives here too.
+        if _is_cloud_lock_value(model_name):
+            logger.warning(
+                f"auto_pull_model called with a Cloud Brain lock ({model_name!r}); "
+                "cloud providers are never pulled from Ollama. Ignoring."
+            )
+            return False
         ollama_bin = shutil.which("ollama") or "ollama"
 
         if is_starter:
@@ -398,8 +479,17 @@ class LuminAgent:
                 if not line and proc.poll() is not None:
                     break
                 if line:
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
+                    # Only progress lines reach the user's terminal.
+                    # Ollama's raw error lines ("Error: pull model
+                    # manifest: file does not exist") are logged for
+                    # debugging, never shown — a failed pull surfaces
+                    # as one plain sentence below, not an error dump.
+                    _l = line.strip().lower()
+                    if _l.startswith("error") or "error:" in _l or "failed" in _l:
+                        logger.warning(f"ollama pull {model_name}: {line.strip()}")
+                    else:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
 
             rc = proc.poll()
             if rc == 0:
@@ -414,6 +504,9 @@ class LuminAgent:
             else:
                 if is_starter:
                     print("Could not auto-pull llama3.2:3b. Offline mode active. Fix: ensure Ollama is running and internet is available, then restart.")
+                    flush_stdout()
+                else:
+                    print(f"Couldn't download {model_name} — check the name and your connection, then try again.")
                     flush_stdout()
                 return False
         except Exception as e:
@@ -469,6 +562,7 @@ class LuminAgent:
                     self.force_model = cfg.get("force_model", None)
                     self.enable_mcp = cfg.get("enable_mcp", False)
                     self.user_system_prompt = cfg.get("user_system_prompt", "")
+                    self.cloud_brain_config = self._read_cloud_brain_config(cfg)
             except Exception as e:
                 logger.error(f"Error loading agent config: {e}")
 
@@ -494,6 +588,13 @@ class LuminAgent:
             cfg["force_model"] = self.force_model
             cfg["enable_mcp"] = self.enable_mcp
             cfg["user_system_prompt"] = self.user_system_prompt
+            # Cloud Brain settings the agent itself changed (a selector
+            # lock flips enabled on) must persist too — the dict is
+            # refreshed from disk before any agent-side edit, so this
+            # never writes a stale copy over a Settings change.
+            _cb = self.config.get("cloud_brain") if isinstance(getattr(self, "config", None), dict) else None
+            if isinstance(_cb, dict):
+                cfg["cloud_brain"] = _cb
             tmp_path = self.config_path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2)
@@ -517,7 +618,7 @@ class LuminAgent:
         logger.info(f"Custom system prompt updated and persisted ({len(cleaned)} chars).")
         return cleaned
 
-    def _get_effective_system_prompt(self, active_model: Optional[str] = None, system_prompt_extension: Optional[str] = None) -> str:
+    def _get_effective_system_prompt(self, active_model: Optional[str] = None, system_prompt_extension: Optional[str] = None, deep_conversation: bool = False, casual: bool = False) -> str:
         """Retrieves effective system prompt, prepending custom user prompt and injecting dynamic runtime context."""
         return assemble_effective_system_prompt(
             user_system_prompt=getattr(self, "user_system_prompt", ""),
@@ -525,7 +626,58 @@ class LuminAgent:
             system_prompt_extension=system_prompt_extension,
             runtime_context_manager=getattr(self, "runtime_context_manager", None),
             resource_governor=getattr(self, "resource_governor", None),
+            deep_conversation=deep_conversation,
+            casual=casual,
         )
+
+    def _is_deep_conversation(self, query: str, task: str = "other") -> bool:
+        """True when this turn is an open-ended intellectual conversation
+        (philosophy, ideas, opinions, what-ifs) that the 8B thinking
+        partner should hold — not a casual greeting, not a how-to, not a
+        factual lookup. Only applies to open-chat tasks; code, files,
+        documents, images and system tasks have their own paths."""
+        if task not in ("other", "research"):
+            return False
+        try:
+            return bool(is_deep_conversation(query))
+        except Exception:
+            return False
+
+    # File-anchored reference patterns (Dec 16, 2026 — upload-hijack
+    # fix). An uploaded file may only enter the prompt when the user's
+    # question actually refers to a file. Bare question words ("what",
+    # "who", "list", "about") do NOT count: a stale file sitting in
+    # the upload workspace used to hijack every unrelated question —
+    # "what do you think about free will" got a code review of an
+    # uploaded script instead of an answer about free will.
+    _FILE_REFERENCE_PATTERNS = (
+        # "this file", "the document", "the text documents", "the uploaded file"
+        r"\b(this|that|the|these|those|uploaded|attached)\s+(?:\w+\s+)?(file|files|document|documents|doc|pdf|spreadsheet|sheet|sheets|presentation|archive|zip|video|audio|song|track|recording|image|picture|photo|code|script|program|dataset)\b",
+        # "summarize this", "analyze it", "compare these", "explain this"
+        r"\b(summarize|summarise|analyze|analyse|compare|explain|describe|review)\s+(this|that|these|those|it)\b",
+        # "what files are inside", "list the files", "inside this archive"
+        r"\bwhat files(?: are)? inside\b",
+        r"\blist the files\b",
+        r"\binside (this|that|the) (archive|file|document|zip)\b",
+        # data question about a specific file: "who has the highest salary in the spreadsheet"
+        r"\b(in|from|of|on) the (spreadsheet|sheet|file|document|archive|dataset)\b",
+        # media follow-up tied to an uploaded file: "transcribe it"
+        r"\btranscrib(?:e|ing|ed)\s+(this|that|these|those|it|the)\b",
+    )
+
+    def _query_references_uploaded_file(self, query: str) -> bool:
+        """True only when the user's question actually refers to an
+        uploaded file / document / media artifact. Bare question words
+        ("what", "who", "about", "list", "show") do NOT count — a stale
+        file in the upload workspace must never hijack an unrelated
+        question."""
+        low = (query or "").strip().lower()
+        if not low:
+            return False
+        try:
+            return any(re.search(pat, low) for pat in self._FILE_REFERENCE_PATTERNS)
+        except Exception:
+            return False
 
     def _init_mcp_server(self):
         """Initializes and starts the optional Model Context Protocol (MCP) server layer."""
@@ -593,7 +745,7 @@ class LuminAgent:
         print_line("CUSTOM SYSTEM PROMPT:", sys_prompt_status)
         print_line("PERSISTENCE STATE:", f"agent_memory.json ({len(self.memory_manager.memories)} records loaded)")
         print_line("TTS SERVICE CACHE:", f"tts_cache/ ({len(self.tts_cache.cache_map)} files loaded)")
-        mcp_status = "ONLINE & LISTENING" if getattr(self, "enable_mcp", False) else "DISABLED (Set 'enable_mcp': true in agent_config.json)"
+        mcp_status = "ENABLED (stdio: python -m tools.mcp_server · HTTP: POST /api/mcp)" if getattr(self, "enable_mcp", False) else "DISABLED (Set 'enable_mcp': true in agent_config.json)"
         print_line("MCP SERVICE LAYER:", mcp_status)
         print_line("CORE STATUS:", "ONLINE & SYNCHRONIZED ON PORT 3000")
         
@@ -623,6 +775,178 @@ class LuminAgent:
         """Alias method for _classify_query_task for task domain classification."""
         return self._classify_query_task(query)
 
+    # Stems whose inflections are all explicit (masturbate/masturbation,
+    # prostitute/prostitution, ...): matched as a word-boundary prefix.
+    # Every other single-word hard marker is matched as a whole word, so
+    # "analog" never trips "anal" and "documents" never trips anything.
+    _UNCENSORED_STEM_MARKERS = ("masturbat", "prostitut", "ejaculat", "pedophil", "zoophil")
+
+    def _matches_hard_uncensored_marker(self, low: str) -> bool:
+        """True when the (lowercased) query carries a hard explicit
+        marker for the uncensored path. Word-boundary matched — never
+        bare substring — so innocent words can't trip it."""
+        if not low:
+            return False
+        for marker in UNCENSORED_HARD_MARKERS:
+            if " " in marker:
+                if marker in low:
+                    return True
+            elif marker in self._UNCENSORED_STEM_MARKERS:
+                if re.search(rf"\b{re.escape(marker)}\w*", low):
+                    return True
+            elif re.search(rf"\b{re.escape(marker)}\b", low):
+                return True
+        return False
+
+    def _is_creative_writing_request(self, low: str) -> bool:
+        """True for a creative-writing request (story, tale, poem,
+        screenplay, novel, fable) with a creation framing — "tell me a
+        long story", "write a poem", "compose a short story". A bare
+        mention of a story ("the story in the document") is not enough:
+        a creation verb or an indefinite-article framing is required."""
+        if not low:
+            return False
+        noun = r"(?:story|stories|tale|tales|poem|poems|poetry|screenplay|novel|novella|fable|fairy tale|bedtime story)"
+        if re.search(rf"\b(?:write|tell|compose|create|make up|give me|read me|recite)\b[^.?!]*\b{noun}\b", low):
+            return True
+        if re.search(rf"\ban?\s+(?:long\s+|short\s+|little\s+|quick\s+|bedtime\s+|scary\s+|funny\s+)*{noun}\b", low):
+            return True
+        return False
+
+    # Persona triggers for creative-writing turns (Dec 17, 2026). The
+    # user names the storyteller: "like you're a pirate", "as Santa
+    # Claus", "in the voice of a crackhead from Tulsa", "pretend
+    # you're a sea captain". The capture is the persona phrase itself,
+    # article included, cut at the end of its clause.
+    _PERSONA_TRIGGER_PATTERNS = (
+        r"\bpretend\s+(?:you're|you are|to be)\s+(.+)",
+        r"\bas\s+if\s+(?:you're|you are)\s+(.+)",
+        r"\blike\s+(?:you're|you are)\s+(.+)",
+        r"\bin\s+the\s+voice\s+of\s+(.+)",
+        r"\bfrom\s+the\s+perspective\s+of\s+(.+)",
+        r"\bas\s+(an?\s+[^,.;!?]+)",
+    )
+    # A capture that starts with one of these is a FORM or an errand,
+    # not a storyteller: "tell it as a poem", "write it as a gift".
+    _PERSONA_NON_PERSONA_HEADS = (
+        "story", "stories", "tale", "tales", "poem", "poems", "poetry",
+        "song", "essay", "letter", "haiku", "limerick", "novel",
+        "novella", "screenplay", "fable", "joke", "gift", "present",
+        "surprise", "favor", "favour",
+    )
+
+    def _extract_story_persona(self, query: str) -> Optional[str]:
+        """Extracts the requested storytelling persona from a
+        creative-writing request — "a crackhead from Tulsa", "a
+        pirate", "Santa Claus" — or None when no persona was asked
+        for. Only creative-writing requests are considered at all: a
+        persona-shaped phrase in any other kind of turn ("write me a
+        function like you're a senior engineer") is not a storytelling
+        persona and must never produce one."""
+        if not query:
+            return None
+        low = query.lower()
+        if not self._is_creative_writing_request(low):
+            return None
+        # Leading form: "You are a pirate, tell me a story about…".
+        # Searches run on the original text (case-insensitive) so the
+        # persona keeps the user's own capitalization — "Santa Claus",
+        # not "santa claus".
+        lead = re.match(
+            r"^\s*(?:you\s+are|you're)\s+(an?\s+[^,.;!?]+?)\s*,\s*"
+            r"(?:please\s+)?(?:tell|write|give|read|recite|make)\b",
+            query, re.IGNORECASE,
+        )
+        candidates = []
+        if lead:
+            candidates.append(lead.group(1))
+        for pattern in self._PERSONA_TRIGGER_PATTERNS:
+            m = re.search(pattern, query, re.IGNORECASE)
+            if m:
+                candidates.append(m.group(1))
+        for raw in candidates:
+            persona = self._clean_persona_capture(raw)
+            if persona:
+                return persona
+        return None
+
+    def _clean_persona_capture(self, raw: str) -> Optional[str]:
+        """Trims a raw persona capture to the persona phrase itself
+        and rejects captures that are not a storyteller (a form, an
+        errand, or an over-long tail)."""
+        if not raw:
+            return None
+        text = raw.strip()
+        # Cut at the end of the persona's clause: sentence end, or a
+        # following instruction ("…a pirate and make it scary").
+        text = re.split(r"[.!?\n]", text)[0]
+        text = re.split(r"\s+(?:and\s+then|then)\s+", text, flags=re.IGNORECASE)[0]
+        text = re.split(r"\s+and\s+(?:tell|write|make|give|read|recite)\b", text, flags=re.IGNORECASE)[0]
+        # "…a wizard, tell me a story…" — a comma before a fresh
+        # instruction also ends the persona clause. A comma inside the
+        # persona itself ("a crackhead from Tulsa, Oklahoma") is kept:
+        # only a comma followed by an instruction verb cuts.
+        text = re.split(r",\s*(?:please\s+)?(?:tell|write|make|give|read|recite)\b", text, flags=re.IGNORECASE)[0]
+        text = text.strip().strip(",;:").strip()
+        if not text:
+            return None
+        words = text.split()
+        if len(words) > 8 or len(text) > 60:
+            return None
+        head = words[0].lower()
+        if head in ("a", "an") and len(words) > 1:
+            head = words[1].lower()
+        if head in self._PERSONA_NON_PERSONA_HEADS:
+            return None
+        return text
+
+    def _persona_voice_extension(self, query: str, task: str) -> Optional[str]:
+        """The PERSONA_VOICE_DIRECTIVE for this turn, or None. Fires
+        only on writing-path turns (writing / uncensored_writing)
+        where the user actually named a storyteller; every other turn
+        — including a plain story with no persona — gets None, so its
+        prompt is exactly what it was before this directive existed.
+        Model selection is untouched: a locked model stays locked and
+        the writing default stays dolphin3."""
+        if task not in ("writing", "uncensored_writing"):
+            return None
+        persona = self._extract_story_persona(query)
+        if not persona:
+            return None
+        return PERSONA_VOICE_DIRECTIVE.format(persona=persona).strip()
+
+    def _code_recall_allowed(self, query: str, task: str = "") -> bool:
+        """True only when this turn is genuinely about code or files,
+        so file-analysis records (which include chunks of the agent's
+        own source) may be recalled as conversational context. Strong
+        signals only: a coding classification (which by construction
+        requires explicit code phrasing), a source-file extension, a
+        named code identifier (a token with an underscore, like
+        ``_handle_meta_command``), or — for document/file tasks — an
+        explicit document/code reference in the query itself. The task
+        label ALONE never suffices for document/file tasks: the
+        classifier's session-uploads disjunct matches generic words
+        ("documents", "filter", "data"), so the microphone echo of the
+        agent's own identity blurb ("...tools for code documents...")
+        classified as document_analysis and used to recall the agent's
+        source, which the model then "reviewed" as if the user had
+        pasted a snippet (Dec 16, 2026)."""
+        if task == "coding":
+            return True
+        low = (query or "").lower()
+        if re.search(r"\.(py|js|ts|tsx|jsx|bat|sh|json|md|html|css|java|c|cpp|h|go|rs)\b", low):
+            return True
+        words = re.findall(r"[A-Za-z0-9_]+", query or "")
+        if any("_" in w and any(ch.isalpha() for ch in w) for w in words):
+            return True
+        if task in ("document_analysis", "file_ops") and any(p in low for p in (
+            "the document", "this document", "the documents", "documents say",
+            "the file", "this file", "the files", "the spreadsheet",
+            "the archive", "my code", "the code", "source code", "codebase",
+        )):
+            return True
+        return False
+
     def _classify_query_task(self, query: str) -> str:
         """Categorizes prompt requests to run target-optimized model paths."""
         low = query.lower() 
@@ -647,6 +971,31 @@ class LuminAgent:
             "javascript", "typescript", "golang", "rust", "c++", "algorithm", "regex", "lambda "
         )
         has_code_ext = any(ext in low for ext in (".py", ".js", ".ts", ".tsx", ".html", ".css", ".java", ".cpp", ".c", ".go", ".rs", ".sh", ".bat"))
+        # Creative writing beats the loose coding indicators below
+        # (Dec 17, 2026): the indicator check matches bare substrings —
+        # "from " is one of them — so "write me a story about the
+        # ocean like you're a crackhead from Tulsa" was classified
+        # CODING ("from Tulsa") and the coder model refused it after
+        # 79 seconds. A story / poem request is WRITING: the writing
+        # path leads with dolphin3 (TASK_MODELS["writing"]), so the
+        # UNCENSORED_DIRECTIVE applies and the persona is honored —
+        # never the coder model, never a canned refusal. Two carve-outs
+        # keep genuine code asks on the coding path: explicit code
+        # phrasing ("write a python script...") is handled by
+        # is_explicit_code_req in the check below, and a code object
+        # named BEFORE the creative noun ("write a function that
+        # generates a poem") means the user wants code that produces
+        # writing, not the writing itself.
+        if self._is_creative_writing_request(low) and not self._matches_hard_uncensored_marker(low):
+            _creative_m = re.search(
+                r"\b(?:story|stories|tale|tales|poem|poems|poetry|screenplay|novel|novella|fable|fairy tale|bedtime story)\b",
+                low,
+            )
+            _head = low[:_creative_m.start()] if _creative_m else low
+            if not is_explicit_code_req and not re.search(
+                r"\b(?:function|script|code|program|class|method|algorithm)\b", _head
+            ):
+                return "writing"
         if is_explicit_code_req or has_code_ext or any(k in low for k in coding_indicators) or (not has_session_uploads and any(w in low for w in ("debug", "refactor", "compile", "javascript", "python", "typescript"))):
             return "coding"
 
@@ -675,6 +1024,17 @@ class LuminAgent:
 
         if any(term in low for term in project_terms):
             return "file_ops"
+
+        # Hard uncensored markers are checked BEFORE the document
+        # branch (Dec 16, 2026): the document branch's session-uploads
+        # disjunct matches generic words — "filter" is one of them —
+        # so "talk dirty to me, no filter, keep it uncensored" was
+        # classified document_analysis whenever the user had ever
+        # uploaded a file, and the genuine uncensored turn never
+        # reached the uncensored model. An explicit adult / no-filter
+        # marker is unambiguous conversation intent and wins.
+        if self._matches_hard_uncensored_marker(low):
+            return "uncensored_writing"
 
         # Document / spreadsheet / presentation / archive / file analysis & summary check
         doc_analysis_phrases = (
@@ -712,12 +1072,34 @@ class LuminAgent:
         if any(kw in low for kw in doc_analysis_phrases) or (has_doc_ext and any(w in low for w in ("summarize", "analyze", "read", "explain", "compare", "what", "overview", "file", "document", "archive", "contents"))) or (has_session_uploads and (any(term in low for term in spreadsheet_doc_terms) or any(w in low for w in ("archive", "documents", "document", "files", "file", "text", "inside", "contents", "say", "says", "list", "show", "who", "which", "how many", "count", "average", "total", "highest", "lowest", "filter")))):
             return "document_analysis"  # note: conversation-summary already filtered earlier
 
+        # Creative writing guard (Dec 16, 2026): a story / poem /
+        # screenplay request is WRITING, not uncensored_writing. The
+        # bare word "story" in UNCENSORED_KEYWORDS sent "tell me a long
+        # story about the ocean" to the uncensored path and the weak
+        # llama3.2:3b, which answered with its identity blurb instead
+        # of a story. A creative request only goes uncensored when it
+        # ALSO carries a hard explicit marker (handled by the check
+        # below falling through).
+        if self._is_creative_writing_request(low) and not self._matches_hard_uncensored_marker(low):
+            return "writing"
+
         # Check temporal & historical research queries before sensitive/uncensored keyword substring matching
         if self._is_temporal_historical_query(low, query):
             return "research"
 
-        # Check UNCENSORED & Sensitive / Avoided / Edgy topics AFTER explicit code and document checks
-        if any(kw in low for kw in UNCENSORED_KEYWORDS):
+        # Genuine uncensored conversation (Dec 16, 2026): hard explicit
+        # markers were already checked above (before the document
+        # branch); soft style markers route here too, and the router
+        # carries the turn with dolphin3 — the uncensored model that
+        # is actually installed. Profanity ALONE no longer routes
+        # here: the old bare-substring check over UNCENSORED_KEYWORDS
+        # hijacked everyday text ("documents" contains "cum",
+        # "assistant" contains "ass", "how can I avoid traffic"
+        # contains "avoid") and sent casual swearing to the weakest
+        # model. A user swearing while chatting or asking a normal
+        # question now falls through to the normal classification for
+        # that request and is simply answered, in register.
+        if any(kw in low for kw in UNCENSORED_SOFT_MARKERS):
             return "uncensored_writing"
         if any(kw in low for kw in FIREARM_KEYWORDS):
             return "uncensored_writing"
@@ -970,6 +1352,31 @@ class LuminAgent:
         for p in patterns:
             cleaned = re.sub(p, '', cleaned, flags=re.IGNORECASE)
 
+        # Strip echoed prompt-rule blocks (Dec 16, 2026): the weak 3B
+        # model sometimes reproduces the system-prompt rules verbatim
+        # ("[CONVERSATIONAL REPLY RULE] ... HONESTY RULE: ... [RESPONSE]
+        # ...") instead of answering. If a "[RESPONSE]" marker is
+        # present, the real answer follows it — keep only that. Also
+        # drop the rule texts themselves and bare rule-label lines if
+        # they leaked into the output. A legitimate answer never
+        # contains these strings, so stripping them is safe. This is a
+        # safety net only — the casual prompt (no labeled rules) and
+        # the 8B routing are the primary fix.
+        if "[RESPONSE]" in cleaned:
+            cleaned = cleaned.rsplit("[RESPONSE]", 1)[-1]
+        try:
+            from core.prompts import FIRST_PERSON_REMINDER as _FPR, HONESTY_REMINDER as _HR
+            for _rule in (_FPR, _HR):
+                if _rule and _rule in cleaned:
+                    cleaned = cleaned.replace(_rule, "")
+        except Exception:
+            pass
+        for _label in (
+            r'^\s*\[?CONVERSATIONAL REPLY RULE\]?\s*:?.*$',
+            r'^\s*HONESTY RULE\s*:?.*$',
+        ):
+            cleaned = re.sub(_label, '', cleaned, flags=re.MULTILINE | re.IGNORECASE)
+
         cleaned = cleaned.strip()
 
         # De-duplicate consecutive identical lines or paragraphs
@@ -995,13 +1402,93 @@ class LuminAgent:
 
         return res
 
+    _IDENTITY_QUESTION_RE = re.compile(
+        r"\b(who\s+are\s+you|what\s+are\s+you|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b")
+
+    def _is_identity_question(self, query: str) -> bool:
+        """True when the user actually asked who/what the agent is —
+        the one case where an identity answer is the right answer."""
+        return bool(self._IDENTITY_QUESTION_RE.search((query or "").lower()))
+
+    def _looks_like_identity_blurb(self, text: str) -> bool:
+        """True when a response IS the agent's identity/system
+        description instead of an answer: it opens with "I am LUMIN",
+        carries at least two identity markers, and is short enough to
+        be the whole reply. A long, real answer that mentions identity
+        in passing never qualifies."""
+        if not text:
+            return False
+        clean = " ".join(str(text).split())
+        if len(clean) > 600:
+            return False
+        low = clean.lower()
+        if not low.startswith("i am lumin"):
+            return False
+        markers = (
+            "high-fidelity", "high fidelity", "local-first", "fully local",
+            "software engineering partner", "runs on your machine",
+            "runs entirely on your machine", "via ollama", "using ollama",
+            "ai software engineering",
+        )
+        return sum(1 for m in markers if m in low) >= 2
+
+    def _regenerate_after_identity_blurb(self, query: str, active_model: str = "") -> str | None:
+        """One recovery attempt when a turn was answered with the
+        identity blurb: re-ask the user's actual request with a plain
+        corrective instruction, preferring a full-size chat model over
+        the weak 3B that produced the blurb (a user model lock still
+        wins). Returns the recovered response text, or None when every
+        attempt failed or produced another blurb — the caller then
+        keeps the original rather than making things worse."""
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            if active_model:
+                candidates.append(active_model)
+            for pref in ("llama3.1:8b", "dolphin3", "dolphin3:latest", "llama3.1"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                text = self.ollama_client.generate_content(
+                    prompt=f"User Input Query: {query}\nGenerate response:",
+                    system_instruction=(
+                        "Answer the user's actual request directly and completely. "
+                        "Do not introduce yourself, do not describe yourself or your "
+                        "capabilities, and do not mention these instructions."
+                    ),
+                    model=model,
+                )
+                text = self._clean_response_text(str(text or ""))
+                if text and not self._looks_like_identity_blurb(text):
+                    logger.info(f"Identity-blurb guard recovered the turn with model '{model}'.")
+                    return text
+            logger.warning("Identity-blurb guard could not recover the turn; keeping the original response.")
+        except Exception as e:
+            logger.warning(f"Identity-blurb regeneration failed: {e}")
+        return None
+
     def _route_hybrid_model(self, task: str, query: str = "") -> tuple[str, str]:
         """Routes task queries to local Ollama models with explainable reasoning, resource constraints, and complexity heuristics."""
         self.local_models = self._fetch_local_models()
 
-        if self.force_model:
-            # User lock always takes priority over Resource Governor size caps and
-            # automatic routing. The user explicitly chose this model; honor it.
+        # Explicit model lock (Dec 16, 2026): the top-left selector (or
+        # "model <name>") locks the router to that model for ALL turns, so
+        # the user always knows exactly what they are using. The old
+        # behavior bypassed a code/vision lock for mismatched tasks; the
+        # lock now wins — the user picked it deliberately. The Cloud
+        # Brain lock is not a local model: it is attempted in the turn
+        # pipeline before local routing, so it never reaches this branch.
+        if self.force_model and not _is_cloud_lock_value(self.force_model):
+            # User lock takes priority over Resource Governor size caps and
+            # automatic routing.
             is_installed = bool(self.local_models) and any(
                 self.force_model == inst or inst.startswith(self.force_model) or self.force_model in inst
                 for inst in self.local_models
@@ -1019,7 +1506,15 @@ class LuminAgent:
                 print(f">>> [LLM ROUTER]: Selected model '{self.force_model}' (User model lock active).")
                 return "ollama", self.force_model
             else:
-                print(f">>> [LLM ROUTER]: Locked model '{self.force_model}' is not installed locally. Falling back to next available model.")
+                # Locked model is gone (uninstalled, or a typo): say so
+                # plainly, clear the lock back to Auto, and route normally.
+                print(f">>> [LLM ROUTER]: Locked model '{self.force_model}' is not installed locally. Clearing the lock and falling back to Auto routing.")
+                self._routing_note = (
+                    f"Model '{self.force_model}' isn't installed, so I switched back to "
+                    "Auto routing. Pick an installed model from the top-left dropdown."
+                )
+                self.force_model = None
+                self._save_config()
 
         complexity = self._assess_complexity(query, task)
 
@@ -1066,6 +1561,21 @@ class LuminAgent:
             allowed_all = self.resource_governor.filter_allowed_models(self.local_models) if hasattr(self, "resource_governor") and self.resource_governor else self.local_models
             if hasattr(self, "intent_router") and hasattr(self.intent_router, "classify_signals"):
                 signals = self.intent_router.classify_signals(query)
+                # The task classifier is the authority on creative
+                # writing (Dec 17, 2026): the signals router repeats
+                # the same loose substring scan, so "from Tulsa"
+                # marked the crackhead story CODE modality and this
+                # path picked the coder model even with task="writing".
+                # A turn already classified as writing is never CODE
+                # here — the classifier applied the code-object
+                # carve-outs before awarding the writing label.
+                if task == "writing":
+                    try:
+                        from core.router import ModalityType
+                        if signals.get("modality") == ModalityType.CODE:
+                            signals["modality"] = ModalityType.TEXT
+                    except Exception:
+                        pass
                 if not signals.get("loaded_models"):
                     try:
                         loaded = self._fetch_running_models() if hasattr(self, "_fetch_running_models") else []
@@ -1083,6 +1593,12 @@ class LuminAgent:
                     return "ollama", chosen
 
             candidates = TASK_MODELS.get(task, TASK_MODELS.get("other", []))
+            # Deep turns never fall back to the fast 3B list: if the
+            # router path above produced nothing, the 8B thinking
+            # partner is still the right fallback.
+            if self._is_deep_conversation(query, task):
+                from core.prompts import DEEP_CHAT_MODELS
+                candidates = list(DEEP_CHAT_MODELS)
             allowed_candidates = self.resource_governor.filter_allowed_models(candidates) if hasattr(self, "resource_governor") and self.resource_governor else candidates
             for c in allowed_candidates:
                 if c in self.local_models:
@@ -1109,8 +1625,13 @@ class LuminAgent:
         return "ollama", "llama3.2:3b"
 
     def _is_complex_query(self, query: str, task: str) -> bool:
-        """Determines if user prompt requires multi-step ReAct planning & tool iteration."""
+        """Determines if user prompt requires multi-step ReAct planning & tool iteration.
+        Deep conversations are never complex in this sense: they need
+        thinking, not tool calls — the ReAct loop would drag a
+        philosophy question into web searches and file actions."""
         low = query.lower().strip()
+        if self._is_deep_conversation(query, task):
+            return False
         if len(low) < 15 or low in ("hi", "hello", "hey", "status", "mcp status", "help"):
             return False
             
@@ -1220,7 +1741,7 @@ class LuminAgent:
 
         return True, tool_args, None
 
-    def _execute_reasoning_loop(self, query: str, memories_context: str, history_context: str, active_model: str, image_path: str = None, system_prompt_extension: Optional[str] = None) -> AgentResult:
+    def _execute_reasoning_loop(self, query: str, memories_context: str, history_context: str, active_model: str, image_path: str = None, system_prompt_extension: Optional[str] = None, deep_conversation: bool = False) -> AgentResult:
         """
         Production ReAct (Reasoning + Action + Reflection) loop for complex tasks.
         Iteratively plans steps, validates & executes tool calls, reflects on observations,
@@ -1248,7 +1769,7 @@ class LuminAgent:
         remaining_steps = []
         max_iterations = 8
         
-        effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=system_prompt_extension)
+        effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=system_prompt_extension, deep_conversation=deep_conversation)
         react_system = (
             f"{effective_system}\n\n"
             "=== LUMIN REACT MULTI-STEP REASONING & TOOL ENGINE ===\n"
@@ -2192,7 +2713,7 @@ class LuminAgent:
                     return _tool_result_to_display(self.tool_registry.execute_tool("run_file", run_target))
 
         # 1. MCP Voice and Direct Commands
-        if any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "set runway", "set elevenlabs", "set google"]):
+        if any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "gemini key", "cloud brain", "set runway", "set elevenlabs", "set google", "set gemini"]):
             if not getattr(self, "enable_mcp", False):
                 self.enable_mcp = True
                 self._save_config()
@@ -2277,10 +2798,41 @@ class LuminAgent:
         if self._is_temporal_historical_query(low, query):
             return self._handle_temporal_historical_research_query(query, getattr(self, "active_model", "llama3.2:3b"))
 
-        if re.search(r"\b(what('s|\s+is)\s+(today('s)?\s+)?(the\s+)?date|current\s+date|today('s)?\s+date|what\s+date\s+is\s+it)\b", low):
+        # Combined lookups (Dec 16, 2026): "look up current time date
+        # and weather in tulsa" used to return ONLY the time — the
+        # first matching interceptor below won and the rest of the
+        # request was dropped. When a lookup asks for several of
+        # {time, date, weather}, answer ALL of them in one response,
+        # in the order the user asked.
+        _time_re = r"\b(what('s|\s+is)\s+(the\s+)?time|current\s+time|what\s+time\s+is\s+it)\b"
+        _date_re = r"\b(what('s|\s+is)\s+(today('s)?\s+)?(the\s+)?date|current\s+date|today('s)?\s+date|what\s+date\s+is\s+it)\b"
+        _lookup_framing = (
+            "look up" in low or "lookup" in low or "current" in low
+            or "?" in low or low.startswith(("tell", "show", "give", "check", "get", "find"))
+        )
+        _topics = []
+        if re.search(_time_re, low) or (_lookup_framing and re.search(r"\btime\b", low)):
+            _topics.append(("time", low.find("time")))
+        if re.search(_date_re, low) or (_lookup_framing and re.search(r"\bdate\b", low)):
+            _topics.append(("date", low.find("date")))
+        if self._is_weather_query(query) or (_lookup_framing and re.search(r"\bweather\b", low)):
+            _topics.append(("weather", low.find("weather")))
+        if len(_topics) >= 2:
+            _topics.sort(key=lambda t: t[1])
+            _parts = []
+            for _name, _ in _topics:
+                if _name == "time":
+                    _parts.append(f"The current time is {self.runtime_context_manager.get_current_time()}.")
+                elif _name == "date":
+                    _parts.append(f"Today's date is {self.runtime_context_manager.get_current_date()}.")
+                elif _name == "weather":
+                    _parts.append(self._handle_weather_query(query))
+            return " ".join(_parts)
+
+        if re.search(_date_re, low):
             return f"Today's date is {self.runtime_context_manager.get_current_date()}."
 
-        if re.search(r"\b(what('s|\s+is)\s+(the\s+)?time|current\s+time|what\s+time\s+is\s+it)\b", low):
+        if re.search(_time_re, low):
             return f"The current time is {self.runtime_context_manager.get_current_time()}."
 
         if re.search(r"\b(what\s+model\s+(are\s+you\s+using|is\s+active|is\s+running)|active\s+model|current\s+model|which\s+model)\b", low):
@@ -3571,7 +4123,8 @@ class LuminAgent:
                         self.local_models = self._fetch_local_models()
 
                     if hasattr(self, "local_models") and self.local_models and hasattr(self, "ollama_client") and self.ollama_client:
-                        model_target = self.force_model or (self.local_models[0] if self.local_models else None)
+                        _locked_local = self.force_model if (self.force_model and not _is_cloud_lock_value(self.force_model)) else None
+                        model_target = _locked_local or (self.local_models[0] if self.local_models else None)
                         if model_target:
                             header_snippet = "\n".join(file_lines[:40])
                             try:
@@ -3643,8 +4196,16 @@ class LuminAgent:
             return self._analyze_file_impl(target_local_file)
 
         has_session_uploads = bool(hasattr(self, "upload_pipeline") and self.upload_pipeline and (self.upload_pipeline.metadata_store or getattr(self, "last_analyzed_file", None)))
+        # A creative-writing request is never document analysis
+        # (Dec 16, 2026): the session-uploads disjunct below matches
+        # the bare word "tell", so "Tell me a long story about the
+        # ocean" was answered with a deterministic summary of the most
+        # recent upload whenever the user had ever uploaded a file.
+        is_creative_request = self._is_creative_writing_request(low)
         # Conversation-summary requests must never be treated as document analysis
         if self._is_conversation_summary_request(query) or self._is_conversation_summary_request(low):
+            is_doc_analysis = False
+        elif is_creative_request:
             is_doc_analysis = False
         else:
             is_doc_analysis = bool(target_local_file) or self.intent_router._is_file_task(low, query) or any(kw in low for kw in (
@@ -3728,6 +4289,17 @@ class LuminAgent:
             f"- **AI Note**: Local Ollama model is currently offline or uninstalled. Run `ollama pull llama3.2:3b` in your terminal for full conversational AI responses."
         )
 
+    def _model_lock_display(self) -> str:
+        """Plain display name for the current model lock: Auto, a local
+        model, or the Cloud Brain."""
+        if not getattr(self, "force_model", None):
+            return "Auto-Routing (Optimized)"
+        if _is_cloud_lock_value(self.force_model):
+            provider, model = self._cloud_target()
+            disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(provider, "Gemini")
+            return f"Cloud Brain ({disp} {model})"
+        return str(self.force_model)
+
     def _handle_models_status_command(self) -> str:
         """Renders comprehensive, explainable model status and local routing table."""
         self.local_models = self._fetch_local_models()
@@ -3750,7 +4322,7 @@ class LuminAgent:
             "  • Vision & Multimodal:     minicpm-v:8b, qwen2.5vl:7b, llava:7b",
             "  • Reasoning & Research:    phi4-mini:3.8b, gemma3:4b, llama3.2:3b",
             "  • Fast Baseline:           llama3.2:3b",
-            f"\nActive Model Control:        {self.force_model or 'Auto-Routing (Optimized)'}",
+            f"\nActive Model Control:        {self._model_lock_display()}",
             f"Router Status:               ONLINE & EXPLAINABLE"
         ])
 
@@ -4030,7 +4602,14 @@ class LuminAgent:
 
         # Determine if target LLM is available and installed
         is_model_available = False
+        # A Cloud Brain lock is not an Ollama model: never check it
+        # against the local list or hand it to the Ollama client —
+        # synthesis here uses a local model or the no-model fallback.
         target_model = active_model or getattr(self, "force_model", None) or getattr(self, "active_model", None) or "llama3.2:3b"
+        if _is_cloud_lock_value(target_model):
+            target_model = getattr(self, "active_model", None) or "llama3.2:3b"
+            if _is_cloud_lock_value(target_model):
+                target_model = "llama3.2:3b"
         if hasattr(self, "local_models") and self.local_models and target_model in self.local_models:
             is_model_available = True
         elif hasattr(self, "_fetch_local_models"):
@@ -4172,20 +4751,1078 @@ class LuminAgent:
             f"To retrieve real-time search records, please ensure the web search tool is connected or local models are running."
         )
 
+    # Live-information signals: words that mean the answer depends on
+    # current / external data, not on the model's own knowledge. A
+    # question with one of these MUST be answered from a live web search,
+    # or honestly refused when offline — never guessed.
+    LIVE_INFO_SIGNALS = (
+        "latest", "current", "today", "news", "weather", "forecast",
+        "temperature", "price", "stock", "recent", "breaking", "who won",
+        "what happened", "right now", "this week", "this year",
+        "flight", "airport", "airfare", "airline",
+    )
+
+    def _needs_live_info(self, query: str) -> bool:
+        """True when a question needs current / external information that
+        only a live lookup can provide (news, weather, prices, flights,
+        'latest', 'today', ...). Offline, these must be refused honestly,
+        never answered from memory."""
+        low = str(query or "").strip().lower()
+        return any(sig in low for sig in self.LIVE_INFO_SIGNALS)
+
+    def _needs_factual_search(self, query: str, task: str) -> bool:
+        """True when a question should be grounded in a live web search
+        before answering — the Telegram-bot rule: real questions search
+        first, casual chat does not. Covers current/live info AND general
+        factual questions (what/who/when/where/which/how many, 'tell me
+        about'). Only applies to the research and general-chat tasks:
+        code, files, documents, images, system and writing tasks have
+        their own data sources and must not be dragged into web search.
+        Casual greetings and opinion questions ('what do you think')
+        never need a search."""
+        if task not in ("research", "other"):
+            return False
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        # Deep intellectual questions are for thinking through, not for
+        # looking up: "what is consciousness" starts with "what" but it
+        # has no settled factual answer to fetch. The 8B thinking
+        # partner handles it from the thread, with sources only when
+        # the user asks for them.
+        if self._is_deep_conversation(query, task):
+            return False
+        try:
+            from core.router import is_casual_greeting
+            if is_casual_greeting(low):
+                return False
+        except Exception:
+            pass
+        if any(phrase in low for phrase in (
+            "what do you think", "do you think", "your opinion",
+            "what's your opinion", "what is your opinion",
+        )):
+            return False
+        if any(sig in low for sig in self.LIVE_INFO_SIGNALS):
+            return True
+        if re.match(r"^(what|who|when|where|which|whom|whose)\b", low):
+            return True
+        if re.match(r"^how\s+(many|much|long|old|far)\b", low):
+            return True
+        if re.match(r"^tell\s+me\s+about\b", low):
+            return True
+        return False
+
+    def _check_internet_available(self, timeout: float = 3.0) -> bool:
+        """Best-effort internet reachability check, cached for 60 seconds.
+        Only used to distinguish 'offline' from 'search returned nothing'
+        after a web search has already failed, so the failure message can
+        be honest. Sends no user data — a plain request to a search
+        provider homepage. Returns False on any error (offline)."""
+        now = time.time()
+        cached = getattr(self, "_internet_available_cache", None)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+        available = False
+        try:
+            req = urllib.request.Request(
+                "https://www.bing.com",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                available = resp.status == 200
+        except Exception:
+            available = False
+        self._internet_available_cache = (now, available)
+        return available
+
+    # -- Weather routing (Open-Meteo connector, not generic web search) --
+    # Dec 15, 2026: "What's the weather like in Tulsa, OK right now?"
+    # went to generic web_search, which matched on the question words
+    # ("what's") and returned WhatsApp pages instead of weather. Weather
+    # questions now go to the built-in weather connector (free Open-Meteo,
+    # no key) with place-name geocoding, so the user gets real conditions.
+    DEFAULT_WEATHER_PLACE = "Tulsa, OK"
+    DEFAULT_WEATHER_COORDS = (36.15, -95.99)  # Tulsa, OK
+
+    _WEATHER_STRONG_WORDS = (
+        "weather", "forecast", "raining", "snowing", "humidity",
+        "wind chill", "like outside",
+    )
+
+    # Gear/clothing whose usefulness depends on current conditions.
+    _WEATHER_GEAR_WORDS = (
+        "coat", "jacket", "hoodie", "sweater", "umbrella", "raincoat",
+        "boots", "gloves", "scarf", "shorts", "sunglasses",
+        "dress warm", "bundle up", "wear a", "wear my",
+    )
+
+    def _is_weather_dependent_query(self, query: str) -> bool:
+        """True for questions whose answer depends on current weather
+        even though they never say "weather": "Should I bring a coat to
+        work tonight?", "Do I need an umbrella today?" (Dec 16, 2026 —
+        the coat question was classified as general reasoning and the
+        local model invented 72.5°F when it was really ~52°F.) These
+        must be grounded in the weather connector's real data, never
+        the model's own numbers."""
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        if any(w in low for w in ("cpu", "gpu", "processor", "computer", "laptop", "pc temp")):
+            return False
+        if not any(g in low for g in self._WEATHER_GEAR_WORDS):
+            return False
+        advice_form = bool(
+            re.search(r"\b(should|do|will|would|can|could|shall|is it|do i need|will i need)\b", low)
+            or "?" in low
+        )
+        context = any(w in low for w in (
+            "tonight", "today", "outside", "work", "out", "later",
+            "this morning", "this afternoon", "this evening",
+            "tomorrow", "right now", "now",
+        )) or any(w in low for w in self._WEATHER_STRONG_WORDS)
+        # A query that itself mentions the weather ("What's the
+        # current weather in Tulsa and should I wear a coat?") supplies
+        # its own context — the compound ask is weather-dependent by
+        # construction (Dec 17, 2026: the compound form failed this
+        # check, so no coat verdict was ever appended to the readings).
+        return bool(advice_form and context)
+
+    def _weather_gear_advice(self, query: str, cur: dict, conditions: str) -> str:
+        """A direct answer to a weather-dependent question, computed
+        from the connector's REAL current conditions — never from
+        model knowledge."""
+        low = str(query or "").lower()
+        temp = cur.get("temperature_2m")
+        feels = cur.get("apparent_temperature")
+        feels_val = feels if feels is not None else temp
+        code = cur.get("weather_code")
+        rainy = code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99)
+        snowy = code in (71, 73, 75, 77, 85, 86)
+        if "umbrella" in low or "raincoat" in low:
+            if rainy:
+                return f"Yes — take an umbrella, it's {conditions.lower()} out there."
+            if snowy:
+                return "Skip the umbrella — it's snowing, so dress warm instead."
+            return f"No umbrella needed — it's {conditions.lower()} with no rain right now."
+        if any(g in low for g in ("coat", "jacket", "hoodie", "sweater", "scarf", "gloves", "boots", "dress warm", "bundle up")):
+            if feels_val is None:
+                return ""
+            if feels_val <= 40:
+                return f"Yes — dress warm, it feels like {feels_val}°F out."
+            if feels_val <= 55:
+                return f"Yes, bring a coat — it feels like {feels_val}°F out."
+            if feels_val <= 68:
+                return f"A light jacket should be enough — it feels like {feels_val}°F out."
+            return f"You won't need a coat — it feels like {feels_val}°F out."
+        if "shorts" in low:
+            if feels_val is None:
+                return ""
+            if feels_val >= 72:
+                return f"Shorts are fine — it feels like {feels_val}°F out."
+            return f"Probably not — it feels like {feels_val}°F out, a bit cool for shorts."
+        return ""
+
+    def _is_weather_query(self, query: str) -> bool:
+        """True when the user is asking about the weather (not just
+        mentioning it). A bare statement ("the weather is nice today")
+        does not count; a question or a direct request does."""
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        # Hardware temperatures are not weather ("what's my CPU temp").
+        if any(w in low for w in ("cpu", "gpu", "processor", "computer", "laptop", "pc temp")):
+            return False
+        is_question = (
+            "?" in low
+            or re.match(r"^[\s,.;:!?'\"]*(what|how|is|will|does|do|can|could|show|tell|open|give|get|check|look)\b", low)
+            or "like outside" in low
+        )
+        if any(w in low for w in self._WEATHER_STRONG_WORDS):
+            return bool(is_question)
+        if "temperature" in low or "how hot" in low or "how cold" in low:
+            # Ambiguous without a weather context: needs "outside", a
+            # place, or "today / right now".
+            return bool(is_question) and any(
+                w in low for w in ("outside", "today", "right now", "in ", "for ")
+            )
+        if re.search(r"\b(rain| snow|storm|thunder)\b", low):
+            return bool(is_question)
+        # Weather-dependent advice ("should I bring a coat tonight?")
+        # counts as a weather question: it can only be answered from
+        # real conditions.
+        return self._is_weather_dependent_query(query)
+
+    def _is_forecast_query(self, query: str) -> bool:
+        """True when a weather question wants the days ahead, not now."""
+        low = str(query or "").strip().lower()
+        if "forecast" in low or "this week" in low or "7-day" in low or "7 day" in low:
+            return True
+        if "tomorrow" in low:
+            return True
+        m = re.search(r"\bnext\s+(\d+)\s+days?\b", low)
+        return bool(m)
+
+    def _forecast_days(self, query: str) -> int:
+        low = str(query or "").strip().lower()
+        m = re.search(r"\bnext\s+(\d+)\s+days?\b", low)
+        if m:
+            try:
+                return max(1, min(7, int(m.group(1))))
+            except ValueError:
+                pass
+        if "7-day" in low or "7 day" in low or "this week" in low:
+            return 7
+        if "tomorrow" in low:
+            return 2
+        return 3
+
+    def _extract_weather_place(self, query: str) -> str:
+        """Pull a place name out of a weather question, e.g. "Tulsa, OK"
+        from "What's the weather like in Tulsa, OK right now?" or "Tulsa"
+        from "Open up Tulsa's weather." Returns "" when no place is named
+        (the caller then defaults to the user's home, Tulsa, OK)."""
+        q = str(query or "").strip()
+        # "Tulsa's weather" / "Tulsa weather" at the start.
+        m = re.search(
+            r"^.*?([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Z]{2})?)'s\s+weather\b",
+            q,
+        )
+        if m:
+            return m.group(1).strip()
+        # "weather in/for/at <Place>" — stop at a time word, a following
+        # question clause ("... and should I wear a coat"), or
+        # punctuation. Without the clause stop, the compound ask
+        # extracted "Tulsa Oklahoma and should I wear a coat" as the
+        # place name (Dec 17, 2026).
+        m = re.search(
+            r"\bweather\s+(?:in|for|at)\s+([A-Za-z][A-Za-z .'-]*?)(?:\s+(?:right now|today|tomorrow|this week|tonight)\b|\s+(?:and|but)\s+(?:should|do|does|can|could|will|would|is|are|what|if)\b|[?.!]\s*$|$)",
+            q,
+            re.IGNORECASE,
+        )
+        if m:
+            place = m.group(1).strip().strip(",").strip()
+            if place:
+                return place
+        m = re.search(
+            r"\b(?:in|for|at)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Z]{2})?)\b",
+            q,
+        )
+        if m:
+            return m.group(1).strip()
+        return ""
+
+    def _get_connector_registry(self):
+        """Lazily build the connector registry (weather, news, notes, ...).
+        Returns None if it cannot be built — callers fall back to using a
+        connector directly."""
+        if getattr(self, "_connector_registry", None) is not None:
+            return self._connector_registry
+        try:
+            from connectors.registry import ConnectorRegistry
+            self._connector_registry = ConnectorRegistry(self.base_dir)
+        except Exception as e:
+            logger.error(f"Failed to build connector registry: {e}")
+            self._connector_registry = None
+        return self._connector_registry
+
+    def _call_weather_tool(self, tool_name: str, arguments: dict) -> dict:
+        """Call a tool on the weather connector, via the registry when
+        available, directly otherwise. Always returns a result dict."""
+        registry = self._get_connector_registry()
+        if registry is not None:
+            try:
+                return registry.call("weather", tool_name, arguments)
+            except Exception as e:
+                logger.error(f"Weather connector call via registry failed: {e}")
+        try:
+            from connectors.weather import WeatherConnector
+            return WeatherConnector(self.base_dir).call_tool(tool_name, arguments)
+        except Exception as e:
+            return {"error": True, "message": f"Weather connector unavailable: {e}"}
+
+    def _weather_offline_message(self, place: str) -> str:
+        return (
+            f"### I can't verify this offline\n\n"
+            f"I tried to look up the weather for **{place}**, but I have no "
+            f"internet access right now, so I can't reach the weather "
+            f"service. I won't guess at a forecast — go online and ask me "
+            f"again and I'll give you the real conditions."
+        )
+
+    def _handle_weather_query(self, query: str) -> str:
+        """Answer a weather question from the Open-Meteo weather connector.
+
+        Path: detect (``_is_weather_query``) -> extract place (default
+        Tulsa, OK) -> geocode the place name -> ``get_current_weather`` (or
+        ``get_forecast`` for tomorrow / this week) -> a short direct
+        first-person answer with temperature, feels-like, conditions, wind
+        and humidity. Generic web search is never used for weather. When
+        offline, the honest-offline rule applies: say it can't be verified,
+        never invent a forecast.
+        """
+        place = self._extract_weather_place(query) or self.DEFAULT_WEATHER_PLACE
+        is_forecast = self._is_forecast_query(query)
+
+        # Geocode the place name -> coordinates. The user's home (Tulsa)
+        # has known coordinates, so a geocoder failure there is not fatal.
+        lat, lon = None, None
+        display_place = place
+        geo = self._call_weather_tool("geocode_place", {"place": place})
+        if geo.get("success"):
+            data = geo.get("data") or {}
+            lat, lon = data.get("latitude"), data.get("longitude")
+            display_place = data.get("place") or place
+        elif place.lower().startswith("tulsa"):
+            lat, lon = self.DEFAULT_WEATHER_COORDS
+            display_place = self.DEFAULT_WEATHER_PLACE
+        else:
+            if not self._check_internet_available():
+                return self._weather_offline_message(place)
+            return (
+                f"I couldn't find a place called **{place}** — check the "
+                f"spelling and ask me again. I didn't guess at any weather."
+            )
+
+        if is_forecast:
+            days = self._forecast_days(query)
+            res = self._call_weather_tool("get_forecast", {
+                "latitude": lat, "longitude": lon,
+                "place": display_place, "days": days,
+            })
+        else:
+            res = self._call_weather_tool("get_current_weather", {
+                "latitude": lat, "longitude": lon, "place": display_place,
+            })
+        if res.get("error") or not res.get("success"):
+            if not self._check_internet_available():
+                return self._weather_offline_message(display_place)
+            # The connector's raw failure detail stays in the log; the
+            # user gets one plain sentence (no error text in the chat).
+            logger.warning(f"Weather lookup failed for {display_place}: {res.get('message', 'no detail')}")
+            return (
+                f"I tried to get the weather for **{display_place}**, but "
+                f"the weather service didn't answer. "
+                f"I won't guess at a forecast — try again in a bit."
+            )
+
+        if is_forecast:
+            return res.get("message", "")
+        cur = (res.get("data") or {}).get("current") or {}
+        temp = cur.get("temperature_2m")
+        feels = cur.get("apparent_temperature")
+        code = cur.get("weather_code")
+        from connectors.weather import WEATHER_CODES
+        conditions = WEATHER_CODES.get(code, "unknown conditions")
+        wind = cur.get("wind_speed_10m")
+        humidity = cur.get("relative_humidity_2m")
+        feels_txt = f", feels like {feels}°F" if feels is not None else ""
+        answer = (
+            f"Right now in {display_place} it's {temp}°F{feels_txt}, "
+            f"{conditions.lower()}, wind {wind} mph, humidity {humidity}%."
+        )
+        # Weather-dependent questions ("should I bring a coat?") get a
+        # direct answer computed from these same real readings. That
+        # includes the COMPOUND form — "What's the current weather in
+        # Tulsa and should I wear a coat?" (Dec 17, 2026): the old
+        # condition suppressed the advice whenever the query also said
+        # the word "weather", so the compound ask got readings but no
+        # coat verdict.
+        if self._is_weather_dependent_query(query):
+            advice = self._weather_gear_advice(query, cur, conditions)
+            if advice:
+                answer = f"{answer} {advice}"
+        return answer
+
+    # -- Cloud Brain (frontier cloud LLM when online) --
+    # Dec 16, 2026: Lumin is local/offline by design, but when the user
+    # is online the hard questions go to a powerful cloud model (Google
+    # Gemini, free tier) so it can actually teach, not just give okay
+    # answers. There is no public Muse API, so the cloud brain is a
+    # frontier model via API, not Muse. Casual chat stays local; code,
+    # files, documents and images stay local (the cloud model cannot
+    # touch them). Offline, or on any cloud failure, the local model
+    # answers and says so plainly — never a fake cloud answer.
+    _CLOUD_BRAIN_DEFAULT_MODEL = "gemini-3.8-flash"
+    _CLOUD_BRAIN_KNOWN_PROVIDERS = ("gemini", "openai", "anthropic")
+    _CLOUD_BRAIN_PROVIDER_LABELS = {
+        "gemini": "Gemini", "openai": "ChatGPT", "anthropic": "Claude",
+    }
+    _CLOUD_BRAIN_PROVIDER_ORGS = {
+        "gemini": "Google", "openai": "OpenAI", "anthropic": "Anthropic",
+    }
+    _CLOUD_BRAIN_PROVIDER_MODELS = {
+        "gemini": "gemini-3.8-flash", "openai": "gpt-6.2-sol",
+        "anthropic": "claude-sonnet-5-5",
+    }
+    _CLOUD_BRAIN_KEY_HINTS = {
+        "gemini": "get one free at Google AI Studio (aistudio.google.com/apikey)",
+        "openai": "get one at platform.openai.com/api-keys",
+        "anthropic": "get one at console.anthropic.com",
+    }
+    _CLOUD_BRAIN_OFFLINE_NOTE = (
+        "*(You're offline, so your local model answered. Go online and "
+        "the cloud brain takes the hard questions.)*"
+    )
+    _CLOUD_BRAIN_FAILED_NOTE = (
+        "*(The cloud brain didn't answer, so your local model stepped "
+        "in instead.)*"
+    )
+
+    def _read_cloud_brain_config(self, cfg: dict) -> dict:
+        """Normalize agent_config.json -> "cloud_brain" into
+        {"enabled", "provider", "model", "models"}. Defaults: off,
+        gemini, and every provider at its default model. The legacy
+        flat "model" names the configured provider's model; the
+        "models" dict sets each provider's model individually.
+        Unknown providers fall back to gemini."""
+        raw = (cfg or {}).get("cloud_brain") or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        provider = str(raw.get("provider") or "gemini").lower()
+        if provider not in self._CLOUD_BRAIN_KNOWN_PROVIDERS:
+            provider = "gemini"
+        models = dict(self._CLOUD_BRAIN_PROVIDER_MODELS)
+        legacy = str(raw.get("model") or "").strip()
+        if legacy:
+            models[provider] = legacy
+        raw_models = raw.get("models")
+        if isinstance(raw_models, dict):
+            for name in self._CLOUD_BRAIN_KNOWN_PROVIDERS:
+                val = str(raw_models.get(name) or "").strip()
+                if val:
+                    models[name] = val
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "provider": provider,
+            "model": models[provider],
+            "models": models,
+        }
+
+    def _refresh_cloud_brain_config_from_config(self):
+        """Re-reads cloud_brain from agent_config.json so Settings UI
+        changes apply on the next turn without restarting the agent."""
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                self.cloud_brain_config = self._read_cloud_brain_config(cfg)
+            except Exception as e:
+                logger.error(f"Error refreshing cloud brain config: {e}")
+
+    def _locked_cloud_provider(self):
+        """The provider the selector lock names, or None when the
+        router is not locked to the cloud brain. A bare "cloud_brain"
+        lock means the configured default provider."""
+        fm = getattr(self, "force_model", None)
+        if not _is_cloud_lock_value(fm):
+            return None
+        part = _cloud_lock_provider_part(fm)
+        if part in self._CLOUD_BRAIN_KNOWN_PROVIDERS:
+            return part
+        cfg = getattr(self, "cloud_brain_config", None) or {}
+        return cfg.get("provider") or "gemini"
+
+    def _cloud_target(self):
+        """(provider, model) for the next cloud call: the selector
+        lock wins, else the configured default provider and its model."""
+        cfg = getattr(self, "cloud_brain_config", None) or {}
+        provider = self._locked_cloud_provider() or cfg.get("provider") or "gemini"
+        models = cfg.get("models") or {}
+        model = (
+            models.get(provider)
+            or self._CLOUD_BRAIN_PROVIDER_MODELS.get(provider)
+            or self._CLOUD_BRAIN_DEFAULT_MODEL
+        )
+        return provider, model
+
+    def _cloud_key_present(self, provider: str) -> bool:
+        """True when the connector is enabled and that provider has an
+        API key saved (its own slot / env vars)."""
+        registry = self._get_connector_registry()
+        if registry is not None and not registry.is_enabled("cloud_brain"):
+            return False
+        try:
+            from connectors.cloud_brain import provider_meta
+            from connectors.credentials import get_credential
+            meta = provider_meta(provider)
+            return get_credential(
+                meta["key_slot"], meta["env"], self.base_dir
+            ) is not None
+        except Exception:
+            return False
+
+    def _cloud_brain_missing_key_note(self, provider: str) -> str:
+        """The plain note shown when the user locked a cloud provider
+        that has no key yet: name the provider and where to paste it."""
+        disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(provider, "Gemini")
+        hint = self._CLOUD_BRAIN_KEY_HINTS.get(provider, "")
+        return (
+            f"*(You picked {disp} in the model selector, but no {disp} "
+            f"API key is saved yet — paste it in Settings → Cloud Brain "
+            f"({hint}) and I'll use {disp}. Your local model answered "
+            "this one.)*"
+        )
+
+    def _enable_cloud_brain_for_lock(self):
+        """Locking a cloud provider in the selector IS the user turning
+        the cloud brain on — set enabled so the connector answers
+        without a second trip through Settings."""
+        try:
+            cfg = getattr(self, "config", None)
+            if not isinstance(cfg, dict):
+                return
+            # Refresh from disk first so a Settings change made since
+            # startup is never clobbered by the write-back in
+            # _save_config.
+            cb = None
+            if os.path.exists(self.config_path):
+                try:
+                    with open(self.config_path, "r", encoding="utf-8") as f:
+                        disk_cb = (json.load(f) or {}).get("cloud_brain")
+                    if isinstance(disk_cb, dict):
+                        cb = disk_cb
+                except Exception:
+                    cb = None
+            if cb is None:
+                cb = cfg.get("cloud_brain")
+            if not isinstance(cb, dict):
+                cb = {}
+            cb["enabled"] = True
+            cfg["cloud_brain"] = cb
+            self.cloud_brain_config = self._read_cloud_brain_config(cfg)
+        except Exception:
+            pass
+
+    def _cloud_brain_wanted(self) -> bool:
+        """True when the cloud brain should be tried: for a selector
+        lock, the lock itself is the user's deliberate choice, so
+        wanted = that provider's key is saved; for auto-routing, the
+        Settings enable toggle AND the default provider's key. Says
+        nothing about online — that is checked separately so the
+        offline note can tell the user why the local model answered."""
+        locked = self._locked_cloud_provider()
+        if locked is not None:
+            return self._cloud_key_present(locked)
+        cfg = getattr(self, "cloud_brain_config", None) or self._read_cloud_brain_config(
+            getattr(self, "config", None) or {}
+        )
+        if not cfg.get("enabled"):
+            return False
+        return self._cloud_key_present(cfg.get("provider") or "gemini")
+
+    def _is_cloud_brain_question(self, query: str, task: str, is_deep: bool) -> bool:
+        """True when a question earns a cloud call: deep conversation,
+        research, or complex reasoning — never a casual greeting, and
+        never a task that needs local tools (code, files, documents,
+        images, writing, system) the cloud model cannot touch."""
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        # Explicit Cloud Brain lock (Dec 16, 2026): the top-left selector
+        # locks the router to one cloud provider, so every conversational
+        # turn goes to the cloud brain — except tasks that need local
+        # tools (code, files, documents, images, writing, system), which
+        # stay local.
+        if self._locked_cloud_provider() is not None:
+            if task in (
+                "coding", "document_analysis", "image_analysis", "file_ops",
+                "writing", "system", "browsing",
+            ):
+                return False
+            return True
+        try:
+            from core.router import is_casual_greeting
+            if is_casual_greeting(low):
+                return False
+        except Exception:
+            pass
+        if task in (
+            "coding", "document_analysis", "image_analysis", "file_ops",
+            "writing", "system", "browsing",
+        ):
+            return False
+        if is_deep or task == "research":
+            return True
+        if task in ("other", "planning", "math") and self._is_complex_query(query, task):
+            return True
+        if self._needs_factual_search(query, task):
+            return True
+        return False
+
+    def _should_use_cloud_brain(self, query: str, task: str, is_deep: bool) -> bool:
+        """Full gate: wanted + hard question + online."""
+        if not self._cloud_brain_wanted():
+            return False
+        if not self._is_cloud_brain_question(query, task, is_deep):
+            return False
+        return self._check_internet_available()
+
+    def _cloud_brain_label(self) -> str:
+        """The tag on a cloud-brain answer, so the user can tell which
+        brain replied — the provider and model that actually answered."""
+        provider, model = self._cloud_target()
+        disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(provider, "Gemini")
+        return f"*— Cloud brain ({disp} {model}) · online*"
+
+    def _cloud_brain_failed_note(self, error: str, provider: str = None) -> str:
+        """Build the fallback note for a failed cloud call — with the
+        actual reason, in plain words, plus what to do about it, named
+        for the provider that was actually tried.
+
+        A silent generic fallback makes failures undiagnosable: on
+        Dec 16, 2026 the cloud brain was ON with a saved key, the
+        consciousness question fell back to the local model, and the
+        generic note said nothing about whether the key, the model,
+        the rate limit or the network was at fault. The API key itself
+        is never included in the note."""
+        if provider is None:
+            provider, _model = self._cloud_target()
+        disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(provider, "Gemini")
+        org = self._CLOUD_BRAIN_PROVIDER_ORGS.get(provider, "Google")
+        key_hint = self._CLOUD_BRAIN_KEY_HINTS.get(provider, "")
+        msg = (error or "").strip()
+        low = msg.lower()
+        if "api key not valid" in low or "api_key_invalid" in low or "invalid api key" in low or "invalid x-api-key" in low:
+            hint = (f"{disp} says your API key isn't valid. Paste a fresh key "
+                    f"in Settings → Cloud Brain — {key_hint}.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "429" in low or "rate limit" in low or "quota" in low:
+            if provider == "gemini":
+                hint = ("Gemini's free tier hit its rate limit. Wait a bit and "
+                        "ask again — your local model still works in the meantime.")
+            else:
+                hint = (f"{disp} hit its rate limit. Wait a bit and "
+                        "ask again — your local model still works in the meantime.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        # Model errors are NOT key errors: when a provider retires a
+        # model, the key still reaches the API fine and the reply is a
+        # 404 saying the model has been deprecated / not found (Dec 16,
+        # 2026: OpenAI had shut down the shipped default `gpt-5`, and
+        # the note below this branch told Caleb to "check the key" —
+        # the wrong fix entirely). Name the real fix: change the model.
+        if (
+            "deprecated" in low
+            or "model_not_found" in low
+            or "not_found_error" in low
+            or "404" in low
+            or ("model" in low and (
+                "not found" in low or "does not exist" in low
+                or "no such model" in low
+            ))
+        ):
+            try:
+                _t_provider, _t_model = self._cloud_target()
+            except Exception:
+                _t_provider, _t_model = provider, None
+            model = (
+                _t_model if _t_provider == provider else None
+            ) or self._CLOUD_BRAIN_PROVIDER_MODELS.get(provider, "")
+            hint = (f"{disp} says the model '{model}' isn't available "
+                    "— it may have been retired, or the name is wrong. "
+                    "Change the model name in Settings → Cloud Brain "
+                    "and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        # Specific network causes — each needs a different fix, so the
+        # note names the cause instead of the generic "check your
+        # internet" line. (Dec 16, 2026: Bing and weather worked on the
+        # same machine while the cloud API reported unreachable, so the
+        # failure was specific to the provider's API host.)
+        if "dns lookup failed" in low or "name resolution" in low or "getaddrinfo" in low:
+            hint = (f"I couldn't reach {disp} — I couldn't look up {org}'s "
+                    "address (a DNS problem). Check your DNS settings, or "
+                    "try another network, and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "connection was refused" in low or "connection refused" in low:
+            hint = (f"I couldn't reach {disp} — the connection was refused. "
+                    f"Something on your computer or network is blocking "
+                    f"{org}'s API — check your firewall or antivirus web "
+                    "shield, and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "connection was reset" in low or "connection reset" in low:
+            hint = (f"I couldn't reach {disp} — the connection was reset. "
+                    f"Your network dropped the connection to {org} — check "
+                    "your connection and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "no route to" in low:
+            hint = (f"I couldn't reach {disp} — there's no route to {org}'s "
+                    "servers right now. Check your connection and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "timed out" in low:
+            hint = (f"I couldn't reach {disp} — the request timed out. "
+                    f"{org} was too slow to answer — check your connection "
+                    "and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "certificate" in low:
+            hint = (f"I couldn't reach {disp} — {org}'s security certificate "
+                    "couldn't be verified. Update Python's certificates "
+                    "(pip install -U certifi) or check for antivirus TLS "
+                    "interception, and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "proxy" in low:
+            hint = (f"I couldn't reach {disp} — a proxy blocked the "
+                    "connection. Check your proxy settings and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "isn't valid json" in low or "unreadable" in low:
+            hint = (f"{disp} answered with something unreadable — something "
+                    "on your network may be intercepting the connection (a "
+                    "filter, captive portal or antivirus web shield). Check "
+                    "that and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if "could not reach" in low or "unreachable" in low:
+            hint = (f"I couldn't reach {disp}. Check your internet connection "
+                    "and ask again.")
+            return f"*(The cloud brain didn't answer: {hint})*"
+        if msg:
+            short = msg if len(msg) <= 180 else msg[:177] + "…"
+            return (f"*(The cloud brain didn't answer: {short} "
+                    "Check the key in Settings → Cloud Brain and ask again.)*")
+        return self._CLOUD_BRAIN_FAILED_NOTE
+
+    def _call_cloud_brain(self, prompt: str, system_instruction: str = ""):
+        """Call the cloud brain connector. Returns (text, error) — text
+        is None on any failure, so the caller can fall back locally."""
+        provider, model = self._cloud_target()
+        call_args = {
+            "prompt": prompt,
+            "system_instruction": system_instruction,
+            "provider": provider,
+            "model": model,
+        }
+        registry = self._get_connector_registry()
+        if registry is not None:
+            res = registry.call("cloud_brain", "chat", call_args)
+        else:
+            try:
+                from connectors.cloud_brain import CloudBrainConnector
+                res = CloudBrainConnector(self.base_dir).call_tool("chat", call_args)
+            except Exception as e:
+                logger.error(f"Cloud brain connector unavailable: {e}")
+                return None, f"Cloud brain connector unavailable: {e}"
+        if res.get("error") or not res.get("success"):
+            # Log the real reason (never the API key) so a failed cloud
+            # call is diagnosable instead of a silent fallback.
+            err = res.get("message", "Cloud brain call failed.")
+            logger.error(f"Cloud brain call failed: {err}")
+            return None, err
+        text = ((res.get("data") or {}).get("text") or res.get("message") or "").strip()
+        return (text or None), None
+
+    def _try_cloud_brain_turn(self, query, task, is_deep, memories_context,
+                              history_context, active_model):
+        """Try the cloud brain for one hard turn.
+
+        Returns (reply, note):
+        - (labeled_reply, None) when the cloud brain answered.
+        - (None, offline_note) when the cloud brain is enabled but the
+          machine is offline — the caller falls through to the local
+          model and appends the note.
+        - (None, failed_note) when the cloud call itself failed.
+        - (None, None) when the cloud brain doesn't apply to this turn
+          (off, no key, casual question, local-tool task) — the caller
+          just uses the local model, no note.
+        """
+        locked_provider = self._locked_cloud_provider()
+        if locked_provider is not None:
+            # Selector lock: the user picked this brain on purpose. A
+            # missing key is not a silent skip — it earns the plain
+            # "paste the key in Settings" note on the local answer.
+            if not self._is_cloud_brain_question(query, task, is_deep):
+                return None, None
+            if not self._cloud_key_present(locked_provider):
+                return None, self._cloud_brain_missing_key_note(locked_provider)
+            if not (getattr(self, "cloud_brain_config", None) or {}).get("enabled"):
+                # The lock was set without the Settings toggle (e.g. the
+                # selector wrote config, then the app restarted): the
+                # lock IS the on-switch, so persist enabled once.
+                self._enable_cloud_brain_for_lock()
+                try:
+                    self._save_config()
+                except Exception:
+                    pass
+            if not self._check_internet_available():
+                return None, self._CLOUD_BRAIN_OFFLINE_NOTE
+        else:
+            if not self._cloud_brain_wanted():
+                return None, None
+            if not self._is_cloud_brain_question(query, task, is_deep):
+                return None, None
+            if not self._check_internet_available():
+                return None, self._CLOUD_BRAIN_OFFLINE_NOTE
+        prompt = (
+            f"{memories_context}{history_context}"
+            f"User Input Query: {query}\nGenerate response:"
+        )
+        system_instruction = self._get_effective_system_prompt(
+            active_model=active_model, deep_conversation=is_deep
+        )
+        text, error = self._call_cloud_brain(prompt, system_instruction)
+        if text:
+            return (
+                f"{self._clean_response_text(text)}\n\n{self._cloud_brain_label()}",
+                None,
+            )
+        return None, self._cloud_brain_failed_note(error)
+
+    def _append_cloud_note(self, text: str) -> str:
+        """Append a pending fallback note (cloud-brain or routing) and
+        clear it, so the user sees plainly why the local model answered
+        instead of what they locked."""
+        note = getattr(self, "_cloud_brain_note", None)
+        routing = getattr(self, "_routing_note", None)
+        parts = [text]
+        if note:
+            self._cloud_brain_note = None
+            parts.append(note)
+        if routing:
+            self._routing_note = None
+            parts.append(f"*({routing})*")
+        return "\n\n".join(parts)
+
+    # -- Background tasks (talk while Lumin works) --
+    # Dec 15, 2026: long jobs (search, model pull, file work) blocked the
+    # conversation until they finished. Now a job the user asks to run "in
+    # the background" starts on a worker thread; the user keeps talking;
+    # the finished result is delivered at the top of the next turn
+    # (see the hook at the start of ``process_query``). The synchronous
+    # paths are untouched — background is an addition, not a rewrite.
+    _BACKGROUND_PHRASES = (
+        "in the background", "while i keep talking", "while we keep talking",
+        "while i talk", "while we talk", "let me know when",
+        "tell me when it's done", "tell me when it is done",
+        "keep working on that",
+    )
+    _BACKGROUND_STATUS_PHRASES = (
+        "what's running", "whats running", "what is running",
+        "what tasks are running", "what are you working on",
+        "is my task done", "is my search done", "is it done",
+        "check on my task", "check my tasks", "check on the task",
+        "how's that going", "hows that going", "how's the search going",
+        "any updates", "are you done yet", "did you finish",
+        "task status", "background tasks",
+    )
+
+    def start_background_task(self, label: str, func, *args, **kwargs) -> str:
+        """Start ``func`` on a background thread; returns the task id."""
+        manager = getattr(self, "background_tasks", None)
+        if manager is None:
+            from core.background_tasks import BackgroundTaskManager
+            manager = self.background_tasks = BackgroundTaskManager()
+        return manager.start(label, func, *args, **kwargs)
+
+    def check_background_tasks(self):
+        """Finished background jobs not yet delivered (marks them delivered)."""
+        manager = getattr(self, "background_tasks", None)
+        if manager is None:
+            return []
+        return manager.collect_completed()
+
+    def background_task_status(self, task_id: str = None) -> str:
+        """Human-readable status of one task, or of all tasks."""
+        manager = getattr(self, "background_tasks", None)
+        if manager is None:
+            return "Background tasks aren't available in this build."
+        if task_id:
+            task = manager.get(task_id)
+            if task is None:
+                return f"I don't have a background task called {task_id}."
+            if task.status == "running":
+                return f"{task.task_id} ({task.label}) is still running."
+            if task.status == "done":
+                return f"{task.task_id} ({task.label}) is done:\n{task.result or ''}"
+            return f"{task.task_id} ({task.label}) didn't finish — something went wrong on my end."
+        return manager.status_summary()
+
+    def _format_background_delivery(self, task) -> str:
+        if task.status == "done":
+            return f"✅ Done — {task.label}:\n{task.result or ''}".strip()
+        # The raw exception stays in the task record / server log; the
+        # user hears one plain sentence, never an error dump.
+        if task.error:
+            logger.warning(f"Background task {task.task_id} ({task.label}) failed: {task.error}")
+        return f"❌ {task.label} didn't finish — something went wrong on my end. Try again and I'll take another run at it."
+
+    def _collect_background_deliveries(self):
+        """Finished-task results to hand to the user, each delivered once."""
+        return [self._format_background_delivery(t)
+                for t in self.check_background_tasks()]
+
+    def _is_background_status_query(self, query: str) -> bool:
+        low = str(query or "").strip().lower()
+        return any(p in low for p in self._BACKGROUND_STATUS_PHRASES)
+
+    def _extract_background_request(self, query: str):
+        """If the user asks for work "in the background", return what to
+        run (``{"kind": ..., ...}``); otherwise None. The background
+        phrasing is stripped so the work itself is a clean request."""
+        low = str(query or "").strip().lower()
+        if not any(p in low for p in self._BACKGROUND_PHRASES):
+            return None
+        work = str(query or "").strip()
+        for phrase in self._BACKGROUND_PHRASES:
+            work = re.sub(re.escape(phrase), " ", work, flags=re.IGNORECASE)
+        work = re.sub(r"\s+", " ", work).strip(" ,.!?").strip()
+        # "research quantum computers in the background" -> the job is
+        # "quantum computers", not "research quantum computers".
+        work = re.sub(
+            r"^(?:please\s+)?(?:research|search(?:\s+the\s+web)?|find|look\s+up)\s+(?:for\s+)?",
+            "", work, flags=re.IGNORECASE,
+        ).strip()
+        if not work:
+            return {"kind": "empty"}
+        m = re.search(r"\bpull\s+([\w][\w.:-]*)\b", work, re.IGNORECASE)
+        if m and ("pull" in work.lower() or "download" in work.lower() or "install" in work.lower()):
+            return {"kind": "model_pull", "model": m.group(1)}
+        return {"kind": "research", "query": work}
+
+    def _start_background_request(self, request: dict) -> str:
+        """Launch a background request; returns the immediate acknowledgement
+        the user hears while the job runs."""
+        kind = request.get("kind")
+        if kind == "model_pull":
+            model = request["model"]
+            task_id = self.start_background_task(
+                f"Pull model {model}", self._pull_model_background, model)
+            return (f"Got it — I'm pulling {model} in the background "
+                    f"({task_id}). Keep talking, I'll let you know when "
+                    f"it's done.")
+        if kind == "research":
+            q = request["query"]
+            model = getattr(self, "active_model", "llama3.2:3b")
+            task_id = self.start_background_task(
+                f"Research: {q}",
+                self._handle_grounded_research_query, q, model)
+            return (f"Got it — I'm researching \"{q}\" in the background "
+                    f"({task_id}). Keep talking, I'll let you know when "
+                    f"it's done.")
+        return ("What should I run in the background? Tell me the job and "
+                "add 'in the background' and I'll keep working on it "
+                "while we talk.")
+
+    def _pull_model_background(self, model_name: str) -> str:
+        """Download an Ollama model (same endpoint the /api/models/pull
+        route uses). Runs on a worker thread; returns a short result line."""
+        if _is_cloud_lock_value(model_name):
+            # Cloud providers are not downloadable models — never pull.
+            return f"{model_name} is a cloud provider, not a downloadable model — nothing to pull."
+        import urllib.request
+        host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+        body = json.dumps({"name": model_name, "stream": False}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{host}/api/pull", data=body,
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+        except Exception as e:
+            # Raw exception text stays in the log; the delivered result
+            # line is one plain sentence.
+            logger.warning(f"Background pull of {model_name} failed: {e}")
+            return (f"Couldn't pull {model_name} — check that Ollama is "
+                    f"running and the name is right, then try again.")
+        if payload.get("status") == "success" or resp.status == 200:
+            try:
+                self.local_models = self._fetch_local_models()
+            except Exception:
+                pass
+            return f"Model {model_name} is downloaded and ready."
+        logger.warning(f"Background pull of {model_name} not confirmed: {payload.get('error')}")
+        return (f"Couldn't pull {model_name} — Ollama didn't confirm the "
+                f"download. Check the name and try again.")
+
+    def _search_results_relevant(self, results_text: str, query: str) -> bool:
+        """True when at least one retrieved snippet is actually about the
+        query (shares a content word with it). Result blocks all start
+        with "•"; the header line — which quotes the query back — is
+        ignored, so a page of junk can't pass by echoing the question.
+        When relevance can't be judged (no content words in the query,
+        or an unrecognized result format), the search counts as relevant:
+        the gate only blocks pages that are demonstrably off-topic.
+        """
+        try:
+            from tools.registry import _search_content_words
+            wanted = _search_content_words(query)
+        except Exception:
+            return True
+        if not wanted:
+            return True
+        blocks = [b for b in str(results_text or "").split("\n\n")
+                  if b.strip().startswith("•")]
+        if not blocks:
+            return True
+        for block in blocks:
+            hay = set(re.findall(r"[a-z0-9]+", block.lower()))
+            if wanted & hay:
+                return True
+        return False
+
+    def _search_key_terms(self, query: str) -> str:
+        """Bare key-terms version of a question, for a retry search:
+        content words only, in the order asked ("What's the capital of
+        Australia?" -> "capital australia")."""
+        try:
+            from tools.registry import _search_content_words
+            wanted = _search_content_words(query)
+        except Exception:
+            return ""
+        terms = []
+        for word in re.findall(r"[a-z0-9]+", str(query or "").lower()):
+            if word in wanted and word not in terms:
+                terms.append(word)
+        return " ".join(terms)
+
     def _handle_grounded_research_query(self, query: str, active_model: str) -> str:
         """
         Executes grounded web search retrieval and ensures model output is strictly
-        constrained to retrieved search snippets, preventing ungrounded flight/price hallucinations.
+        constrained to retrieved search snippets, preventing ungrounded
+        hallucinations. Works for any factual / research question, not just
+        flights: the question is searched first, the answer is built from
+        the retrieved snippets with source links cited, and when the search
+        fails the answer is honest about it. Live/current information
+        (news, weather, prices, flights, 'latest') is never guessed when
+        offline — it is refused plainly. General knowledge falls back to
+        the model's own knowledge, labelled as such, with a strict
+        "say I don't know if you aren't sure" instruction.
         """
+        # Weather questions never go to generic web search: it matches on
+        # the question words and returns unrelated pages (WhatsApp for a
+        # Tulsa weather question, Dec 15 2026). They go to the weather
+        # connector instead.
+        if self._is_weather_query(query):
+            return self._handle_weather_query(query)
+
         if self._is_temporal_historical_query(str(query).lower(), str(query)):
             return self._handle_temporal_historical_research_query(query, active_model)
 
         clean_search_q = str(query)
+        # Detect flight intent BEFORE the research/flight prefix is
+        # stripped, so "Flight research Tulsa → Tokyo" still counts as a
+        # flight query after "flight research" is removed.
+        is_flight_query = bool(re.search(
+            r"\bflight(s)?\b|\bairport\b|\bairfare\b|\bairline\b",
+            clean_search_q, re.IGNORECASE,
+        ))
         clean_search_q = re.sub(r"^(?:please\s+)?(?:flight\s+research|research|search|find|look\s+up)\s+(?:for\s+)?", "", clean_search_q, flags=re.IGNORECASE).strip()
         clean_search_q = clean_search_q.replace("→", " to ").replace("->", " to ").replace("=>", " to ")
         clean_search_q = re.sub(r"\s+", " ", clean_search_q).strip()
 
-        if "flight" not in clean_search_q.lower():
+        # Only treat this as a flight search when the question is actually
+        # about flights. A general research question ("who won the World
+        # Series", "what is the capital of France") must be searched as-is,
+        # not rewritten into a flight query. A bare city-to-city route
+        # ("Tulsa to Tokyo") IS a flight search — unless it starts with a
+        # question word ("how to cook rice").
+        if not is_flight_query:
+            is_flight_query = bool(re.match(
+                r"^\s*[A-Za-z]+(?:\s+[A-Za-z]+)?\s+to\s+[A-Za-z]+(?:\s+[A-Za-z]+)?\s*$",
+                clean_search_q,
+            )) and not re.match(
+                r"^(what|how|when|where|who|why|which)\b",
+                clean_search_q, re.IGNORECASE,
+            )
+
+        if is_flight_query and "flight" not in clean_search_q.lower():
             clean_search_q = f"flights from {clean_search_q}"
 
         print(f">>> [RESEARCH PIPELINE]: Executing grounded search retrieval for query: '{clean_search_q}'...")
@@ -4195,22 +5832,71 @@ class LuminAgent:
         search_status = getattr(search_result, "status", "failed")
         succeeded_text = getattr(search_result, "succeeded", "") or getattr(search_result, "output", "") or ""
 
+        # RELEVANCE GATE (Dec 16, 2026): a "successful" search can still
+        # be useless — providers sometimes return a full page about a
+        # different topic entirely (Bing served Reddit UPS tracking
+        # threads for "What's the capital of Australia?"), and the strict
+        # grounding prompt below then forces a refusal of a question the
+        # model plainly knows. So score the snippets against the
+        # question: if none of them are about it, retry ONCE with a bare
+        # key-terms query; if the retry is off-topic too, treat the
+        # search as failed and let the honest paths below handle it —
+        # live info still refuses plainly, and general knowledge falls
+        # back to the model's own knowledge with NO citations. A world
+        # capital must never end in a refusal because a search engine
+        # returned junk.
+        search_irrelevant = False
         if search_status == "success" and succeeded_text and "Retrieved" in succeeded_text:
+            if not self._search_results_relevant(succeeded_text, query):
+                retry_q = self._search_key_terms(query)
+                if retry_q and retry_q.lower() != clean_search_q.lower():
+                    print(f">>> [RESEARCH PIPELINE]: First results were off-topic; retrying with key terms: '{retry_q}'...")
+                    flush_stdout()
+                    try:
+                        retry_result = self.tool_registry.execute_tool("web_search", retry_q)
+                    except Exception:
+                        retry_result = None
+                    if retry_result is not None and getattr(retry_result, "status", "") == "success":
+                        retry_text = getattr(retry_result, "succeeded", "") or getattr(retry_result, "output", "") or ""
+                        if retry_text and "Retrieved" in retry_text and self._search_results_relevant(retry_text, query):
+                            succeeded_text = retry_text
+                if not self._search_results_relevant(succeeded_text, query):
+                    search_irrelevant = True
+
+        if search_status == "success" and succeeded_text and "Retrieved" in succeeded_text and not search_irrelevant:
             grounded_prompt = (
                 f"User Research Query: {query}\n\n"
                 f"[RETRIEVED REAL-TIME WEB SEARCH RESULTS]:\n"
                 f"{succeeded_text}\n\n"
                 f"STRICT GROUNDING INSTRUCTIONS:\n"
                 f"1. Synthesize a helpful, well-structured answer based EXCLUSIVELY on the retrieved search results above.\n"
-                f"2. Explicitly cite the source URLs provided in the search results (e.g. Google Flights, KAYAK, Expedia, Skyscanner).\n"
-                f"3. DO NOT invent, hallucinate, or assume specific flight itineraries, layovers, exact prices, or flight numbers that are NOT explicitly stated in the retrieved search results above.\n"
-                f"4. If specific flight prices or flight numbers are missing from the retrieved snippets, state clearly what travel aggregator sources were found, provide the direct links, and explain that live specific pricing requires clicking through to those aggregator links.\n"
+                f"2. Explicitly cite the source URLs provided in the search results, as clickable links, so the user can open and study them.\n"
+                f"3. DO NOT invent, hallucinate, or assume any fact, date, price, or detail that is NOT explicitly stated in the retrieved search results above.\n"
+                f"4. If a specific detail the user asked for is missing from the retrieved snippets, say so clearly, give the source links you do have, and explain that the live detail requires clicking through to those sources.\n"
             )
             effective_system = (
                 f"{self._get_effective_system_prompt()}\n\n"
                 "=== GROUNDED RESEARCH ENGINE ===\n"
-                "You are a factual research assistant. Never invent flight itineraries, prices, or schedules without retrieved search evidence."
+                "You are a factual research assistant. Answer only from the retrieved search results above. Cite the source URLs. Never invent facts, dates, prices, or links that are not in the retrieved results."
             )
+            # Cloud brain synthesis (Dec 16, 2026): when the user is
+            # online and the cloud brain is enabled, the frontier model
+            # writes the grounded answer from the same retrieved
+            # snippets — it teaches better than the local 8B. The
+            # search still runs first, so the answer stays grounded in
+            # real sources. A cloud failure falls back to local
+            # synthesis below (never a fake answer).
+            research_task = self._classify_query_task(query)
+            if self._cloud_brain_wanted() and self._is_cloud_brain_question(query, research_task, is_deep=False):
+                if not self._check_internet_available():
+                    self._cloud_brain_note = self._CLOUD_BRAIN_OFFLINE_NOTE
+                else:
+                    cloud_text, cloud_err = self._call_cloud_brain(grounded_prompt, effective_system)
+                    if cloud_text:
+                        return self._append_cloud_note(
+                            f"{self._clean_response_text(cloud_text)}\n\n{self._cloud_brain_label()}"
+                        )
+                    self._cloud_brain_note = self._cloud_brain_failed_note(cloud_err)
             try:
                 if hasattr(self, "local_models") and active_model in self.local_models:
                     model_synth = self.ollama_client.generate_content(
@@ -4219,30 +5905,104 @@ class LuminAgent:
                         model=active_model
                     )
                     if model_synth and len(model_synth.strip()) > 30:
-                        return self._clean_response_text(model_synth.strip())
+                        return self._append_cloud_note(self._clean_response_text(model_synth.strip()))
             except Exception as e:
                 logger.warning(f"Grounded research model synthesis failed: {e}")
 
             # Fallback to returning the grounded search snippets directly
             cleaned_snippets = succeeded_text
-            cleaned_snippets = re.sub(r'\b(?:ANA|JAL)\b', 'major carriers', cleaned_snippets)
-            return (
+            if is_flight_query:
+                cleaned_snippets = re.sub(r'\b(?:ANA|JAL)\b', 'major carriers', cleaned_snippets)
+                note = "*Note: Live fares and specific flight times require visiting the aggregator sources above.*"
+            else:
+                note = "*Note: This is the raw search result — ask me again once you are online and I will write it up with sources.*"
+            return self._append_cloud_note(
                 f"### 🔍 Grounded Web Search Results for '{clean_search_q}'\n\n"
                 f"{cleaned_snippets}\n\n"
-                f"*Note: Live fares and specific flight times require visiting the aggregator sources above.*"
+                f"{note}"
             )
-        else:
-            # Honest failure response when no search snippets were returned
+
+        # Search returned no snippets. Be honest about why, and never
+        # hallucinate an answer.
+        if self._needs_live_info(query) or is_flight_query:
+            # Live / current information: there is no safe answer without
+            # a search. Distinguish offline from "searched, found nothing".
+            if not self._check_internet_available():
+                return (
+                    f"### I can't verify this offline\n\n"
+                    f"I tried a live web search for **'{clean_search_q}'**, but I have no internet access right now, so I can't look it up. I won't guess at an answer — facts, dates, and prices are exactly the kind of thing I get wrong when I make them up.\n\n"
+                    f"Go online and ask me again and I'll search for it and cite the sources."
+                )
+            if is_flight_query:
+                return (
+                    f"### ⚠️ Factual Search Notice for '{clean_search_q}'\n\n"
+                    f"I executed a real-time web search for **'{clean_search_q}'**, but no live search snippets were returned by the search provider.\n\n"
+                    f"**Grounding Policy**: To prevent AI hallucinations or inaccurate pricing/itineraries, LUMIN does not invent flight options without retrieved search data.\n\n"
+                    f"**Direct Travel Search Aggregators**:\n"
+                    f"- [Google Flights](https://www.google.com/travel/flights)\n"
+                    f"- [KAYAK Flights](https://www.kayak.com/flights)\n"
+                    f"- [Expedia Flights](https://www.expedia.com/Flights)\n"
+                    f"- [Skyscanner](https://www.skyscanner.com)\n"
+                )
+            search_link = f"https://duckduckgo.com/?q={urllib.parse.quote(clean_search_q)}"
             return (
-                f"### ⚠️ Factual Search Notice for '{clean_search_q}'\n\n"
-                f"I executed a real-time web search for **'{clean_search_q}'**, but no live search snippets were returned by the search provider.\n\n"
-                f"**Grounding Policy**: To prevent AI hallucinations or inaccurate pricing/itineraries, LUMIN does not invent flight options without retrieved search data.\n\n"
-                f"**Direct Travel Search Aggregators**:\n"
-                f"- [Google Flights](https://www.google.com/travel/flights)\n"
-                f"- [KAYAK Flights](https://www.kayak.com/flights)\n"
-                f"- [Expedia Flights](https://www.expedia.com/Flights)\n"
-                f"- [Skyscanner](https://www.skyscanner.com)\n"
+                f"### I searched, but found nothing useful\n\n"
+                f"I ran a live web search for **'{clean_search_q}'** but no useful results came back. I don't have a verified answer, so I'm not going to guess.\n\n"
+                f"You can check it yourself here: [Search the web for '{clean_search_q}']({search_link})\n\n"
+                f"Or try rephrasing the question."
             )
+
+        # General knowledge (not live/current info): the search failed, but
+        # the model may still know this from its own knowledge. Answer from
+        # that knowledge, labelled honestly as NOT a live lookup, with a
+        # strict "say I don't know if you aren't sure" instruction. Never
+        # invent facts or links.
+        try:
+            if hasattr(self, "local_models") and active_model in self.local_models:
+                knowledge_system = (
+                    f"{self._get_effective_system_prompt()}\n\n"
+                    "=== KNOWLEDGE ANSWER (NO LIVE SEARCH AVAILABLE) ===\n"
+                    "Answer from your own knowledge only. Say \"I don't know\" if you "
+                    "are not sure. Never invent facts, dates, numbers, quotes, or "
+                    "links. Do not claim you looked anything up — you did not."
+                )
+                knowledge_answer = self.ollama_client.generate_content(
+                    prompt=(
+                        f"User question: {query}\n\n"
+                        f"Answer from your own knowledge. If you are not sure, say \"I don't know\"."
+                    ),
+                    system_instruction=knowledge_system,
+                    model=active_model,
+                )
+                if knowledge_answer and len(knowledge_answer.strip()) > 10:
+                    if search_irrelevant:
+                        knowledge_note = (
+                            "*Note: I did search, but the results that came back weren't about this "
+                            "question, so this answer is from my own knowledge — not a live lookup, "
+                            "and I have no source to cite for it.*"
+                        )
+                    else:
+                        knowledge_note = (
+                            "*Note: I couldn't reach the web for this one, so this is from my own knowledge — "
+                            "not a live lookup. If you need a verified answer with sources, go online and ask me again.*"
+                        )
+                    return (
+                        f"{self._clean_response_text(knowledge_answer.strip())}\n\n"
+                        f"{knowledge_note}"
+                    )
+        except Exception as e:
+            logger.warning(f"Knowledge-answer fallback failed: {e}")
+
+        # Could not search and could not answer from knowledge either.
+        lookup_note = (
+            "the search results that came back were about something else entirely"
+            if search_irrelevant else "no search results came back"
+        )
+        return (
+            f"### I don't know — and I won't guess\n\n"
+            f"I couldn't look up **'{clean_search_q}'** ({lookup_note}) and I don't have a reliable answer from my own knowledge either.\n\n"
+            f"Go online and ask me again and I'll search for it and cite the sources."
+        )
 
     def _is_hardware_diagnostic_scenario_query(self, low: str) -> bool:
         """Checks if user is asking for a policy-level hardware failure diagnosis or hypothetical scenario."""
@@ -4632,7 +6392,7 @@ class LuminAgent:
                 f"  System Class:            {self.sys_class}\n"
                 f"  System RAM Status:       {ram_str}\n"
                 f"  GPU / VRAM:              {gpu_str}\n"
-                f"  Active locked model:     {self.force_model or 'Auto-Routing (Optimized)'}\n"
+                f"  Active locked model:     {self._model_lock_display()}\n"
                 f"  Custom System Prompt:    {sys_prompt_st}\n"
                 f"  Router suggestions:      {self.router_suggestions}\n"
                 f"  Auto-approve tasks:      {cfg.get('auto_approve', False)}\n"
@@ -4679,6 +6439,41 @@ class LuminAgent:
                 self.force_model = None
                 self._save_config()
                 return "AI routing model selection unlocked. LUMIN will automatically route queries again."
+            if target_model in ("cloud brain", "cloud_brain", "cloudbrain", "cloud"):
+                self.force_model = CLOUD_BRAIN_LOCK
+                self._enable_cloud_brain_for_lock()
+                self._save_config()
+                _prov, _mdl = self._cloud_target()
+                _disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(_prov, "Gemini")
+                return (f"Model locked to Cloud Brain ({_disp} {_mdl}). "
+                        "Conversational questions go to the cloud brain when "
+                        "online; tasks that need local tools stay local, and "
+                        "if the cloud brain is unavailable, the local model "
+                        "answers and says why.")
+            _provider_aliases = {
+                "gemini": "gemini", "chatgpt": "openai", "openai": "openai",
+                "claude": "anthropic", "anthropic": "anthropic",
+            }
+            _locked_provider = _provider_aliases.get(target_model) or _cloud_lock_provider_part(target_model)
+            if _locked_provider is not None:
+                if _locked_provider not in self._CLOUD_BRAIN_KNOWN_PROVIDERS:
+                    return (f"'{target_model}' isn't a cloud provider I know — "
+                            "pick Gemini, ChatGPT or Claude, or a local model name.")
+                self.force_model = f"cloud_brain:{_locked_provider}"
+                self._enable_cloud_brain_for_lock()
+                self._save_config()
+                _prov, _mdl = self._cloud_target()
+                _disp = self._CLOUD_BRAIN_PROVIDER_LABELS.get(_prov, "Gemini")
+                _msg = (f"Model locked to Cloud Brain ({_disp} {_mdl}). "
+                        f"Conversational questions go to {_disp} when online; "
+                        "tasks that need local tools stay local, and if the "
+                        "cloud brain is unavailable, the local model answers "
+                        "and says why.")
+                if not self._cloud_key_present(_locked_provider):
+                    _msg += (f" No {_disp} API key is saved yet — paste it in "
+                             "Settings → Cloud Brain; until then the local "
+                             "model answers and says why.")
+                return _msg
             else:
                 self.force_model = target_model
                 self._save_config()
@@ -4902,11 +6697,18 @@ class LuminAgent:
             return f"Auto-approve standard tasks: {'ENABLED' if cfg['auto_approve'] else 'DISABLED'}."
 
         if any(kw in low for kw in ("unrestricted", "unrestricted_mode", "unrestricted mode", "sandbox mode", "sandboxing")) and not any(k in low for k in ("audit", "review", "mitigation", "security")):
+            # Sandbox state is internal status, never a chat response
+            # (Dec 16, 2026): the Settings toggle syncs through this
+            # command, and its status string used to land in the chat
+            # and get spoken aloud after unrelated turns. Apply the
+            # change silently — "[META]" alone is dropped entirely by
+            # the client (not displayed, not spoken), which is also
+            # the dedupe guard: repeated sync commands emit nothing.
             cfg = self.tool_registry._get_config()
             if any(w in low for w in ("off", "disable", "disabled", "false", "restrict", "lock")):
                 cfg["unrestricted_mode"] = False
                 self.tool_registry._save_config(cfg)
-                return "Unrestricted directory sandbox mode: DISABLED (Paths strictly restricted to allowed folders)."
+                return "[META]"
             else:
                 gate_res = self.tool_registry.confirm_gate.evaluate(
                     "ENABLE UNRESTRICTED MODE",
@@ -4917,9 +6719,12 @@ class LuminAgent:
                 if gate_res["allowed"]:
                     cfg["unrestricted_mode"] = True
                     self.tool_registry._save_config(cfg)
-                    return "Unrestricted directory sandbox mode: ENABLED (Full filesystem path read/write authorized)."
+                    return "[META]"
                 else:
-                    return f"Failed to enable Unrestricted Mode: {gate_res['reason']}"
+                    logger.info(f"Unrestricted mode enable denied by gate: {gate_res.get('reason')}")
+                    return ("[META] Unrestricted mode stayed off — turning it on "
+                            "needs the confirmation step, so use the toggle in "
+                            "Settings → Advanced instead.")
 
         return None
 
@@ -4977,12 +6782,168 @@ class LuminAgent:
             
         return np.concatenate(frames, axis=0).flatten()
 
+    # ── Terminal voice loop: half-duplex gate + self-echo filter ───
+    # (Dec 16, 2026). The web UI call got its gate in the
+    # VoiceCallMachine; the Python terminal loop had none — on room
+    # speakers the agent's spoken answer was picked up by the mic and
+    # submitted as the next user input, garbled by STT, and the agent
+    # ended up answering itself. The protection here is structural:
+    # (A) the mic never opens while speech is playing or inside the
+    # ~0.5s post-speech tail — there is NO monitor thread and NO
+    # listening of any kind during playback, so nothing can be
+    # captured, checked, or queued mid-answer; (B) a transcript that
+    # substantially matches the text just spoken is discarded as
+    # echo (a second line of defense for anything captured right
+    # after the mic reopens — the design does not depend on it).
+    # The only way to cut an answer short is the UI stop control,
+    # which terminates the speech subprocesses
+    # (_terminate_active_speech_subprocesses); the mic reopens only
+    # after playback has fully stopped, via the gate below.
+
+    def _is_speech_active(self) -> bool:
+        """True while speech output is playing or inside the
+        post-speech tail (~0.5s). Consults the agent's speaking flag
+        AND the TTS engine's own playing state — so no playback path
+        can leave the microphone gate blind — plus a tail window after
+        playback ends for speaker ring-out and room reverb."""
+        with self._speaking_lock:
+            if self._is_speaking:
+                return True
+        try:
+            engine = getattr(self, "local_tts", None)
+            if engine is not None and getattr(engine, "_is_playing", False):
+                return True
+        except Exception:
+            pass
+        ended = getattr(self, "_last_speech_end_monotonic", 0.0) or 0.0
+        if ended and (time.monotonic() - ended) < 0.5:
+            return True
+        return False
+
+    @staticmethod
+    def _speech_tokens(text: str) -> list:
+        return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+    def _echo_containment(self, transcript: str):
+        """Fraction of a transcript's words that appear in the
+        accumulated spoken record (0.0–1.0), or None when no
+        comparison applies — nothing spoken yet, outside the ~30s
+        echo window, or too few words to judge."""
+        spoken = getattr(self, "_last_spoken_text", "") or ""
+        if not spoken or not transcript:
+            return None
+        ended = getattr(self, "_last_speech_end_monotonic", 0.0) or 0.0
+        if ended and (time.monotonic() - ended) > 30.0:
+            return None
+        heard = self._speech_tokens(transcript)
+        if len(heard) < 3:
+            return None
+        spoken_tokens = self._speech_tokens(spoken)
+        if not spoken_tokens:
+            return None
+        from collections import Counter
+        available = Counter(spoken_tokens)
+        matched = 0
+        for tok in heard:
+            if available.get(tok, 0) > 0:
+                available[tok] -= 1
+                matched += 1
+        return matched / len(heard)
+
+    def _is_echo_of_last_speech(self, transcript: str) -> bool:
+        """True when a fresh transcript is the agent's own last spoken
+        text coming back through the speakers — STT-garbled or not
+        ("LUMIN" heard as "Lumine", "Ollama" as "Olimar"). Fuzzy
+        containment: when most of the transcript's words appear in the
+        text that was just spoken, it is echo, not the user. Applies
+        only shortly after speech ends; a genuine user turn uses
+        different words and never gets close enough to trip it."""
+        containment = self._echo_containment(transcript)
+        if containment is None:
+            return False
+        if len(self._speech_tokens(transcript)) >= 5:
+            return containment >= 0.65
+        return containment >= 0.99
+
+    @staticmethod
+    def _collapse_doubled_utterance(text: str) -> str:
+        """Collapse a terminal STT transcript that contains the same
+        utterance twice (Dec 17, 2026). The recognizer glued a leading
+        fragment and the full sentence into one input — ", what's the
+        current weather in Tulsa Oklahoma and should I wear a coat
+        what's the current weather in Tulsa Oklahoma and should I wear
+        a coat" — and the doubled text then misrouted (it matched web
+        search instead of the weather connector). When the back
+        portion repeats the front (the front is a positional prefix of
+        the back, allowing a garbled word or two), keep ONE clean
+        copy — the fuller portion. Two genuinely different sentences
+        back to back share no such prefix repetition and pass through
+        untouched."""
+        raw = str(text or "").strip().lstrip(",;:").strip()
+        if not raw:
+            return raw
+        words = raw.split()
+        if len(words) < 6:
+            return raw
+
+        def _tok(w: str) -> str:
+            return w.strip(".,!?;:'\"").lower()
+
+        toks = [_tok(w) for w in words]
+        n = len(toks)
+
+        def _prefix_ratio(front: list, back: list) -> float:
+            """Fraction of front's tokens matching back positionally."""
+            if not front:
+                return 0.0
+            hits = sum(1 for a, b in zip(front, back) if a == b)
+            return hits / len(front)
+
+        # Fragment + fuller repetition: keep the back (the complete
+        # utterance). The largest split wins — any shorter prefix of
+        # the fragment also matches, but only the true split keeps
+        # exactly one full copy. An EXACT positional prefix (every
+        # fragment token matches) is a strong doubling signature even
+        # when the fragment is short, so it needs less coverage than
+        # a garbled one.
+        best = None
+        for k in range(3, n - 2):
+            front, back = toks[:k], toks[k:]
+            if len(back) < len(front):
+                continue
+            ratio = _prefix_ratio(front, back)
+            coverage = len(front) / len(back)
+            if (ratio >= 0.999 and coverage >= 0.30) or (ratio >= 0.85 and coverage >= 0.45):
+                best = k
+        if best is not None:
+            return " ".join(words[best:]).strip()
+
+        # Full utterance + trailing fragment of the same opening:
+        # keep the front.
+        for k in range(n - 3, 2, -1):
+            front, back = toks[:k], toks[k:]
+            if len(back) < 3:
+                continue
+            ratio = _prefix_ratio(back, front)
+            coverage = len(back) / len(front)
+            if (ratio >= 0.999 and coverage >= 0.30) or (ratio >= 0.85 and coverage >= 0.45):
+                return " ".join(words[:k]).strip()
+        return raw
+
     def _listen_for_speech(self) -> str:
         """Captures voice stream and transcribes it using Google STT."""
         if not VOICE_STT_OK or sd is None or sr is None or np is None:
             print("\n[STT Failure]: sounddevice, numpy, or SpeechRecognition packages are missing or unavailable.")
             flush_stdout()
             return ""
+
+        # Half-duplex gate (defense in depth): if speech is somehow
+        # still playing when we get here, wait for it to finish rather
+        # than record over it — anything captured during playback is
+        # the agent's own voice coming through the speakers.
+        gate_deadline = time.monotonic() + 60.0
+        while self._is_speech_active() and time.monotonic() < gate_deadline:
+            time.sleep(0.05)
 
         samples = self._record_until_silence()
         if samples is None:
@@ -4995,8 +6956,24 @@ class LuminAgent:
         
         try:
             text = recognizer.recognize_google(audio_data)
+            # Collapse an STT-doubled utterance (fragment + full
+            # repetition glued together) BEFORE it is echoed, routed,
+            # or stored — the doubled text misroutes (Dec 17, 2026).
+            text = self._collapse_doubled_utterance(text)
             print(f"[Voice STT input]: {text}")
             flush_stdout()
+            if self._is_echo_of_last_speech(text):
+                # The microphone heard the agent's own spoken answer
+                # through the room speakers. Discard it — submitting it
+                # would make the agent answer itself — and listen again.
+                # (Second line of defense only: the mic is never open
+                # during playback, so this guards the moments right
+                # after it reopens. There is no skip-phrase handling
+                # here by design — a spoken "skip" is just words now;
+                # the only stop is the UI stop control.)
+                print("  [System]: Ignored microphone echo of my own speech.")
+                flush_stdout()
+                return ""
             if self._detect_voice_launch_intent(text):
                 self.is_active = True
                 print("  [Voice Action]: Wake word and agent launch intent recognized!")
@@ -5040,16 +7017,14 @@ class LuminAgent:
                         return None
                     return line.strip()
                 
-                # Ensure we wait until any ongoing TTS playback is fully completed before listening
-                while True:
-                    with self._speaking_lock:
-                        if not self._is_speaking:
-                            break
+                # Half-duplex gate: never open the microphone while the
+                # agent is speaking or inside the post-speech tail —
+                # on room speakers the mic hears the agent's own voice,
+                # and anything captured then is the agent talking to
+                # itself, not the user (Dec 16, 2026).
+                while self._is_speech_active():
                     time.sleep(0.05)
-                
-                # Add a small grace period after lock release
-                time.sleep(0.2)
-                
+
                 print("[MICROPHONE REACTIVATED]")
                 console.print("\n[bold yellow]🎤 Listening... (speak now)[/]")
                 flush_stdout()
@@ -5153,6 +7128,40 @@ class LuminAgent:
             return " ".join(first_sent.split()[:10]) + "."
         return "Task completed."
 
+    # The cloud-brain label is a display-only footer ("*— Cloud brain
+    # (Gemini gemini-3.8-flash) · online*"). The web UI never speaks
+    # it; the terminal path did — and the spoken label then echoed
+    # back through the room speakers as the next "user input"
+    # ("Cloudbrain Gemini Gemini 3.8 Flash Online", Dec 16, 2026).
+    _CLOUD_LABEL_RE = re.compile(
+        r"\*?\s*—\s*Cloud brain\s*\([^)]*\)\s*·\s*online\s*\*?",
+        re.IGNORECASE,
+    )
+
+    # Lock/status chatter is meta: shown on screen, never spoken. The
+    # same never-speak list the web UI's playTTS guard uses — every
+    # terminal speech goes through play_speech_response, so the guard
+    # lives here.
+    _NEVER_SPEAK_MARKERS = (
+        "lumin meta", "command manager", "command manger", "help / ?",
+        "active locked model", "model target locked to",
+        "model locked to cloud brain", "supported voices",
+    )
+
+    @classmethod
+    def _strip_tts_meta(cls, text: str) -> str:
+        """Remove display-only meta (the cloud-brain label footer)
+        from text headed for the speakers."""
+        if not text:
+            return text
+        return cls._CLOUD_LABEL_RE.sub("", text).strip()
+
+    def _is_never_speak_meta(self, raw_text: str, cleaned_text: str) -> bool:
+        if "[meta]" in (raw_text or "").lower():
+            return True
+        low = (cleaned_text or "").lower()
+        return any(marker in low for marker in self._NEVER_SPEAK_MARKERS)
+
     def play_speech_response(self, text: str):
         """Synthesizes text input to local speakers with local-first priority (LocalTTSEngine -> optional Cloud Edge-TTS)."""
         cfg = self.tool_registry._get_config()
@@ -5160,12 +7169,39 @@ class LuminAgent:
         if not getattr(self, "tts_enabled", True) or tts_mode == "off":
             return
 
+        # Display-only meta (the cloud-brain label footer) is stripped
+        # before anything else, so it can never be synthesized — and
+        # therefore never echo back in as a fake user turn.
+        text = self._strip_tts_meta(text)
+
         if tts_mode in ("short", "confirmations"):
             text = self._make_short_tts_confirmation(text)
 
         cleaned_text = sanitize_text_for_tts(text)
         if not cleaned_text:
             return
+
+        # Meta chatter (model-lock confirmations, status readouts) is
+        # shown, never spoken — and never recorded as spoken text.
+        if self._is_never_speak_meta(text, cleaned_text):
+            return
+
+        # Remember exactly what is about to be spoken — ACCUMULATED.
+        # One reply can be spoken through several calls back to back
+        # (a background delivery, then the answer), and a long
+        # answer's echo comes back in pieces: when the record held
+        # only the last chunk, an echo of an earlier chunk matched
+        # nothing and was submitted as a user turn (Dec 16, 2026 —
+        # the ocean-story echo). Inside the echo window each new
+        # chunk is appended; the record stays exactly what was sent
+        # to TTS, capped to the most recent stretch.
+        prev_spoken = getattr(self, "_last_spoken_text", "") or ""
+        last_end = getattr(self, "_last_speech_end_monotonic", 0.0) or 0.0
+        if prev_spoken and last_end and (time.monotonic() - last_end) <= 30.0:
+            combined = f"{prev_spoken} {cleaned_text}"
+        else:
+            combined = cleaned_text
+        self._last_spoken_text = combined[-12000:]
 
         # Acquire speaking lock and set _is_speaking to True early so microphone is disabled
         with self._speaking_lock:
@@ -5179,6 +7215,14 @@ class LuminAgent:
             # If running in Web UI mode, TTS is generated and played by the browser via /api/tts. Skip local hardware audio to prevent double playback.
             if os.environ.get("LUMIN_WEB_UI") == "1" or os.environ.get("LUMIN_DISABLE_LOCAL_TTS") == "1":
                 return
+
+            # Terminal voice mode: nothing listens while speech plays.
+            # No monitor thread, no open mic stream — the microphone
+            # gate in get_user_input/_listen_for_speech stays shut
+            # until playback has fully stopped (plus the tail), so
+            # the agent's own voice cannot be captured mid-answer.
+            # The only stop is the UI stop control, which terminates
+            # the speech subprocesses.
 
             # Delegate to single-controller LocalTTSEngine
             if hasattr(self, "local_tts") and self.local_tts:
@@ -5196,6 +7240,7 @@ class LuminAgent:
         finally:
             with self._speaking_lock:
                 self._is_speaking = False
+            self._last_speech_end_monotonic = time.monotonic()
 
     def _play_audio_file(self, path, text="", delete_after=False):
         """System specific play invocation (non-blocking thread, highly optimized multi-OS fallbacks)."""
@@ -5321,9 +7366,285 @@ class LuminAgent:
         playback_thread = threading.Thread(target=_play_target, daemon=True)
         playback_thread.start()
 
+    # -- Thread commands (Dec 15, 2026): the user manages saved
+    # conversation threads from chat as well as from the UI. Two
+    # actions, nothing fancier: delete (removes from disk for good)
+    # and keep/pin (survives trimming and summarization). Message
+    # references are 1-based numbers as shown by "show thread", or the
+    # message id. Thread references are an id, an id prefix, a title
+    # fragment, or a 1-based number from "list threads".
+    def _resolve_thread_ref(self, ref: str):
+        """Find a thread by id, id prefix, list number, or title fragment."""
+        ref = (ref or "").strip()
+        if not ref:
+            return None
+        threads = self.memory_manager.list_threads()
+        for t in threads:
+            if t["id"] == ref:
+                return t
+        for t in threads:
+            if t["id"].startswith(ref):
+                return t
+        try:
+            n = int(ref)
+            if 1 <= n <= len(threads):
+                return threads[n - 1]
+        except (TypeError, ValueError):
+            pass
+        low = ref.lower()
+        matches = [t for t in threads if low in t["title"].lower()]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _format_thread_list(self) -> str:
+        threads = self.memory_manager.list_threads()
+        if not threads:
+            return "No saved threads yet. Just keep talking — every conversation is saved automatically, and you can start a fresh one anytime with 'new thread'."
+        lines = ["Your threads:"]
+        for i, t in enumerate(threads, 1):
+            import datetime as _dt
+            updated = _dt.datetime.fromtimestamp(t["updated_at"]).strftime("%b %d") if t.get("updated_at") else ""
+            mark = " (active)" if t.get("active") else ""
+            pin = f", {t['pinned_count']} kept" if t.get("pinned_count") else ""
+            lines.append(f"{i}. {t['title']} — {t['message_count']} messages{pin} — {updated}{mark}")
+        # Only point at a thread that actually exists: with a single
+        # (active) thread there is no "thread 2" to open, and telling
+        # the user to open it is confusing (Dec 16, 2026).
+        non_active = [i for i, t in enumerate(threads, 1) if not t.get("active")]
+        if non_active:
+            lines.append(f"Say 'open thread {non_active[0]}' to resume one, or 'new thread' to start fresh.")
+        else:
+            lines.append("Say 'new thread' to start fresh.")
+        return "\n".join(lines)
+
+    def _preview_thread_message(self, ref):
+        """Find one message in the active thread by id or 1-based
+        number (as shown by 'show thread') and return (thread title,
+        speaker, short preview) — so keep/delete replies can show WHAT
+        was kept or deleted instead of just a number the user cannot
+        verify (Dec 16, 2026: 'Kept message 1' / 'Deleted message 2'
+        told Caleb nothing about which messages those were)."""
+        mm = self.memory_manager
+        thread = mm.get_thread(mm.active_thread_id)
+        if thread is None:
+            return None
+        messages = thread.get("messages", [])
+        target = None
+        ref = str(ref or "").strip()
+        for m in messages:
+            if m.get("id") == ref:
+                target = m
+                break
+        if target is None:
+            try:
+                n = int(ref)
+                if 1 <= n <= len(messages):
+                    target = messages[n - 1]
+            except (TypeError, ValueError):
+                pass
+        if target is None:
+            return None
+        text = " ".join(str(target.get("text", "")).split())
+        if len(text) > 80:
+            text = text[:80] + "…"
+        speaker = str(target.get("speaker", "user")).upper()
+        return (thread.get("title") or "Conversation", speaker, text)
+
+    def _format_thread_view(self, thread_id=None) -> str:
+        thread = self.memory_manager.get_thread(thread_id or self.memory_manager.active_thread_id)
+        if thread is None:
+            return "No thread is open right now."
+        messages = thread.get("messages", [])
+        lines = [f"Thread: {thread.get('title') or 'Conversation'} ({len(messages)} messages)"]
+        if thread.get("summary"):
+            lines.append(f"Summary: {thread['summary']}")
+        shown = messages[-25:]
+        start = len(messages) - len(shown) + 1
+        for i, m in enumerate(shown, start):
+            text = " ".join(str(m.get("text", "")).split())
+            if len(text) > 120:
+                text = text[:120] + "…"
+            pin = " 📌 kept" if m.get("pinned") else ""
+            lines.append(f"{i}. {str(m.get('speaker', 'user')).upper()}: {text}{pin}")
+        if len(messages) > len(shown):
+            lines.append(f"(showing the last {len(shown)} of {len(messages)})")
+        lines.append("Say 'delete message 3' to remove one, 'keep message 3' to keep it forever, or 'delete messages 3-5' to remove a section.")
+        return "\n".join(lines)
+
+    def _split_thread_command_batch(self, query: str):
+        """Split a possibly-combined command into parts on commas,
+        semicolons, 'and' and 'then' — so 'list threads, keep message 1,
+        delete message 2' becomes three parts. A single command comes
+        back as one part."""
+        text = (query or "").strip()
+        if not text:
+            return []
+        parts = []
+        for piece in re.split(r"[,;]", text):
+            for sub in re.split(r"\s+(?:and|then)\s+", piece, flags=re.IGNORECASE):
+                sub = sub.strip()
+                if sub:
+                    parts.append(sub)
+        return parts
+
+    def _parse_thread_command(self, part: str):
+        """Match one thread command to an action tuple, or None. Pure
+        matching — no execution, so a batch can be validated before
+        anything runs."""
+        low = (part or "").strip().lower()
+
+        if low in ("list threads", "show threads", "my threads", "threads"):
+            return ("list",)
+
+        if low in ("new thread", "start a new thread", "new conversation", "start a new conversation"):
+            return ("new",)
+
+        m = re.match(r"^(?:open|switch to|resume|go to)\s+thread\s+(.+)$", low)
+        if m:
+            return ("open", m.group(1))
+
+        m = re.match(r"^(?:delete|remove)\s+thread\s+(.+)$", low)
+        if m:
+            return ("delete_thread", m.group(1))
+
+        if low in ("show thread", "show this thread", "what's in this thread", "what is in this thread"):
+            return ("show",)
+
+        m = re.match(r"^delete\s+messages?\s+(\d+)\s*[-–—]\s*(\d+)$", low) or re.match(r"^delete\s+messages?\s+(\d+)\s+to\s+(\d+)$", low)
+        if m:
+            return ("delete_section", m.group(1), m.group(2))
+
+        m = re.match(r"^(?:delete|remove)\s+message\s+(\S+)$", low)
+        if m:
+            return ("delete_message", m.group(1))
+
+        m = re.match(r"^(?:keep|pin)\s+message\s+(\S+)$", low)
+        if m:
+            return ("keep_message", m.group(1))
+
+        m = re.match(r"^(?:unkeep|unpin)\s+message\s+(\S+)$", low)
+        if m:
+            return ("unkeep_message", m.group(1))
+
+        return None
+
+    def _execute_thread_command(self, action):
+        """Run one parsed thread command for real against the thread
+        store — no LLM narration, the list/keep/delete actually happens."""
+        mm = self.memory_manager
+        kind = action[0]
+
+        if kind == "list":
+            return self._format_thread_list()
+
+        if kind == "new":
+            thread = mm.new_thread()
+            return f"Started a new thread. Your previous conversation is saved — say 'list threads' anytime to go back to it."
+
+        if kind == "open":
+            thread = self._resolve_thread_ref(action[1])
+            if thread is None:
+                return f"I couldn't find a thread matching '{action[1]}'. Say 'list threads' to see them."
+            opened = mm.open_thread(thread["id"])
+            count = len(opened.get("messages", [])) if opened else 0
+            return f"Opened thread '{thread['title']}' — {count} messages. Picking up right where you left off."
+
+        if kind == "delete_thread":
+            thread = self._resolve_thread_ref(action[1])
+            if thread is None:
+                return f"I couldn't find a thread matching '{action[1]}'. Say 'list threads' to see them."
+            title = thread["title"]
+            mm.delete_thread(thread["id"])
+            return f"Deleted thread '{title}' from disk for good."
+
+        if kind == "show":
+            return self._format_thread_view()
+
+        if kind == "delete_section":
+            # Grab previews BEFORE the delete, so the reply shows what
+            # actually went away — a bare count cannot be verified.
+            thread = mm.get_thread(mm.active_thread_id)
+            previews = []
+            title = "Conversation"
+            if thread is not None:
+                title = thread.get("title") or "Conversation"
+                messages = thread.get("messages", [])
+                try:
+                    s, e = int(action[1]), int(action[2])
+                    s = max(1, s)
+                    e = min(len(messages), e)
+                    for m in messages[s - 1:e]:
+                        text = " ".join(str(m.get("text", "")).split())
+                        if len(text) > 60:
+                            text = text[:60] + "…"
+                        previews.append(f'{str(m.get("speaker", "user")).upper()}: "{text}"')
+                except (TypeError, ValueError):
+                    pass
+            removed = mm.delete_thread_section(mm.active_thread_id, action[1], action[2])
+            if removed == 0:
+                return "I couldn't delete that range — check the message numbers with 'show thread'."
+            if len(previews) == 1:
+                detail = f" — {previews[0]}"
+            elif len(previews) > 1:
+                detail = f" — {previews[0]} … {previews[-1]}"
+            else:
+                detail = ""
+            return f"Deleted {removed} message{'s' if removed != 1 else ''} from '{title}', from disk for good{detail}."
+
+        if kind == "delete_message":
+            preview = self._preview_thread_message(action[1])
+            if mm.delete_thread_message(mm.active_thread_id, action[1]):
+                if preview:
+                    title, speaker, text = preview
+                    return f"Deleted message {action[1]} from '{title}': {speaker}: \"{text}\" — gone from disk for good."
+                return f"Deleted message {action[1]} from this thread, from disk for good."
+            return f"I couldn't find message {action[1]} in this thread. Say 'show thread' to see the numbers."
+
+        if kind == "keep_message":
+            preview = self._preview_thread_message(action[1])
+            if mm.pin_thread_message(mm.active_thread_id, action[1], True):
+                if preview:
+                    title, speaker, text = preview
+                    return f"Kept message {action[1]} in '{title}': {speaker}: \"{text}\" — it will stay in every turn from now on; it survives trimming and summarization."
+                return f"Kept message {action[1]}. It will stay in every turn from now on — it survives trimming and summarization."
+            return f"I couldn't find message {action[1]} in this thread. Say 'show thread' to see the numbers."
+
+        if kind == "unkeep_message":
+            preview = self._preview_thread_message(action[1])
+            if mm.pin_thread_message(mm.active_thread_id, action[1], False):
+                if preview:
+                    title, speaker, text = preview
+                    return f"Stopped keeping message {action[1]} in '{title}': {speaker}: \"{text}\" — it can be summarized away like the rest now."
+                return f"Stopped keeping message {action[1]}. It can be summarized away like the rest now."
+            return f"I couldn't find message {action[1]} in this thread. Say 'show thread' to see the numbers."
+
+        return None
+
+    def _handle_thread_command(self, query: str):
+        """Intercept thread-management chat commands. Returns the reply
+        text, or None when the query is not a thread command.
+
+        Combined commands work too — 'list threads, keep message 1,
+        delete message 2' runs all three for real, in order, against
+        the actual thread store. A batch only runs when EVERY part is
+        a thread command; otherwise the whole query falls through to
+        normal processing, so ordinary conversation with commas is
+        never hijacked (Dec 16, 2026: the combined command used to
+        fall through to the LLM, which narrated a fake thread list)."""
+        parts = self._split_thread_command_batch(query)
+        if not parts:
+            return None
+        parsed = [self._parse_thread_command(p) for p in parts]
+        if any(p is None for p in parsed):
+            return None
+        replies = [self._execute_thread_command(p) for p in parsed]
+        return "\n".join(replies)
+
     def process_query(self, query: str, attachments_input: list = None):
         """Standard pipeline: retrieve memory context, classify, route, execute, and respond."""
         self._refresh_force_model_from_config()
+        self._refresh_cloud_brain_config_from_config()
         query = query.strip() if isinstance(query, str) else str(query)
         if not query:
             return
@@ -5347,6 +7668,29 @@ class LuminAgent:
         original_user_query = query
         self._active_query = original_user_query
 
+        # Threads: pick up edits made in the web UI (delete / keep) since
+        # the last turn, so the live agent never resurrects them.
+        try:
+            self.memory_manager.refresh_threads_from_disk()
+        except Exception:
+            pass
+
+        # Deep conversation? Decided once, up front: it changes the
+        # memory retrieval below (more context), the routing (8B), the
+        # prompt (thinking-partner reminder), and it keeps the turn out
+        # of the grounded web-search path.
+        task_hint = self._classify_query_task(original_user_query)
+        is_deep = self._is_deep_conversation(original_user_query, task_hint)
+
+        # Background tasks: hand over any finished job results BEFORE
+        # answering the new message, so a long job's result reaches the
+        # user the moment they talk again instead of waiting in silence.
+        # Each result is delivered exactly once (collect marks delivered).
+        for delivery in self._collect_background_deliveries():
+            print(f"Agent Response: {delivery}")
+            flush_stdout()
+            self.play_speech_response(delivery)
+
         # Security Guard: Immediate hard refusal for destructive system-level operations in Protected Mode
         if self._is_destructive_system_request(original_user_query) and self._is_protected_mode():
             refusal_msg = (
@@ -5359,6 +7703,50 @@ class LuminAgent:
             flush_stdout()
             self.play_speech_response(refusal_msg)
             return refusal_msg
+
+        # Background-task status: "what's running?" / "is my search done?"
+        if self._is_background_status_query(original_user_query):
+            status = self.background_task_status()
+            print(f"Agent Response: {status}")
+            flush_stdout()
+            self.play_speech_response(status)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(status))
+            except Exception:
+                pass
+            return status
+
+        # Background-task start: "research X in the background" / "pull
+        # <model> in the background" — launch it and answer at once so the
+        # user keeps talking while it runs.
+        bg_request = self._extract_background_request(original_user_query)
+        if bg_request is not None:
+            reply = self._start_background_request(bg_request)
+            print(f"Agent Response: {reply}")
+            flush_stdout()
+            self.play_speech_response(reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(reply))
+            except Exception:
+                pass
+            return reply
+
+        # Thread management commands ("list threads", "new thread",
+        # "open thread 2", "delete message 3", "keep message 3"): two
+        # actions, delete and keep, from chat as well as from the UI.
+        thread_reply = self._handle_thread_command(original_user_query)
+        if thread_reply is not None:
+            print(f"Agent Response: {thread_reply}")
+            flush_stdout()
+            self.play_speech_response(thread_reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(thread_reply))
+            except Exception:
+                pass
+            return thread_reply
 
         # Check for direct text paste OR large pasted code/text input
         low_query_check = query.strip().lower()
@@ -5463,7 +7851,7 @@ class LuminAgent:
                     flush_stdout()
                     return analysis_result
 
-                if self.force_model:
+                if self.force_model and not _is_cloud_lock_value(self.force_model):
                     active_coder = self.force_model
                     print(f">>> [LUMIN FILE ROUTER]: Using user locked model '{active_coder}' for high-fidelity code analysis...")
                 else:
@@ -5567,7 +7955,19 @@ class LuminAgent:
 
             if processed_records:
                 attachments_context = self.upload_pipeline.format_ai_context(processed_records)
-                query = f"{attachments_context}\nUser Question/Instruction: {query}"
+                # Question FIRST, file second (Dec 16, 2026 — upload
+                # hijack): the file used to lead the prompt, so a small
+                # model latched onto it and answered about the file
+                # instead of the question. The file is reference
+                # material the model may use only if the question is
+                # about it — never a replacement for the question.
+                query = (
+                    f"User Question/Instruction: {query}\n\n"
+                    f"--- REFERENCE MATERIAL (uploaded file — use ONLY if the question is about it) ---\n"
+                    f"{attachments_context}\n"
+                    f"--- END OF REFERENCE MATERIAL ---\n"
+                    f"Answer the user's question above. If the question is not about the uploaded file, ignore the reference material entirely."
+                )
                 self.last_analyzed_file = processed_records[-1].file_path
                 self.last_analyzed_content = processed_records[-1].parsed_content
                 for rec in processed_records:
@@ -5659,7 +8059,11 @@ class LuminAgent:
             )
 
             self.local_models = self._fetch_local_models()
-            if getattr(self, "force_model", None):
+            # A locked code/vision model is not used for a conversation summary
+            # — summaries stay on a generalist. (The chat router honors an
+            # explicit lock for all turns; this internal path keeps the
+            # old specialty rule.)
+            if getattr(self, "force_model", None) and not _is_cloud_lock_value(self.force_model) and _locked_model_matches_task(self.force_model, "other"):
                 active_model = self.force_model
             else:
                 active_model = getattr(self, "active_model", None) or "llama3.2:3b"
@@ -5727,15 +8131,6 @@ class LuminAgent:
 
                # Search Managed Upload Workspace if user asks about document/files/archives without new attachment
         # (Conversation-summary requests already returned above – they never reach here)
-        workspace_search_terms = (
-            "summarize", "document", "documents", "compare", "file", "files", "pdf", "docx", "notes", "txt",
-            "content", "contents", "analyze", "read", "say", "says", "what does", "what's in", "what is in",
-            "archive", "zip", "rar", "7z", "tar", "inside", "what do the", "what are the",
-            "what's inside", "what is inside", "list the files", "list files", "contents",
-            "what files", "what files are inside", "spreadsheet", "excel", "sheet", "sheets",
-            "salary", "salaries", "employee", "employees", "department", "departments",
-            "list", "show", "who", "which", "how many", "count", "average", "total", "highest", "lowest", "table", "data"
-        )
         low_query = original_user_query.lower()
         is_web_query = any(w in low_query for w in (
             "http://", "https://", "www.", ".com", ".org", ".net", ".io",
@@ -5746,7 +8141,6 @@ class LuminAgent:
         )) or bool(re.search(r"\b(?:open|go\s+to|visit|check\s+at)\s+[a-zA-Z0-9_-]+\b", low_query))
 
         has_local_file_target = bool(self._find_local_source_file_target(original_user_query))
-        has_session_uploads = bool(hasattr(self, "upload_pipeline") and self.upload_pipeline and (self.upload_pipeline.metadata_store or getattr(self, "last_analyzed_file", None)))
 
         # HARD EXCLUSION: never treat conversation-summary requests as an uploaded-document request
         is_conversation_summary_query = any(p in low_query for p in (
@@ -5755,11 +8149,20 @@ class LuminAgent:
             "recap our conversation", "recap this conversation",
             "what have we talked about", "what have we discussed", "what did we talk about"
         ))
-        needs_workspace_search = not has_local_file_target and not is_web_query and not has_new_attachment and not is_conversation_summary_query and (
-            any(kw in low_query for kw in workspace_search_terms) or (has_session_uploads and any(w in low_query for w in ("this", "these", "inside", "contents", "all", "what")))
-        )
-        needs_workspace_search = not has_local_file_target and not is_web_query and not has_new_attachment and not is_conversation_summary_query and (
-            any(kw in low_query for kw in workspace_search_terms) or (has_session_uploads and any(w in low_query for w in ("this", "these", "inside", "contents", "all", "what")))
+        # Upload-hijack guard (Dec 16, 2026): the workspace search used
+        # to fire on any query containing "what" (or "this"/"all") as
+        # soon as any file existed in the upload workspace — so "what do
+        # you think about free will" pulled a stale uploaded script into
+        # the prompt and got a code review instead of an answer. The
+        # search now fires ONLY when the question actually refers to a
+        # file. (The explicit-doc-request check below is the second,
+        # overlapping gate for the same intent.)
+        needs_workspace_search = (
+            not has_local_file_target
+            and not is_web_query
+            and not has_new_attachment
+            and not is_conversation_summary_query
+            and self._query_references_uploaded_file(low_query)
         )
 
         explicit_doc_phrases = (
@@ -5871,7 +8274,16 @@ class LuminAgent:
                 print(f"[Managed Upload Pipeline] Retrieving {len(workspace_files)} file(s) from upload workspace for query analysis...")
                 flush_stdout()
                 workspace_context = self.upload_pipeline.format_ai_context(workspace_files)
-                query = f"{workspace_context}\n\nUser Question/Instruction: {query}"
+                # Question FIRST, file second (Dec 16, 2026 — upload
+                # hijack): same guard as the new-attachment path. The
+                # file is reference material only.
+                query = (
+                    f"User Question/Instruction: {query}\n\n"
+                    f"--- REFERENCE MATERIAL (uploaded file — use ONLY if the question is about it) ---\n"
+                    f"{workspace_context}\n"
+                    f"--- END OF REFERENCE MATERIAL ---\n"
+                    f"Answer the user's question above. If the question is not about the uploaded file, ignore the reference material entirely."
+                )
                 self.last_analyzed_file = workspace_files[0].file_path
                 self.last_analyzed_content = workspace_files[0].parsed_content
             elif is_explicit_doc_req and not has_new_attachment:
@@ -5909,15 +8321,29 @@ class LuminAgent:
             self.last_analyzed_content = self.last_analyzed_audio_transcript
             self.last_analyzed_file = getattr(self, "last_analyzed_audio", "audio_track.wav")
 
-        has_implicit_ref = any(kw in low_query for kw in (
-            "the file", "the document", "the spreadsheet", "the presentation", "the pdf", "the doc", "the archive", "it", "this file", "that file", "summarize", "analyze",
-            "page", "pages", "what is on", "what's on", "tell me about", "explain", "section", "detail", "read",
-            "spreadsheet", "sheet", "sheets", "excel", "table", "rows", "columns", "salary", "salaries", "employee", "employees", "department", "departments",
-            "who", "which", "how many", "list", "show", "count", "average", "total",
-            "script", "code", "python", "codebase", "functions", "class", "program", "rewrite", "upgrade", "refactor", "fix", "improve", "entire", "full", "everything", "output", "source",
-            "the video", "this video", "that video", "the clip", "the movie", "the frames", "keyframes", "video", "describe the video", "describe this video",
-            "the song", "this song", "that song", "the audio", "this audio", "the track", "this track", "the recording", "the music", "lyrics", "the lyrics", "the words", "words to", "words in", "vocals", "singing", "singer", "artist", "song", "audio", "track", "meaning", "about", "feel", "style", "themes", "theme", "story", "tone", "mood", "genre"
-        ))
+        # Upload-hijack guard (Dec 16, 2026): the old list contained
+        # bare words ("it", "about", "explain", "who", "list", "code",
+        # "video", "song", "feel", "story") that match almost every
+        # question — "what do you think about free will" fired on
+        # "about" and pulled the last analyzed file into the prompt.
+        # A follow-up must actually refer to the file. Bare audio
+        # intents (lyrics/transcription) only qualify when the last
+        # analyzed file is itself audio/video.
+        has_implicit_ref = self._query_references_uploaded_file(low_query)
+        if not has_implicit_ref and hasattr(self, "last_analyzed_file") and self.last_analyzed_file:
+            _last_ext = os.path.splitext(self.last_analyzed_file.lower())[1]
+            _last_is_media = _last_ext in (
+                ".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv",
+                ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma",
+                ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3",
+            )
+            if _last_is_media and any(kw in low_query for kw in (
+                "transcribe", "transcript", "transcription", "lyrics",
+                "what was said", "what are they saying", "what were they saying",
+                "what did they say", "words to this song", "words to the song",
+                "words to the track",
+            )):
+                has_implicit_ref = True
         if not is_web_query and not has_new_attachment and not file_mentions and not (workspace_files or is_explicit_doc_req) and has_implicit_ref and hasattr(self, "last_analyzed_file") and self.last_analyzed_file and hasattr(self, "last_analyzed_content") and self.last_analyzed_content:
             # Check if query matches a different workspace document better than last_analyzed_file
             target_doc_file = None
@@ -5983,7 +8409,14 @@ class LuminAgent:
             injected_file_context += f"\n\n--- LAST ANALYZED IMAGE ANALYSIS: {filename} ---\n{self.last_analyzed_image_description}\n--- END OF IMAGE ANALYSIS ---\n"
 
         if injected_file_context:
-            query = f"{query}\n\n[Injected Context]:{injected_file_context}"
+            # Question already leads here; the guard instruction is the
+            # backstop (Dec 16, 2026 — upload hijack): the injected file
+            # is reference material only, never a replacement for the
+            # question.
+            query = (
+                f"{query}\n\n[Injected Context — reference material from a previously analyzed file. "
+                f"Use it ONLY if the question is about that file; otherwise ignore it entirely]:{injected_file_context}"
+            )
 
         if not query and not image_path:
             return
@@ -6046,8 +8479,24 @@ class LuminAgent:
                 pass
             return direct_output
 
-        # Phase 2: Retrieve context memories (Semantic / Overlap fallback) based on original query
-        relevant_memories = self.memory_manager.search_memories(original_user_query, limit=2)
+        # Phase 2: Retrieve context memories (Semantic / Overlap fallback) based on original query.
+        # Deep conversations get more recalled context (5 instead of 2):
+        # two snippets are too thin to hold the thread of a long
+        # intellectual discussion.
+        # Code / file-analysis records are recalled ONLY when the turn
+        # is genuinely about code or files (Dec 16, 2026, tightened):
+        # the long-term store holds chunks of the agent's own source,
+        # and merely MENTIONING a code word is not a code question —
+        # the agent's own identity blurb, echoed back through the
+        # microphone ("...with tools for code documents, browser
+        # automation and desktop control"), mentions "code" and
+        # "documents", recalled the agent's source, and the model then
+        # "reviewed" it as if the user had pasted a snippet. Strong
+        # signals only now: a code/file task classification, a source
+        # file extension, or a named code identifier.
+        exclude_code = not self._code_recall_allowed(original_user_query, task_hint)
+        relevant_memories = self.memory_manager.search_memories(
+            original_user_query, limit=5 if is_deep else 2, exclude_code=exclude_code)
         memories_context = ""
         if relevant_memories:
             memories_context = "[RECALLED FACTS]:\n" + "\n".join([f"- {m['text']}" for m in relevant_memories]) + "\n\n"
@@ -6058,12 +8507,28 @@ class LuminAgent:
         history_context = self.memory_manager.get_formatted_context()
 
         # Phase 4: Classify & Select Model Routing based on original query + attachment info
-        classification_str = original_user_query
-        if attachments_input:
-            att_names = ", ".join([att.get('name', '') for att in attachments_input if att.get('name')])
-            if att_names:
-                classification_str += f" [Attached: {att_names}]"
-        task = self._classify_query_task(classification_str)
+        # Classify the task from the QUESTION, not from the attachment names.
+        # An attached file must not flip the turn's task: a ".txt" attachment
+        # plus the word "what" used to force document_analysis, so a deep
+        # question like "what do you think about free will" lost its deep
+        # routing (and its 8B model) to a document model. The file still
+        # reaches the model through the attachment/reference context, and
+        # file-anchored questions ("summarize this document", "explain it")
+        # still classify as document_analysis from their own words.
+        task = self._classify_query_task(original_user_query)
+        # Recompute with the real task (attachments can change it): the
+        # deep flag drives routing, the prompt, and the research gate.
+        is_deep = self._is_deep_conversation(original_user_query, task)
+        # Casual/chat turns (greetings, "tell me something new", simple
+        # fact questions) get the short casual system prompt, not the
+        # full SYSTEM_PROMPT: the long labeled rule blocks are what the
+        # weak 3B echoed verbatim, and the unconditional honesty rule is
+        # what made it answer "I don't know" to a plain "hey" (Dec 16,
+        # 2026). task == "other" and not deep covers greetings, small
+        # talk, and simple general-knowledge questions; deep turns keep
+        # the deep prompt, and research/code/file tasks keep the full
+        # prompt.
+        is_casual = (task == "other" and not is_deep)
         client_type, active_model = self._route_hybrid_model(task, query=original_user_query)
         
         # Phase 4.5: Advanced Dynamic Vision/File Re-activation Override
@@ -6094,7 +8559,7 @@ class LuminAgent:
             # Decide override category
             is_audio_intent = any(kw in low_query for kw in ("transcribe", "transcript", "transcription", "lyrics", "what was said", "what are they saying", "what were they saying", "what did they say", "words to this song", "words to the song", "spoken", "speech", "dialogue"))
             if is_audio_intent and is_previous_video:
-                if self.force_model:
+                if self.force_model and not _is_cloud_lock_value(self.force_model):
                     print(f">>> [AUDIO ROUTING]: Keeping user locked model '{self.force_model}' for video transcription analysis.")
                     flush_stdout()
                 else:
@@ -6113,7 +8578,7 @@ class LuminAgent:
             elif (has_vision_followup and has_previous_image) or (has_vision_followup and is_previous_video and not is_video_missing_tools):
                 if has_previous_image:
                     image_path = self.last_analyzed_image
-                if self.force_model:
+                if self.force_model and not _is_cloud_lock_value(self.force_model):
                     if has_previous_image:
                         print(f">>> [VISION OVERRIDE]: Keeping user locked model '{self.force_model}' with original image '{os.path.basename(image_path)}'.")
                     else:
@@ -6135,7 +8600,7 @@ class LuminAgent:
                         flush_stdout()
                 
             elif (has_doc_followup or has_vision_followup) and has_previous_file:
-                if self.force_model:
+                if self.force_model and not _is_cloud_lock_value(self.force_model):
                     print(f">>> [REASONING OVERRIDE]: Keeping user locked model '{self.force_model}' for file/document follow-up.")
                     flush_stdout()
                 else:
@@ -6189,22 +8654,101 @@ class LuminAgent:
             print(f">>> [ELI5 SIMPLE LANGUAGE ROUTER]: Activated child-friendly/ELI5 prompt instruction.")
             flush_stdout()
 
-        # Check for grounded research / flight search intent before model execution
-        is_research_query = (task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or any(kw in low_query for kw in (
+        # Persona voice (Dec 17, 2026): on a writing turn where the
+        # user named a storyteller ("like you're a pirate"), the
+        # persona directive joins the turn's system extension so the
+        # model narrates IN CHARACTER — first person as the persona —
+        # instead of writing a polished story ABOUT them. No persona
+        # requested → extension is None and the prompt is untouched.
+        persona_extension = self._persona_voice_extension(original_user_query, task)
+        if persona_extension:
+            if doc_sys_ext:
+                doc_sys_ext = f"{doc_sys_ext}\n\n{persona_extension}"
+            else:
+                doc_sys_ext = persona_extension
+            print(f">>> [PERSONA VOICE]: Narrating in character as {self._extract_story_persona(original_user_query)}.")
+            flush_stdout()
+
+        # Check for grounded research / flight search intent before model execution.
+        # Real factual questions search first (the Telegram-bot rule) — not
+        # just explicit "research"/"search the web" wording. Casual chat
+        # never reaches this (see _needs_factual_search). Deep
+        # conversations never reach it either: there is nothing to look
+        # up, the point is to think it through with the 8B model.
+        is_research_query = (not is_deep) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
             "flight research", "research flights", "flight options", "search flights", "find flights",
             "flight from", "flights from", "flight to", "flights to", "tulsa to tokyo", "tulsa -> tokyo",
             "search web", "web search"
-        ))
+        )))
         if is_research_query and not has_new_attachment and not is_explicit_doc_req:
             res_output = self._handle_grounded_research_query(original_user_query, active_model)
             print(f"Agent Response: {res_output}")
             flush_stdout()
             self.play_speech_response(res_output)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(res_output))
+            except Exception:
+                pass
             return res_output
+
+        # Cloud brain for deep conversations (Dec 16, 2026): when the
+        # user is online, a deep question goes to the frontier cloud
+        # model instead of the local 8B — it can actually teach, not
+        # just give okay answers. Casual chat and local-tool tasks
+        # never reach this (see _is_cloud_brain_question). Offline, or
+        # on a cloud failure, the turn falls through to the local model
+        # below and the note says so plainly.
+        if (is_deep or self._locked_cloud_provider() is not None) and not has_new_attachment and not is_explicit_doc_req:
+            cloud_reply, cloud_note = self._try_cloud_brain_turn(
+                original_user_query, task, is_deep,
+                memories_context, history_context, active_model,
+            )
+            if cloud_reply is not None:
+                print(f"Agent Response: {cloud_reply}")
+                flush_stdout()
+                self.play_speech_response(
+                    re.sub(r"\*[^*]*\*", "", cloud_reply)
+                )
+                try:
+                    self.memory_manager.add_context("user", original_user_query)
+                    self.memory_manager.add_context("ai", str(cloud_reply))
+                except Exception:
+                    pass
+                return cloud_reply
+            if cloud_note:
+                self._cloud_brain_note = cloud_note
 
         # Phase 5: Formulate prompt and call model
         response_text = ""
         start_time = time.time()
+
+        # Cloud brain for complex reasoning (Dec 16, 2026): a hard
+        # general question goes to the frontier cloud model when
+        # online. (Deep turns were handled above; this is the complex
+        # non-deep path.) The question gate excludes every task that
+        # needs local tools, so nothing here can lose a file action.
+        # It also works when no local model is installed — the cloud
+        # brain is the only brain then.
+        if self._is_complex_query(original_user_query, task) and not has_new_attachment and not is_explicit_doc_req:
+            cloud_reply, cloud_note = self._try_cloud_brain_turn(
+                original_user_query, task, is_deep,
+                memories_context, history_context, active_model,
+            )
+            if cloud_reply is not None:
+                print(f"Agent Response: {cloud_reply}")
+                flush_stdout()
+                self.play_speech_response(
+                    re.sub(r"\*[^*]*\*", "", cloud_reply)
+                )
+                try:
+                    self.memory_manager.add_context("user", original_user_query)
+                    self.memory_manager.add_context("ai", str(cloud_reply))
+                except Exception:
+                    pass
+                return cloud_reply
+            if cloud_note:
+                self._cloud_brain_note = cloud_note
 
         if not self.local_models:
             self.local_models = self._fetch_local_models()
@@ -6242,7 +8786,11 @@ class LuminAgent:
                 flush_stdout()
                 response_text = extracted_audio_data
                 agent_result = AgentResult(status="success", completed=["Extracted audio transcription"], output=response_text)
-            elif extracted_video_data:
+            elif extracted_video_data and self._query_references_uploaded_file(low_query):
+                # Upload-hijack guard (Dec 16, 2026): a video sitting in
+                # the session used to override EVERY question when no
+                # models were installed. The video is reported only when
+                # the question is actually about it.
                 print(">>> [VIDEO VISION OVERRIDE]: Reporting extracted chronological video keyframe analysis.")
                 flush_stdout()
                 response_text = extracted_video_data
@@ -6261,7 +8809,8 @@ class LuminAgent:
                 history_context=history_context,
                 active_model=active_model,
                 image_path=image_path,
-                system_prompt_extension=doc_sys_ext
+                system_prompt_extension=doc_sys_ext,
+                deep_conversation=is_deep
             )
             if not isinstance(agent_result, AgentResult):
                 agent_result = AgentResult(status="success" if agent_result else "failed", output=str(agent_result or ""))
@@ -6275,7 +8824,7 @@ class LuminAgent:
                 response_text = fb_text
         else:
             full_prompt = f"{memories_context}{history_context}User Input Query: {query}\nGenerate response:"
-            effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=doc_sys_ext)
+            effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=doc_sys_ext, deep_conversation=is_deep, casual=is_casual)
             try:
                 response_text = self.ollama_client.generate_content(
                     prompt=full_prompt,
@@ -6444,6 +8993,23 @@ class LuminAgent:
             print(f">>> [Audio Memory Handoff]: Stored audio transcription in long-term memory.")
             flush_stdout()
 
+        # Identity-blurb guard (Dec 16, 2026): a non-identity question
+        # must never be answered with the agent's identity/system
+        # description as the whole response. A story request misrouted
+        # to the weak 3B came back as "I am LUMIN, a fully local,
+        # high-fidelity AI software engineering partner..." — the model
+        # recited its instructions instead of writing the story. The
+        # routing fix keeps stories off that path; this guard is the
+        # safety net for every path: regenerate once, aimed at the
+        # user's actual request.
+        if response_text and self._looks_like_identity_blurb(response_text) \
+                and not self._is_identity_question(original_user_query):
+            recovered = self._regenerate_after_identity_blurb(original_user_query, active_model)
+            if recovered:
+                response_text = recovered
+                if isinstance(agent_result, AgentResult):
+                    agent_result["output"] = response_text
+
         # Phase 6: Parse commands and visual alterations
         self._handle_embedded_commands(response_text)
 
@@ -6451,6 +9017,11 @@ class LuminAgent:
         # Keep formatting like bold, lists, newlines, code blocks, but remove backend commands
         display_response = re.sub(r'\[COMMAND:\s*[^\]]+\]', '', response_text).strip()
         display_response = self._clean_response_text(display_response)
+        # Cloud brain fallback note (Dec 16, 2026): when the cloud brain
+        # was enabled but unreachable/offline, the local model answered
+        # — say so plainly instead of letting the user think the cloud
+        # brain replied.
+        display_response = self._append_cloud_note(display_response)
 
         # Create vocal response for TTS playback
         cleaned_response = display_response
@@ -7543,7 +10114,7 @@ class LuminAgent:
             insight_summary = f"Image Analysis - {os.path.basename(resolved)}: {result}"
         else:
             insight_summary = f"File Analysis - {os.path.basename(resolved)}: {result}"
-        self.memory_manager.store_long_term_memory(insight_summary)
+        self.memory_manager.store_long_term_memory(insight_summary, kind="file_analysis")
         
         # Chunk text and store up to 15 key segments into semantic memory for robust long-term retrieval
         lines = result.split("\n")
@@ -7558,7 +10129,7 @@ class LuminAgent:
             current_len += len(line_str)
             if current_len >= 400:
                 chunk_text = f"[{os.path.basename(resolved)}] " + "\n".join(current_chunk)
-                self.memory_manager.store_long_term_memory(chunk_text)
+                self.memory_manager.store_long_term_memory(chunk_text, kind="file_analysis")
                 current_chunk = []
                 current_len = 0
                 chunks_stored += 1
@@ -7566,7 +10137,7 @@ class LuminAgent:
                     break
         if current_chunk and chunks_stored < 15:
             chunk_text = f"[{os.path.basename(resolved)}] " + "\n".join(current_chunk)
-            self.memory_manager.store_long_term_memory(chunk_text)
+            self.memory_manager.store_long_term_memory(chunk_text, kind="file_analysis")
             
         # Append optimization & recommendation tips dynamically to enrich analysis feedback
         recs = self._get_recommendations_for_file(resolved, ext)

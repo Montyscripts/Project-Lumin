@@ -41,11 +41,24 @@ If you discover a security vulnerability within LUMIN AI Agent, please report it
 
 ---
 
+## 🔑 Local API Authentication
+
+`server.js` binds **loopback only (`127.0.0.1`)** — only processes on the same machine can reach the API. There is no bind-all option and no remote access: remote access was removed Dec 16, 2026.
+
+- **Local token**: on first start the server generates a random 64-hex-character token and stores it in `.lumin_token` (file mode `0600`, git-ignored). The token is never logged.
+- **When it is required**: every non-loopback request to `/api/*` and the `/api/terminal` WebSocket upgrade must present the token, as `Authorization: Bearer <token>`, an `X-Lumin-Token` header, or a `?token=` query parameter (the query form exists because browsers cannot set headers on a WebSocket upgrade or a `sendBeacon` call). Loopback requests from the same machine are exempt — the web UI is served by this server on the same machine, so the loopback interface is the trust boundary.
+- **Getting the token**: read `.lumin_token` in the project folder.
+- **Config safety**: `POST /api/config` accepts only an allowlist of safe keys (`tts_voice`, `tts_enabled`, `tts_engine`, `tts_allow_cloud_fallback`, `force_model`, `router_suggestions`, `ffmpeg_path`, `ffprobe_path`, `user_system_prompt`, `enable_mcp`, `cloud_brain`). Safety-critical keys (`unrestricted_mode`, `auto_approve`, `auto_approve_destructive`, `bypass_denylist`) are rejected with HTTP 403 and can only be changed by editing `agent_config.json` directly.
+- **MCP & connector endpoints**: `POST /api/mcp` (the MCP server bridge) and `POST /api/connectors/call` sit under `/api/*`, so they follow the same rule — loopback is exempt, any non-loopback caller must present the token. Connecting more things to Lumin never means exposing it without authentication.
+- **Payload limits**: JSON bodies are capped at 10 MB; single file uploads at 100 MB.
+
+---
+
 ## ⚙️ Hardening Guidelines for Deployments
 
 1. **Set `unrestricted_mode: false`** when hosting LUMIN in multi-user environments or untrusted host contexts.
 2. **Environment Variables**: Store optional external API keys or credentials in `.env` files rather than hardcoding in JSON configurations.
-3. **Localhost Binding & TLS**: The WebSocket and web servers default to local loopback (`127.0.0.1` / `0.0.0.0:3000`). When exposing over networks, deploy behind an authenticating reverse proxy with TLS (e.g. Nginx with Basic Auth + HTTPS).
+3. **Localhost Binding**: The web and WebSocket servers bind `127.0.0.1` only. There is no bind-all option and no remote access. Keep `.lumin_token` private.
 
 ---
 

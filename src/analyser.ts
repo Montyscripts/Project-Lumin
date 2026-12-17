@@ -8,7 +8,7 @@
 export class Analyser {
   private analyser: AnalyserNode | null = null;
   private bufferLength = 0;
-  private dataArray: Uint8Array = new Uint8Array(0);
+  private dataArray: Uint8Array<ArrayBuffer> = new Uint8Array(0);
 
   constructor(node: AudioNode) {
     try {

@@ -1,3 +1,6 @@
+import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 from tools.registry import ToolRegistry, ToolResult
@@ -5,7 +8,13 @@ from core.agent import Agent
 
 class TestSearchGrounding(unittest.TestCase):
     def setUp(self):
+        # Tmp memory file: a bare Agent() writes turns into the repo's
+        # real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
         self.registry = ToolRegistry()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_web_search_execution(self):
         result = self.registry.execute_tool("web_search", "flights from Tulsa to Tokyo")
@@ -15,7 +24,7 @@ class TestSearchGrounding(unittest.TestCase):
             self.assertTrue("Google" in result.succeeded or "KAYAK" in result.succeeded or "Expedia" in result.succeeded or "Skyscanner" in result.succeeded)
 
     def test_grounded_research_query_flow_success(self):
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         res = agent.process_query("Flight research Tulsa → Tokyo")
         self.assertTrue(len(res) > 20)
         # Verify no hallucinated flight numbers like "JL 061" or "NH 105"
@@ -26,7 +35,7 @@ class TestSearchGrounding(unittest.TestCase):
         self.assertTrue(has_sources)
 
     def test_grounded_research_query_flow_failure_notice(self):
-        agent = Agent()
+        agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         # Mock search tool failure
         agent.tool_registry.execute_tool = MagicMock(return_value=ToolResult(
             status="failed",

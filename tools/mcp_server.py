@@ -361,10 +361,50 @@ class MCPServer:
     """
     def __init__(self, tool_registry=None):
         self.tool_registry = tool_registry
+        self.connectors = None
         self.is_running = False
         self._lock = threading.Lock()
         self._server_thread: Optional[threading.Thread] = None
         self._init_tool_registry()
+
+    def _init_connectors(self):
+        """Lazily loads the connector registry (safe to call repeatedly)."""
+        if self.connectors is not None:
+            return
+        try:
+            from connectors.registry import ConnectorRegistry
+            self.connectors = ConnectorRegistry(BASE_DIR)
+            logger.info("ConnectorRegistry initialized for MCP Server.")
+        except Exception as e:
+            logger.error(f"Failed to load ConnectorRegistry in MCP Server: {e}")
+            self.connectors = False
+
+    def _connector_tools(self) -> List[Dict[str, Any]]:
+        """Connector tools, exposed as <connector>_<tool> so names never collide."""
+        self._init_connectors()
+        if not self.connectors:
+            return []
+        builtin_names = {t["name"] for t in MCP_TOOLS_DEFINITIONS}
+        out = []
+        for tool in self.connectors.list_all_tools():
+            if tool["qualified_name"] in builtin_names:
+                continue
+            out.append({
+                "name": tool["qualified_name"],
+                "description": f"[{tool['connector']}] {tool['description']}",
+                "inputSchema": tool["inputSchema"],
+            })
+        return out
+
+    def _route_connector_tool(self, tool_name: str, tool_args: Dict[str, Any]):
+        """Runs a <connector>_<tool> call. Returns (handled, result_dict)."""
+        self._init_connectors()
+        if not self.connectors:
+            return False, None
+        result = self.connectors.call_qualified(tool_name, tool_args)
+        if result is None:
+            return False, None
+        return True, result
 
     def _init_tool_registry(self):
         """Safely initializes ToolRegistry with fallback handling."""
@@ -380,7 +420,7 @@ class MCPServer:
             self.tool_registry = None
 
     def list_tools(self) -> List[Dict[str, Any]]:
-        return MCP_TOOLS_DEFINITIONS
+        return MCP_TOOLS_DEFINITIONS + self._connector_tools()
 
     def list_resources(self) -> List[Dict[str, Any]]:
         """Returns accessible LUMIN workspace resources."""
@@ -527,7 +567,7 @@ class MCPServer:
                     },
                     "serverInfo": {
                         "name": "lumin-mcp-server",
-                        "version": "1.0.0"
+                        "version": "1.1.0"
                     }
                 }
             }
@@ -577,6 +617,21 @@ class MCPServer:
                 }
 
             with self._lock:
+                # Connector tools (<connector>_<tool>) are routed first.
+                handled, conn_result = self._route_connector_tool(tool_name, tool_args)
+                if handled:
+                    out_text = json.dumps(conn_result, indent=2, default=str)
+                    if len(out_text) > MAX_RESPONSE_SIZE_CHARS:
+                        out_text = out_text[:MAX_RESPONSE_SIZE_CHARS] + "\n...[Response truncated for size limit]"
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": out_text}],
+                            "isError": bool(conn_result.get("error")),
+                        },
+                    }
+
                 if not self.tool_registry:
                     self._init_tool_registry()
 
@@ -756,16 +811,22 @@ class MCPServer:
             self.stop()
 
     def start_background_server(self):
-        """Starts the MCP server thread for non-blocking embedded agent operation."""
-        if self._server_thread and self._server_thread.is_alive():
-            return
-        self._server_thread = threading.Thread(target=self._background_loop, daemon=True)
-        self._server_thread.start()
-        logger.info("LUMIN MCP Server background thread started.")
+        """No-op kept for compatibility.
+
+        There is intentionally no background listener thread: the MCP server
+        is served two real ways — on stdio via ``python -m tools.mcp_server``
+        and over HTTP via the server.js ``POST /api/mcp`` bridge. An earlier
+        version spawned a thread whose loop did nothing while the UI claimed
+        the server was "listening"; that misleading behavior is removed.
+        """
+        logger.info(
+            "LUMIN MCP Server is available on stdio (python -m tools.mcp_server) "
+            "and over HTTP (POST /api/mcp). No background listener thread is started."
+        )
 
     def _background_loop(self):
-        self.is_running = True
-        logger.info("LUMIN MCP Server listening in background thread.")
+        # Kept for compatibility; does nothing by design (see start_background_server).
+        self.is_running = False
 
 
 if __name__ == "__main__":

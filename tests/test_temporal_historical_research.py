@@ -1,3 +1,6 @@
+import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 import datetime
@@ -9,8 +12,14 @@ from tools.registry import ToolResult
 
 class TestTemporalHistoricalResearch(unittest.TestCase):
     def setUp(self):
+        # Tmp memory file: a bare LuminAgent() writes turns into the
+        # repo's real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
         self.router = IntentRouter()
-        self.agent = LuminAgent()
+        self.agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_router_detects_temporal_historical_queries(self):
         """Validates that natural language temporal & historical research queries are recognized."""

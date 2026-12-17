@@ -1,3 +1,7 @@
+# Local API token (generated on first server start, mode 0600).
+# Never commit it — anyone with it can call the API from the LAN.
+.lumin_token
+
 # Logs
 logs/
 *.log
@@ -75,3 +79,6 @@ LUMIN_Fix_Everything_And_Prepare_Upload.bat
 dist_installer/ 
 Lumin.exe 
 *.exe 
+
+# Local connector data (notes connector storage)
+connector_notes.jsonl

@@ -104,7 +104,10 @@ class TestVideoVisualRefusal(unittest.TestCase):
     @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
     def test_agent_final_response_path_overrides_model_refusal_for_video(self, mock_fetch, mock_ensure, mock_mcp):
         """Verifies that if the LLM emits a visual refusal when asked 'Describe this video', the agent overrides it with extracted keyframes."""
-        agent = LuminAgent()
+        # Point the agent at a tmp memory file: a bare LuminAgent()
+        # writes turns and memorized snippets into the repo's real
+        # agent_memory.json, polluting the working copy on every run.
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         
         # Setup session with parsed video
         sample_video_content = (

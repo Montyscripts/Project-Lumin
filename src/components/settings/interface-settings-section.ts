@@ -1,6 +1,7 @@
 import { html, TemplateResult } from 'lit';
 import { THEMES } from '../../services/settings-manager';
 import { soundFX } from '../../sound-effects';
+import { PARTICLES_ON_BY_DEFAULT } from '../../quality-tiers';
 
 /**
  * Procedurally generates a randomized, harmonically compatible visualizer configuration.
@@ -116,9 +117,12 @@ export function randomizeVisualizerSettings(host: any) {
 export function applyVisualizerPreset(host: any, presetKey: string) {
   soundFX.playClick();
 
-  // 1. Shared Clean Cinematic Baseline (matches Default Quality Bar)
+  // 1. Shared Clean Cinematic Baseline (matches Default Quality Bar).
+  // Particles are OFF in every built-in signature preset (Caleb's
+  // call, Dec 16, 2026 — this baseline is shared by all of them, so
+  // no built-in preset turns the particle layer on).
   host.showMainVisualizer = true;
-  host.showParticles = true;
+  host.showParticles = PARTICLES_ON_BY_DEFAULT;
   host.visualizerSize = 2.0;
   host.visualizerSpeed = 1.0;
   host.particleSize = 0.05;
@@ -318,6 +322,100 @@ export function applyVisualizerPreset(host: any, presetKey: string) {
     host.requestUpdate();
   }, 3500);
 
+  host.requestUpdate();
+}
+
+/**
+ * The appearance fields a preset captures — exactly the set the
+ * built-in signature presets set, so a custom preset saved from the
+ * current look restores the whole look (including whether the
+ * particle layer was on or off when it was saved).
+ */
+export const VISUALIZER_PRESET_FIELDS = [
+  'showMainVisualizer', 'showParticles',
+  'visualizerSize', 'visualizerSpeed', 'visualizerShape',
+  'particleSize', 'particleSpeed', 'particleShape', 'particleFormationScale',
+  'globalScale', 'activeTheme',
+  'morphingEnabled', 'morphingIntensity',
+  'mercuryMetalEnabled', 'mercuryFluidity', 'mercurySheen',
+  'afterimageEnabled', 'afterimageStrength',
+  'bloomIntensity', 'bloomRadius', 'bloomThreshold',
+  'metalness', 'roughness', 'ambientLightIntensity', 'directionalLightIntensity',
+  'chromaticAberrationEnabled', 'chromaticAberrationIntensity',
+  'scanlinesEnabled', 'scanlinesIntensity', 'scanlinesDensity',
+  'filmGrainEnabled', 'filmGrainIntensity',
+  'vignetteEnabled', 'vignetteDarkness', 'vignetteOffset',
+  'anamorphicFlareEnabled', 'flareIntensity', 'flareThreshold',
+  'glitchEnabled', 'glitchIntensity',
+  'colorGradingEnabled', 'colorGradingMode', 'colorGradingIntensity',
+  'gradientBevelEnabled', 'godRaysEnabled', 'edgeGlowEnabled',
+  'hexGridEnabled', 'barrelDistortionEnabled', 'pixelationEnabled',
+  'vhsDistortionEnabled', 'prismaticDispersionEnabled',
+] as const;
+
+/** Snapshot the host's current appearance into a plain object. */
+export function captureVisualizerPresetSettings(host: any): Record<string, any> {
+  const settings: Record<string, any> = {};
+  for (const field of VISUALIZER_PRESET_FIELDS) {
+    settings[field] = host[field];
+  }
+  return settings;
+}
+
+function showPresetToast(host: any, message: string) {
+  host.lastRandomPresetToast = message;
+  if (host.randomToastTimeout) clearTimeout(host.randomToastTimeout);
+  host.randomToastTimeout = setTimeout(() => {
+    host.lastRandomPresetToast = null;
+    host.requestUpdate();
+  }, 3500);
+}
+
+/**
+ * Save the current look as a custom preset. Customs live in the same
+ * Signature Presets list as the built-ins (host.customVisualizerPresets,
+ * persisted by the host across restarts like the other settings).
+ */
+export function saveCustomVisualizerPreset(host: any) {
+  soundFX.playClick();
+  const list: any[] = Array.isArray(host.customVisualizerPresets)
+    ? host.customVisualizerPresets : [];
+  const name = String(host.customPresetNameInput || '').trim()
+    || `My Preset ${list.length + 1}`;
+  const preset = {
+    id: `custom-${Date.now()}`,
+    name,
+    settings: captureVisualizerPresetSettings(host),
+  };
+  host.customVisualizerPresets = [...list, preset];
+  host.customPresetNameInput = '';
+  showPresetToast(host, `✨ Preset saved: ${name}`);
+  host.requestUpdate();
+}
+
+/** Apply a custom preset by id (clicking its chip). A preset saved
+ * with particles off applies with no particle layer — the saved
+ * showParticles value is part of the snapshot. */
+export function applyCustomVisualizerPreset(host: any, presetId: string) {
+  const list: any[] = Array.isArray(host.customVisualizerPresets)
+    ? host.customVisualizerPresets : [];
+  const preset = list.find((p: any) => p && p.id === presetId);
+  if (!preset) return;
+  soundFX.playClick();
+  const settings = preset.settings || {};
+  for (const field of VISUALIZER_PRESET_FIELDS) {
+    if (field in settings) host[field] = settings[field];
+  }
+  showPresetToast(host, `✨ Preset: ${preset.name}`);
+  host.requestUpdate();
+}
+
+/** Delete a custom preset by id (its ✕ control). Built-ins are not
+ * in this list and cannot be deleted. */
+export function deleteCustomVisualizerPreset(host: any, presetId: string) {
+  const list: any[] = Array.isArray(host.customVisualizerPresets)
+    ? host.customVisualizerPresets : [];
+  host.customVisualizerPresets = list.filter((p: any) => !p || p.id !== presetId);
   host.requestUpdate();
 }
 
@@ -762,6 +860,52 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
               >
                 ❄️ Glacial Prism
               </button>
+
+              <!-- User custom presets: same list as the built-ins.
+                   Click a chip to apply it; ✕ deletes it. Customs
+                   persist across restarts with the other settings. -->
+              ${(host.customVisualizerPresets || []).map((preset: any) => html`
+                <span
+                  class="preset-chip preset-chip-custom"
+                  style="display: inline-flex; align-items: center; gap: 2px; padding: 1px 4px 1px 6px; border-radius: 4px; font-size: 0.66rem; background: rgba(148, 163, 184, 0.15); border: 1px solid rgba(148, 163, 184, 0.45); color: #e2e8f0; font-weight: 600;"
+                >
+                  <button
+                    type="button"
+                    id="preset-chip-${preset.id}"
+                    title="Apply this preset"
+                    style="background: none; border: none; color: inherit; cursor: pointer; font: inherit; padding: 0;"
+                    @click=${() => applyCustomVisualizerPreset(host, preset.id)}
+                  >⭐ ${preset.name}</button>
+                  <button
+                    type="button"
+                    class="preset-chip-delete"
+                    title="Delete this preset"
+                    aria-label="Delete preset ${preset.name}"
+                    style="background: none; border: none; color: #f87171; cursor: pointer; font-size: 0.7rem; line-height: 1; padding: 0 1px;"
+                    @click=${(e: Event) => { e.stopPropagation(); deleteCustomVisualizerPreset(host, preset.id); }}
+                  >✕</button>
+                </span>
+              `)}
+
+              <span style="display: inline-flex; align-items: center; gap: 3px; margin-left: 4px;">
+                <input
+                  id="custom-preset-name-input"
+                  type="text"
+                  placeholder="Preset name"
+                  .value=${host.customPresetNameInput || ''}
+                  @input=${(e: Event) => { host.customPresetNameInput = (e.target as HTMLInputElement).value; }}
+                  style="width: 92px; padding: 1px 5px; border-radius: 4px; font-size: 0.66rem; background: rgba(0,0,0,0.35); border: 1px solid rgba(148, 163, 184, 0.4); color: #e2e8f0;"
+                />
+                <button
+                  type="button"
+                  id="save-custom-preset-btn"
+                  title="Save the current look as a preset"
+                  style="padding: 1px 6px; border-radius: 4px; font-size: 0.66rem; background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(74, 222, 128, 0.45); color: #4ade80; cursor: pointer; font-weight: 600;"
+                  @click=${() => saveCustomVisualizerPreset(host)}
+                >
+                  ＋ Save current
+                </button>
+              </span>
             </div>
 
             <!-- Live Active Engine HUD Badges -->
@@ -1427,6 +1571,22 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           `}
 
           <div class="form-field">
+            <label for="vis-quality-select">Visualizer Rendering Quality</label>
+            <span class="setting-desc">Auto matches the graphics to your computer and adjusts live if things slow down. Full quality is kept on machines that can handle it.</span>
+            <select
+              id="vis-quality-select"
+              .value=${host.visualizerQuality}
+              @change=${(e: Event) => {
+                host.setVisualizerQuality((e.target as HTMLSelectElement).value);
+              }}>
+              <option value="auto">Auto (recommended)</option>
+              <option value="high">High — always full quality</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low — smoothest on old hardware</option>
+            </select>
+          </div>
+
+          <div class="form-field">
             <label for="particle-shape-select">Particle Cloud Formation</label>
             <span class="setting-desc">Outer particle field mathematical manifold.</span>
             <select
@@ -1470,8 +1630,8 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="show-particles-toggle">Show Ambient Particle Field</label>
-              <span class="setting-desc">Render orbital particle cloud responding to audio dynamics.</span>
+              <label for="show-particles-toggle">Visualizer particles</label>
+              <span class="setting-desc">Off by default. Turn on to render the orbital particle cloud around the orb, responding to audio dynamics.</span>
             </div>
             <input
               id="show-particles-toggle"

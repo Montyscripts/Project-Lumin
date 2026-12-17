@@ -38,8 +38,9 @@ export function renderAdvancedSettingsSection(host: any): TemplateResult {
           role="switch"
           .checked=${host.isMcpEnabled}
           @change=${(e: Event) => {
-            host.isMcpEnabled = (e.target as HTMLInputElement).checked;
-            localStorage.setItem('project_lumin_mcp_enabled', String(host.isMcpEnabled));
+            // Routes through the agent's own "mcp on/off" command —
+            // the agent owns this state (see host.setMcpEnabled).
+            host.setMcpEnabled((e.target as HTMLInputElement).checked);
             soundFX.playToggle();
             host.requestUpdate();
           }} />
@@ -179,7 +180,10 @@ export function renderAdvancedSettingsSection(host: any): TemplateResult {
             role="switch"
             .checked=${host.dryRunEnabled}
             @change=${(e: Event) => {
-              host.dryRunEnabled = (e.target as HTMLInputElement).checked;
+              // Routes through the agent's own "dryrun on/off"
+              // command — the agent owns this state (see
+              // host.setDryRunEnabled).
+              host.setDryRunEnabled((e.target as HTMLInputElement).checked);
               soundFX.playToggle();
               host.requestUpdate();
             }} />

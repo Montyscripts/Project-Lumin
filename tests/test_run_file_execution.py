@@ -1,5 +1,7 @@
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from core.agent import LuminAgent
@@ -7,7 +9,10 @@ from core.router import IntentRouter, IntentType
 
 class TestRunFileExecution(unittest.TestCase):
     def setUp(self):
-        self.agent = LuminAgent()
+        # Tmp memory file: a bare LuminAgent() writes turns into the
+        # repo's real agent_memory.json, polluting the working copy.
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         self.router = IntentRouter(agent=self.agent)
         self.desktop_dir = str(Path.home() / "Desktop")
         os.makedirs(self.desktop_dir, exist_ok=True)
@@ -16,6 +21,7 @@ class TestRunFileExecution(unittest.TestCase):
             f.write('print("LUMIN works")\n')
 
     def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
         if os.path.exists(self.test_file):
             try:
                 os.remove(self.test_file)
