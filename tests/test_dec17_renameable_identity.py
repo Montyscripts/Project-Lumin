@@ -86,7 +86,12 @@ class TestSanitizeAssistantName(unittest.TestCase):
             sanitize_assistant_name("  Monty\nThe\tGreat  "), "Monty The Great")
 
     def test_length_cap(self):
-        self.assertEqual(sanitize_assistant_name("x" * 100), "x" * 40)
+        # The cap holds at 40 chars. The all-lowercase input is a
+        # plain name, so the Dec 17 styling rule capitalizes its
+        # first letter — the expected value reflects both rules.
+        styled = sanitize_assistant_name("x" * 100)
+        self.assertEqual(styled, "X" + "x" * 39)
+        self.assertEqual(len(styled), 40)
 
 
 class TestCannedAnswers(_AgentCase):
@@ -169,13 +174,24 @@ class TestRenameMatcher(_AgentCase):
 
 class TestChatRenameCommand(_AgentCase):
     def test_process_query_rename_persists_and_applies(self):
+        # Dec 17 follow-up: renames are detect -> confirm -> apply.
+        # The command itself only ASKS — nothing is renamed yet.
         out = io.StringIO()
         with redirect_stdout(out):
             reply = self.agent.process_query("call yourself Monty")
+        self.assertEqual(
+            reply, "Want me to go by Monty from now on? "
+            "Say yes and it sticks.")
+        self.assertEqual(self.agent.assistant_name, "LUMIN")
+        self.assertNotIn("assistant_name", self._disk_config())
+        # The yes applies it: persisted, and the very next identity
+        # question uses the new name.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            reply = self.agent.process_query("yes")
         self.assertEqual(reply, "Done — I'll go by Monty from now on.")
         self.assertEqual(self.agent.assistant_name, "Monty")
         self.assertEqual(self._disk_config().get("assistant_name"), "Monty")
-        # The very next identity question uses the new name.
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
             "I am Monty, a high-fidelity local-first AI software "

@@ -18,13 +18,31 @@ _ASSISTANT_NAME_MAX_LEN = 40
 def sanitize_assistant_name(value) -> str:
     """Normalizes a user-chosen assistant name: trims whitespace,
     strips newlines/control characters, caps the length, and falls
-    back to the default name when nothing usable remains."""
+    back to the default name when nothing usable remains.
+
+    Name styling (Dec 17, 2026): a PLAIN all-lowercase name — only
+    letters and spaces, no capitals anywhere ("arnold", "billy bob")
+    — is capitalized properly, first letter of each word, so a bare
+    lowercase name is never stored or displayed as-is. Any styling
+    the user typed themselves — capitals, ALL CAPS, symbols, digits,
+    or special/unicode characters ("MAX", "Mønty", "xXRexXx") — is
+    kept byte for byte: their style wins, never normalize it away.
+    Because every read/write of the name passes through here, the
+    confirm ask, the stored config value, and every render spot all
+    show the same styled name."""
     if not isinstance(value, str):
         return DEFAULT_ASSISTANT_NAME
     cleaned = "".join(ch if (ch.isprintable() or ch == " ") else " " for ch in value)
     cleaned = " ".join(cleaned.split())
     cleaned = cleaned[:_ASSISTANT_NAME_MAX_LEN].strip()
-    return cleaned or DEFAULT_ASSISTANT_NAME
+    if not cleaned:
+        return DEFAULT_ASSISTANT_NAME
+    if (cleaned == cleaned.lower()
+            and any(ch.isalpha() for ch in cleaned)
+            and all(ch.isalpha() or ch == " " for ch in cleaned)):
+        cleaned = " ".join(
+            word[:1].upper() + word[1:] for word in cleaned.split(" "))
+    return cleaned
 
 SYSTEM_PROMPT = """Grounding Rule: You are connected to a real application with a 3D visualizer. 
 PROJECT FILE ACCESS:

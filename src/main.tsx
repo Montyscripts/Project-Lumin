@@ -344,6 +344,12 @@ export class GdmLiveAudio extends LitElement {
   }
   @state() private userAvatar = localStorage.getItem('project_lumin_user_avatar') || 'U';
   @state() private systemAvatar = localStorage.getItem('project_lumin_system_avatar') || 'S';
+  // Avatar profile popup (Dec 17, 2026): which side's profile is
+  // being viewed large from a chat avatar click, or null when the
+  // popup is closed. Pure view state — it reads the same avatar /
+  // name state the message rows render, so the popup always
+  // matches the small icon it was opened from.
+  @state() private avatarPopupSpeaker: 'user' | 'ai' | null = null;
   @state() private isAutoLaunchOnWakeWord = localStorage.getItem('project_lumin_auto_launch_wake') === 'true';
   @state() private isAutoStopOnSleepWord = localStorage.getItem('project_lumin_auto_stop_sleep') === 'true';
   @state() private autoPlayTTS = localStorage.getItem('project_lumin_auto_play_tts') === 'true';
@@ -1269,6 +1275,41 @@ export class GdmLiveAudio extends LitElement {
     .settings-overlay.open {
       opacity: 1;
       visibility: visible;
+    }
+
+    .avatar-popup-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      z-index: 160;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+
+    .avatar-popup-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      background: var(--background-secondary, #0e111a);
+      color: var(--text-primary, #f1f5f9);
+      border-radius: 20px;
+      padding: 32px 36px;
+      max-width: 92vw;
+      font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+      border: 1px solid var(--border-color-hover, rgba(255, 255, 255, 0.14));
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75), 0 0 32px var(--glow-color-faded, rgba(0, 170, 255, 0.12));
+    }
+
+    .avatar-popup-name {
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      text-align: center;
+      word-break: break-word;
     }
 
     .settings-modal {
@@ -4409,6 +4450,7 @@ export class GdmLiveAudio extends LitElement {
     .nav-brand-compact {
       display: flex;
       align-items: center;
+      gap: 8px;
       cursor: pointer;
       flex-shrink: 0;
       padding: 4px 6px;
@@ -6549,6 +6591,13 @@ export class GdmLiveAudio extends LitElement {
       (typeof target.closest === 'function' && target.closest('input, textarea, select, [contenteditable="true"], .chat-input-textarea') !== null)
     );
 
+    // Escape closes the avatar profile popup when it is open
+    if (e.key === 'Escape' && this.avatarPopupSpeaker) {
+      e.preventDefault();
+      this.closeAvatarPopup();
+      return;
+    }
+
     // Escape key exits Cinema / Visualizer-Only mode
     if (e.key === 'Escape' && this.isVisualizerOnlyMode) {
       e.preventDefault();
@@ -7041,7 +7090,9 @@ export class GdmLiveAudio extends LitElement {
         <img
           src=${avatar}
           alt=${isUser ? 'User Avatar' : 'System Avatar'}
-          style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; border: 1.5px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.3)'}; box-shadow: ${isUser ? '0 0 8px var(--glow-color-faded)' : 'none'}; flex-shrink: 0;"
+          title="View profile picture"
+          @click=${(e: Event) => { e.stopPropagation(); this.openAvatarPopup(speaker); }}
+          style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover; border: 1.5px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.3)'}; box-shadow: ${isUser ? '0 0 8px var(--glow-color-faded)' : 'none'}; flex-shrink: 0; cursor: pointer;"
         />
       `;
     }
@@ -7049,10 +7100,67 @@ export class GdmLiveAudio extends LitElement {
     return html`
       <span
         class="user-avatar"
-        style="width: 24px; height: 24px; border-radius: 50%; background: ${isUser ? 'linear-gradient(135deg, var(--glow-color, #00aaff), #0284c7)' : 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06))'}; color: ${isUser ? 'var(--background-primary, #000)' : '#ffffff'}; border: 1px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.25)'}; box-shadow: ${isUser ? '0 0 10px var(--glow-color-faded, rgba(0,170,255,0.35))' : 'none'}; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; font-family: system-ui, sans-serif; flex-shrink: 0; line-height: 1;"
+        title="View profile picture"
+        @click=${(e: Event) => { e.stopPropagation(); this.openAvatarPopup(speaker); }}
+        style="width: 24px; height: 24px; border-radius: 50%; background: ${isUser ? 'linear-gradient(135deg, var(--glow-color, #00aaff), #0284c7)' : 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06))'}; color: ${isUser ? 'var(--background-primary, #000)' : '#ffffff'}; border: 1px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.25)'}; box-shadow: ${isUser ? '0 0 10px var(--glow-color-faded, rgba(0,170,255,0.35))' : 'none'}; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; font-family: system-ui, sans-serif; flex-shrink: 0; line-height: 1; cursor: pointer;"
       >
         ${avatar}
       </span>
+    `;
+  }
+
+  private openAvatarPopup(speaker: 'user' | 'ai') {
+    this.avatarPopupSpeaker = speaker;
+  }
+
+  private closeAvatarPopup() {
+    this.avatarPopupSpeaker = null;
+  }
+
+  // The large profile rendering for the popup: the SAME avatar
+  // value (icon glyph or uploaded image) and the SAME side colors
+  // as renderAvatarIcon, scaled up — so the popup always matches
+  // the small icon it was opened from.
+  private renderAvatarLarge(speaker: 'user' | 'ai') {
+    const isUser = speaker === 'user';
+    const avatar = isUser ? (this.userAvatar || 'U') : (this.systemAvatar || 'S');
+    const isImage = avatar.startsWith('data:image/') || avatar.startsWith('http://') || avatar.startsWith('https://') || avatar.startsWith('blob:');
+
+    if (isImage) {
+      return html`
+        <img
+          src=${avatar}
+          alt=${isUser ? 'User Avatar' : 'System Avatar'}
+          style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 28px; object-fit: cover; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.3)'}; box-shadow: 0 18px 48px rgba(0,0,0,0.6), 0 0 24px var(--glow-color-faded, rgba(0,170,255,0.15));"
+        />
+      `;
+    }
+
+    return html`
+      <span
+        class="user-avatar"
+        style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 50%; background: ${isUser ? 'linear-gradient(135deg, var(--glow-color, #00aaff), #0284c7)' : 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06))'}; color: ${isUser ? 'var(--background-primary, #000)' : '#ffffff'}; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.25)'}; box-shadow: ${isUser ? '0 0 24px var(--glow-color-faded, rgba(0,170,255,0.35))' : 'none'}; display: inline-flex; align-items: center; justify-content: center; font-size: 96px; font-weight: 700; font-family: system-ui, sans-serif; line-height: 1;"
+      >
+        ${avatar}
+      </span>
+    `;
+  }
+
+  // Centered profile overlay, following the settings-overlay
+  // pattern: clicking the backdrop closes it and the chat is
+  // exactly as it was; clicking the card itself does not close;
+  // Escape closes it too (see the global key handler).
+  private renderAvatarPopup() {
+    const speaker = this.avatarPopupSpeaker;
+    if (!speaker) return html``;
+    const name = speaker === 'user' ? (this.userName || 'You') : this.assistantDisplayName;
+    return html`
+      <div class="avatar-popup-overlay" @click=${this.closeAvatarPopup}>
+        <div class="avatar-popup-card" role="dialog" aria-label="${name} profile picture" @click=${(e: Event) => e.stopPropagation()}>
+          ${this.renderAvatarLarge(speaker)}
+          <div class="avatar-popup-name">${name}</div>
+        </div>
+      </div>
     `;
   }
 
@@ -13861,11 +13969,12 @@ Available Effects:
       <header class="lumin-top-nav" id="lumin-top-nav">
         <!-- Left Section: Clean Branding Title + Expandable Runtime Pill -->
         <div class="nav-left-section">
-          <div 
-            class="nav-brand-compact" 
-            @click=${this.handleLuminTitleClick} 
+          <div
+            class="nav-brand-compact"
+            @click=${this.handleLuminTitleClick}
             title="LUMIN AI Workstation"
           >
+            ${this.renderAvatarIcon('ai')}
             <span class="brand-title-compact">${this.assistantDisplayName}</span>
           </div>
 
@@ -14805,6 +14914,9 @@ Available Effects:
 
         <!-- Floating Settings Modal (If triggered while outside settings tab) -->
         ${!this.isVisualizerOnlyMode && this.isSettingsOpen && this.currentTab !== 'settings' ? this.renderSettingsModal() : ''}
+
+        <!-- Avatar Profile Popup (chat avatar / top-left brand avatar click) -->
+        ${this.avatarPopupSpeaker ? this.renderAvatarPopup() : ''}
 
         <!-- Camera and Screen Share Floating Feeds -->
         ${!this.isVisualizerOnlyMode ? this.renderCameraAndScreenFeeds() : ''}

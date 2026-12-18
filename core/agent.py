@@ -322,6 +322,11 @@ class LuminAgent:
         # previous plain user message is kept as the referent for a
         # bare "add this to your persona".
         self._pending_persona_addition = None
+        # Chat renames share the same one-turn confirm machinery
+        # (Dec 17, 2026): a detected rename waits here instead. Only
+        # ONE pending identity change is ever live — stashing either
+        # kind clears the other, and the resolver handles both.
+        self._pending_assistant_rename = None
         self._last_user_query = None
         self.mcp_server = None
         self.last_analyzed_file = None
@@ -5527,36 +5532,190 @@ class LuminAgent:
             except Exception as e:
                 logger.error(f"Error refreshing assistant name from config: {e}")
 
-    # Chat rename commands: an explicit instruction to take a new name
-    # ("call yourself X", "change your name to X", "rename yourself
-    # to X", "your name is X"). Anchored at the start of the message
-    # and never fired by a question (trailing "?"), so asking ABOUT the
-    # name — "what is your name", "who are you" — still reaches the
-    # canned identity answer untouched.
+    # Chat rename commands: an explicit instruction to take a new
+    # name, in whatever natural words the user reaches for ("name
+    # yourself X", "call yourself X", "I want you to be X", "go by
+    # X", "from now on your name is X", ...). DETECT -> CONFIRM ->
+    # APPLY, the same production pattern as persona additions:
+    # detection only stashes a one-turn pending rename and asks;
+    # nothing changes until the user says yes. Anchored at the
+    # start of the message and never fired by a question (trailing
+    # "?") or a story request, so asking ABOUT the name — "what is
+    # your name", "who are you" — still reaches the canned identity
+    # answer untouched, and story/persona systems never see these.
+    #
+    # Two pattern strengths. STRONG forms carry the name in their
+    # wording ("name yourself", "your name is", "be called"), so
+    # any remainder is the name. WEAK forms are bare "be" shapes
+    # ("I want you to be X", "from now on you're X", "go by X")
+    # that could just as well be a trait or a place, so their
+    # remainder must LOOK like a name first (see _looks_like_new_name).
     _ASSISTANT_RENAME_RE = re.compile(
-        r"^(?:please\s+)?(?:call\s+yourself|change\s+your\s+name\s+to|"
-        r"rename\s+yourself\s+to|your\s+name\s+is)\s+(.+)$",
+        r"^(?:please\s+)?(?:name\s+yourself|call\s+yourself"
+        r"|rename\s+yourself(?:\s+to)?|change\s+your\s+name\s+to"
+        r"|your\s+new\s+name\s+is|your\s+name\s+is|be\s+called"
+        r"|i\s+want\s+you\s+to\s+be\s+called"
+        r"|i\s+want\s+your\s+name\s+to\s+be"
+        r"|from\s+now\s+on\s+(?:your\s+name\s+is|you\s+are\s+called))"
+        r"\s+(.+)$",
         re.IGNORECASE)
 
+    _ASSISTANT_RENAME_WEAK_RE = re.compile(
+        r"^(?:please\s+)?(?:go\s+by"
+        r"|i\s+want\s+you\s+to\s+be"
+        r"|from\s+now\s+on\s+you're)"
+        r"\s+(.+)$",
+        re.IGNORECASE)
+
+    # "go by X" is the loosest strong-adjacent shape — it shares its
+    # wording with errands ("go by the store") — so it gets the
+    # name-likeness check too, minus the capitalization demand (a
+    # nickname is often typed lowercase: "go by monty").
+    _ASSISTANT_RENAME_GO_BY_RE = re.compile(
+        r"^(?:please\s+)?go\s+by\s+(.+)$", re.IGNORECASE)
+
+    @staticmethod
+    def _clean_name_candidate(raw: str) -> str:
+        """Tidies a raw rename remainder: trims, drops trailing
+        sentence punctuation, and unwraps one pair of quotes."""
+        candidate = (raw or "").strip().rstrip(".!").strip()
+        if (len(candidate) >= 2 and candidate[0] == candidate[-1]
+                and candidate[0] in ("'", '"')):
+            candidate = candidate[1:-1].strip()
+        return candidate
+
+    @staticmethod
+    def _looks_like_new_name(candidate: str, demand_capital: bool) -> bool:
+        """Name-likeness gate for the WEAK rename forms, whose
+        remainder could be a trait ("I want you to be honest") or a
+        description ("from now on you're a wizard") instead of a
+        name. A name here is 1-4 words, never opens with an article,
+        and — when `demand_capital` — starts capitalized the way
+        people type names ("I want you to be Monty"); the looser
+        "go by" form also accepts a single lowercase word."""
+        words = (candidate or "").split()
+        if not words or len(words) > 4:
+            return False
+        if words[0].lower().strip(".,") in ("a", "an", "the"):
+            return False
+        if candidate[:1].isupper():
+            return True
+        return (not demand_capital and len(words) == 1
+                and words[0].isalpha())
+
     def _extract_assistant_rename(self, query: str):
-        """The new name requested by a chat rename command, sanitized,
-        or None when the message is not a rename command."""
+        """The new name requested by a chat rename command, sanitized
+        (and styled — see sanitize_assistant_name), or None when the
+        message is not a rename command. An explicit persona-add
+        command never reaches this (process_query gives it
+        precedence); story requests and questions never match."""
         text = (query or "").strip()
         if not text or text.endswith("?"):
             return None
+        low = text.lower()
+        if low.startswith((
+                "tell me a story", "tell a story", "write a story",
+                "write me a story", "tell me the story")):
+            return None
         m = self._ASSISTANT_RENAME_RE.match(text)
-        if not m:
+        if m:
+            candidate = self._clean_name_candidate(m.group(1))
+            return sanitize_assistant_name(candidate) if candidate else None
+        m = self._ASSISTANT_RENAME_GO_BY_RE.match(text)
+        if m:
+            candidate = self._clean_name_candidate(m.group(1))
+            if candidate and self._looks_like_new_name(
+                    candidate, demand_capital=False):
+                return sanitize_assistant_name(candidate)
             return None
-        candidate = m.group(1).strip().rstrip(".!").strip()
-        if not candidate:
-            return None
-        return sanitize_assistant_name(candidate)
+        m = self._ASSISTANT_RENAME_WEAK_RE.match(text)
+        if m:
+            candidate = self._clean_name_candidate(m.group(1))
+            if candidate and self._looks_like_new_name(
+                    candidate, demand_capital=True):
+                return sanitize_assistant_name(candidate)
+        return None
 
     def _handle_assistant_rename(self, new_name: str) -> str:
-        """Applies a chat rename command and returns the one-line
+        """Applies a confirmed chat rename and returns the one-line
         confirmation, spoken in the new name's first turn."""
         applied = self.set_assistant_name(new_name)
         return f"Done — I'll go by {applied} from now on."
+
+    def _ask_assistant_rename(self, new_name: str) -> str:
+        """Stashes a detected rename as the one-turn pending identity
+        change (replacing any pending persona addition — only one is
+        ever live) and returns the confirmation ask, showing the
+        styled name exactly as it will be used. Nothing changes yet."""
+        self._pending_persona_addition = None
+        self._pending_assistant_rename = new_name
+        return (
+            f"Want me to go by {new_name} from now on? "
+            "Say yes and it sticks.")
+
+    # Near-miss rename hint (Dec 17, 2026): a message can show clear
+    # rename intent toward the assistant without matching a pattern
+    # ("you should have a different name, like Rex", "I'm gonna call
+    # you Rex", "call yourself" with no name). Playing dumb helps no
+    # one — the reply teaches the working phrasings in one line.
+    # Nothing is renamed and nothing goes pending. The detector is
+    # deliberately narrow: name language aimed at the assistant
+    # ("your name", "yourself", "call you", "rename", ...) in an
+    # instruction-shaped message. The user's OWN name ("my name is
+    # X", "call me X", "I go by X") never fires it, nor do questions,
+    # story requests, or file operations ("rename the file").
+    _RENAME_HINT_REPLY = (
+        "If you want to change my name, try: 'call yourself Max' — "
+        "or 'name yourself Max', 'go by Max'.")
+
+    _RENAME_HINT_SIGNAL_RE = re.compile(
+        r"\b(?:your\s+name|yourself|call\s+you|name\s+you|rename"
+        r"|go\s+by|new\s+name|different\s+name|another\s+name"
+        r"|name\s+change)\b",
+        re.IGNORECASE)
+
+    def _is_rename_near_miss(self, query: str) -> bool:
+        """True when a message plainly aims at renaming the assistant
+        but matched no rename pattern — the case the hint answers."""
+        text = (query or "").strip()
+        if not text or text.endswith("?"):
+            return False
+        low = " ".join(text.lower().split())
+        # Questions and question-shaped openers are conversation,
+        # not instructions ("what's your name" is the canned path).
+        if low.startswith((
+                "what", "who", "why", "how", "when", "where", "is ",
+                "are ", "do ", "does ", "can ", "could ", "would ",
+                "did ", "should you")):
+            return False
+        # The user stating their OWN name is never a rename attempt.
+        if (re.search(r"\bmy\s+name\s+is\b", low)
+                or low.startswith((
+                    "my name", "call me", "i go by", "i'm called",
+                    "i am called"))):
+            return False
+        # Story requests belong to the story system.
+        if low.startswith((
+                "tell me a story", "tell a story", "write a story",
+                "write me a story", "tell me the story")):
+            return False
+        # File operations mention "rename" for other purposes.
+        if ("file" in low or "folder" in low
+                or re.search(r"\.[a-z0-9]{2,4}\b", low)):
+            return False
+        if not self._RENAME_HINT_SIGNAL_RE.search(low):
+            return False
+        # Instruction shape: an imperative opener, or a
+        # change-oriented word somewhere in the message. A bare
+        # mention ("I saw your name in the credits") has neither.
+        if low.startswith((
+                "call ", "name ", "rename ", "change ", "please ",
+                "go by ", "be called", "hey ", "ok ", "okay ")):
+            return True
+        return any(token in low for token in (
+            "should", "want", "gonna", "going to", "let's", "lets",
+            "please", "different", "another", "instead", "rather",
+            "prefer", "need", "new name"))
 
     # --- Persistent persona additions (Dec 17, 2026) -----------------
     # The user can teach the assistant a lasting trait in plain chat
@@ -5612,6 +5771,35 @@ class LuminAgent:
         r"|delete\s+your\s+persona\s+additions?)\.?$",
         re.IGNORECASE)
 
+    # Identity details (Dec 17, 2026): the parts of a name and the
+    # standing traits are persona additions too — appended to the
+    # same user-added section, never a rewrite. Component-name
+    # statements ("your middle name is X", "give yourself a last
+    # name: X") land as labeled bullets ("Middle name: X"); the
+    # PLAIN name ("your name is X") stays the rename flow and never
+    # matches here. Characteristic statements ("I want you to have
+    # X", "you should be X") land as instruction fragments.
+    _PERSONA_COMPONENT_NAME_RE = re.compile(
+        r"^(?:please\s+)?(?:your\s+(?:first|middle|last)\s+name\s+is"
+        r"|i\s+want\s+your\s+(?:first|middle|last)\s+name\s+to\s+be"
+        r"|give\s+yourself\s+a\s+(?:first|middle|last)\s+name)"
+        r"\s*[:,]?\s*(.+)$",
+        re.IGNORECASE)
+    _PERSONA_COMPONENT_WORD_RE = re.compile(
+        r"\b(first|middle|last)\s+name\b", re.IGNORECASE)
+    # The ambiguous one: "I want you to be X" is a persona trait
+    # ONLY when X is trait-shaped — a name-shaped X is claimed by
+    # the rename gate (see the yield in _extract_persona_addition).
+    _PERSONA_TRAIT_BE_RE = re.compile(
+        r"^(?:please\s+)?i\s+want\s+you\s+to\s+be\s+(.+)$",
+        re.IGNORECASE)
+    _PERSONA_TRAIT_HAVE_RE = re.compile(
+        r"^(?:please\s+)?i\s+want\s+you\s+to\s+have\s+(.+)$",
+        re.IGNORECASE)
+    _PERSONA_TRAIT_SHOULD_RE = re.compile(
+        r"^(?:please\s+)?you\s+should\s+be\s+(.+)$",
+        re.IGNORECASE)
+
     _PERSONA_YES = frozenset({
         "yes", "yeah", "yep", "yup", "do it", "go ahead", "sure",
         "ok", "okay", "yes please", "confirm", "yes do it",
@@ -5634,10 +5822,54 @@ class LuminAgent:
                 "tell me a story", "tell a story", "write a story",
                 "write me a story", "tell me the story")):
             return None
+        # Identity details: component names first (labeled bullets),
+        # then the characteristic shapes. All of these are persona
+        # additions; the plain name is the rename flow's, and the
+        # ambiguous "I want you to be X" yields to it when X is
+        # name-shaped.
+        m = self._PERSONA_COMPONENT_NAME_RE.match(text)
+        if m:
+            component = self._PERSONA_COMPONENT_WORD_RE.search(text)
+            value = self._clean_name_candidate(m.group(1))
+            if component and value:
+                label = component.group(1).capitalize()
+                return f"{label} name: {value}"[:300]
+            return None
+        m = self._PERSONA_TRAIT_BE_RE.match(text)
+        if m:
+            candidate = self._clean_name_candidate(m.group(1))
+            # "I want you to be CALLED X" is the rename's strong
+            # form, not a trait — yield to it.
+            if candidate.lower().startswith("called "):
+                return None
+            if candidate and self._looks_like_new_name(
+                    candidate, demand_capital=True):
+                return None  # name-shaped: the rename flow's turn
+            content = " ".join(f"be {m.group(1)}".split()).rstrip(".").strip()
+            return content[:300] if len(content) >= 2 else None
+        m = self._PERSONA_TRAIT_HAVE_RE.match(text)
+        if m:
+            content = " ".join(f"have {m.group(1)}".split()).rstrip(".").strip()
+            return content[:300] if len(content) >= 2 else None
+        m = self._PERSONA_TRAIT_SHOULD_RE.match(text)
+        if m:
+            content = " ".join(f"be {m.group(1)}".split()).rstrip(".").strip()
+            return content[:300] if len(content) >= 2 else None
         content = None
         m = self._PERSONA_ADD_PREFIX_RE.match(text)
         if m and m.group(1).strip():
             content = m.group(1).strip()
+            # The bare "from now on" branch yields to the rename
+            # command when its remainder is a name assignment
+            # ("from now on your name is X", "from now on you're X",
+            # "from now on you are called X") — that is a rename,
+            # not a persona trait. Explicit persona branches (add /
+            # put / update / remember / make) never yield.
+            remainder = low[7:].lstrip() if low.startswith("please ") else low
+            if remainder.startswith("from now on") and re.match(
+                    r"^(?:your\s+name\s+is|you're|you\s+are\s+called)\s+\S",
+                    m.group(1).strip(), re.IGNORECASE):
+                return None
         if content is None:
             m2 = self._PERSONA_ADD_SUFFIX_RE.match(text)
             if m2:
@@ -5661,28 +5893,38 @@ class LuminAgent:
 
     def _ask_persona_addition(self, content: str) -> str:
         """Stashes the detected addition as a one-turn pending state
-        and returns the confirmation ask. Nothing is written yet."""
+        and returns the confirmation ask. Nothing is written yet.
+        Stashing replaces any pending rename — only one pending
+        identity change is ever live."""
+        self._pending_assistant_rename = None
         self._pending_persona_addition = content
         return (
             f"Want me to add this to my persona: '{content}'? "
             "Say yes and it sticks.")
 
     def _resolve_pending_persona_addition(self, query: str):
-        """Resolves a pending persona addition against the user's
-        next message. Returns the one-line reply for a yes/no, or
-        None when there was nothing pending or the message is
-        something else entirely (the pending addition then expires,
-        dropped silently and never applied)."""
+        """Resolves the pending identity change — a persona addition
+        OR a chat rename, whichever was stashed last — against the
+        user's next message. Returns the one-line reply for a yes/no,
+        or None when nothing was pending or the message is something
+        else entirely (the pending change then expires, dropped
+        silently and never applied)."""
+        rename = getattr(self, "_pending_assistant_rename", None)
         pending = getattr(self, "_pending_persona_addition", None)
-        if not pending:
+        if rename is None and not pending:
             return None
+        self._pending_assistant_rename = None
         self._pending_persona_addition = None
         norm = " ".join((query or "").strip().lower().rstrip(".!").split())
         if norm in self._PERSONA_YES:
+            if rename is not None:
+                return self._handle_assistant_rename(rename)
             if self.add_persona_addition(pending):
                 return f"Done — added to my persona: '{pending}'."
             return "That didn't save — my persona file couldn't be written."
         if norm in self._PERSONA_NO:
+            if rename is not None:
+                return "Okay — dropped it. No name change."
             return "Okay — dropped it. Nothing added to my persona."
         return None
 
@@ -8341,10 +8583,10 @@ class LuminAgent:
         except Exception:
             pass
 
-        # Persistent persona additions (Dec 17, 2026): a pending
-        # addition from the previous turn is resolved FIRST — yes
-        # applies it, no drops it, anything else lets it expire
-        # (dropped, never applied) and this message is handled
+        # Pending identity changes (Dec 17, 2026): a pending persona
+        # addition or chat rename from the previous turn is resolved
+        # FIRST — yes applies it, no drops it, anything else lets it
+        # expire (dropped, never applied) and this message is handled
         # normally below.
         pending_reply = self._resolve_pending_persona_addition(original_user_query)
         if pending_reply is not None:
@@ -8367,7 +8609,20 @@ class LuminAgent:
         _persona_add = self._extract_persona_addition(
             original_user_query, _prev_user_query)
         _persona_reset = self._is_persona_reset(original_user_query)
+        # Rename detection (broad natural forms; see
+        # _extract_assistant_rename). An explicit persona-add
+        # command takes precedence — "add to your persona: your
+        # name is X" adds a trait, it does not rename.
+        _rename_to = None
         if _persona_add is None and not _persona_reset:
+            _rename_to = self._extract_assistant_rename(original_user_query)
+        # Near-miss rename intent (patterns missed it): the hint.
+        _rename_hint = (
+            _rename_to is None and _persona_add is None
+            and not _persona_reset
+            and self._is_rename_near_miss(original_user_query))
+        if (_persona_add is None and not _persona_reset
+                and _rename_to is None and not _rename_hint):
             self._last_user_query = original_user_query
 
         # Deep conversation? Decided once, up front: it changes the
@@ -8443,16 +8698,33 @@ class LuminAgent:
                 pass
             return thread_reply
 
-        # Assistant rename command ("call yourself X", "change your
-        # name to X", "rename yourself to X", "your name is X"): the
-        # name is the user's choice and applies at once — config,
-        # canned answers, prompts, and the UI title all read the same
-        # `assistant_name`. Questions about the name never match (see
-        # _extract_assistant_rename), so "who are you" / "what is your
-        # name" still reach the canned identity answer below.
-        rename_to = self._extract_assistant_rename(original_user_query)
-        if rename_to is not None:
-            reply = self._handle_assistant_rename(rename_to)
+        # Assistant rename command, in any natural wording ("name
+        # yourself X", "call yourself X", "I want you to be X",
+        # "go by X", ...): detect -> confirm -> apply, the persona
+        # pattern. Detection only ASKS — the rename is stashed as a
+        # one-turn pending state and applies (config, canned
+        # answers, prompts, UI title) solely if the user says yes
+        # on the next turn. Questions about the name never match
+        # (see _extract_assistant_rename), so "who are you" / "what
+        # is your name" still reach the canned identity answer.
+        if _rename_to is not None:
+            reply = self._ask_assistant_rename(_rename_to)
+            print(f"Agent Response: {reply}")
+            flush_stdout()
+            self.play_speech_response(reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(reply))
+            except Exception:
+                pass
+            return reply
+
+        # Near-miss rename intent: the user plainly tried to rename
+        # the assistant in words no pattern caught. Don't play dumb
+        # — one line teaching the phrasings that work. Nothing is
+        # renamed and nothing goes pending.
+        if _rename_hint:
+            reply = self._RENAME_HINT_REPLY
             print(f"Agent Response: {reply}")
             flush_stdout()
             self.play_speech_response(reply)
