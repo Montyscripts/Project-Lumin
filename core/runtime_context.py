@@ -14,6 +14,7 @@ import platform
 import datetime
 from typing import Dict, Any, Tuple, Optional, List
 from core.diagnostics import get_logger
+from core.prompts import DEFAULT_ASSISTANT_NAME, sanitize_assistant_name
 
 logger = get_logger("runtime_context")
 
@@ -135,6 +136,15 @@ class RuntimeContextManager:
                 return self.agent.active_model
         return "llama3.2:3b"
 
+    def get_assistant_name(self) -> str:
+        """The user-chosen assistant name from the agent (agent_config
+        `assistant_name`), sanitized, with the project default as the
+        fallback — same agent-attribute pattern as get_active_model."""
+        if self.agent:
+            return sanitize_assistant_name(
+                getattr(self.agent, "assistant_name", None))
+        return DEFAULT_ASSISTANT_NAME
+
     def get_capabilities_summary(self) -> str:
         """Generates structured summary of available capabilities."""
         if self.agent and hasattr(self.agent, "capabilities") and self.agent.capabilities:
@@ -248,7 +258,20 @@ class RuntimeContextManager:
                     logger.info(f"Initialized default context file: {fpath}")
                 except Exception as e:
                     logger.warning(f"Could not auto-create context file {fpath}: {e}")
-            
+
+            if fname == "IDENTITY.md":
+                # Renameable identity (Dec 17, 2026): when the identity
+                # in play is the built-in default (never user-edited),
+                # the generated context carries the configured assistant
+                # name. This is in-memory only — the on-disk file is
+                # never overwritten or migrated, and a user-edited
+                # IDENTITY.md is always used verbatim.
+                _name = self.get_assistant_name()
+                if _name != DEFAULT_ASSISTANT_NAME and content.strip() == DEFAULT_IDENTITY_CONTEXT.strip():
+                    content = content.replace(
+                        f"You are **{DEFAULT_ASSISTANT_NAME}**",
+                        f"You are **{_name}**")
+
             context_files[fname] = content
 
         return context_files

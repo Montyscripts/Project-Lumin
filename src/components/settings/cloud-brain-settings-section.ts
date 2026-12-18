@@ -124,6 +124,52 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
     return fromProviders || fromCfg || legacy || p.defaultModel;
   };
 
+  // Assistant identity (Dec 17, 2026): the assistant's name + saved
+  // profiles, stored in agent_config.json (assistant_name /
+  // assistant_profiles) and loaded/saved via the host's
+  // loadAssistantSettings / saveAssistantName / *AssistantProfile
+  // methods — the same /api/config save pattern as the cloud brain
+  // settings below. The agent re-reads the name every turn, so a save
+  // applies live; the title and chat labels update immediately.
+  if (!host.assistantSettingsLoaded && !host.assistantSettingsLoading && typeof host.loadAssistantSettings === 'function') {
+    host.loadAssistantSettings();
+  }
+  const assistantName: string = host.assistantName || '';
+  const displayName: string = host.assistantDisplayName || assistantName || 'LUMIN';
+  const profiles: Record<string, any> = host.assistantProfiles || {};
+  const profileNames = Object.keys(profiles).sort();
+  const nameStatus: string = host.assistantNameStatus || '';
+
+  const saveName = (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    soundFX.playClick();
+    if (typeof host.saveAssistantName === 'function') host.saveAssistantName(input.value);
+  };
+
+  const selectedProfile = (btn: HTMLElement): string => {
+    const sel = btn.closest('.assistant-profile-row')?.querySelector('select') as HTMLSelectElement | null;
+    return sel?.value || '';
+  };
+
+  const applyProfile = (e: Event) => {
+    const name = selectedProfile(e.currentTarget as HTMLElement);
+    if (!name) return;
+    soundFX.playClick();
+    if (typeof host.applyAssistantProfile === 'function') host.applyAssistantProfile(name);
+  };
+
+  const deleteProfile = (e: Event) => {
+    const name = selectedProfile(e.currentTarget as HTMLElement);
+    if (!name) return;
+    soundFX.playClick();
+    if (typeof host.deleteAssistantProfile === 'function') host.deleteAssistantProfile(name);
+  };
+
+  const saveProfile = () => {
+    soundFX.playClick();
+    if (typeof host.saveAssistantProfile === 'function') host.saveAssistantProfile();
+  };
+
   return html`
     <!-- Header Banner -->
     <div class="settings-tab-banner" id="cloud-brain-settings-banner">
@@ -138,6 +184,55 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
         </p>
       </div>
       <div class="settings-header-badge">${badge}</div>
+    </div>
+
+    <!-- Section 0: Assistant identity — name + saved profiles -->
+    <div class="form-section" id="assistant-identity-section">
+      <div class="form-section-header">
+        <h4 class="form-section-title">
+          <span class="section-icon">✨</span> Assistant name &amp; profiles
+        </h4>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">The project stays Lumin — the assistant's name is yours</span>
+      </div>
+      <label style="display: flex; align-items: center; gap: 10px; font-size: 0.9rem; flex-wrap: wrap;">
+        <span>Assistant name</span>
+        <input
+          type="text"
+          maxlength="40"
+          placeholder="LUMIN"
+          .value=${assistantName}
+          @change=${saveName}
+          style="padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15); min-width: 180px;"
+        />
+        <span style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8);">currently: <b>${displayName}</b></span>
+      </label>
+      <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
+        The name shows up in the top-left title, on the assistant's chat messages, in its answers and its
+        prompts — and you can also rename it from chat ("call yourself …"). Clear the field and save to go
+        back to the default. Changes apply on the next message, no restart needed.
+      </p>
+      <div class="assistant-profile-row" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px;">
+        <button
+          type="button"
+          class="action-btn"
+          @click=${saveProfile}
+          style="padding: 6px 12px; border-radius: 8px; cursor: pointer;"
+        >Save current as profile</button>
+        ${profileNames.length
+          ? html`
+            <select
+              style="padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15);"
+            >
+              ${profileNames.map((n) => html`<option value=${n}>${n}</option>`)}
+            </select>
+            <button type="button" class="action-btn" @click=${applyProfile} style="padding: 6px 12px; border-radius: 8px; cursor: pointer;">Apply</button>
+            <button type="button" class="action-btn" @click=${deleteProfile} style="padding: 6px 12px; border-radius: 8px; cursor: pointer;">Delete</button>
+          `
+          : html`<span style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8);">No saved profiles yet — a profile remembers the name and personality (IDENTITY.md) together.</span>`}
+      </div>
+      ${nameStatus
+        ? html`<p style="font-size: 0.82rem; margin: 8px 0 0;">${nameStatus}</p>`
+        : ''}
     </div>
 
     <!-- Section 1: On / off -->

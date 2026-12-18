@@ -1197,6 +1197,12 @@ const CONFIG_API_ALLOWLIST = new Set([
   'ffprobe_path',
   'user_system_prompt',
   'enable_mcp',
+  // Renameable assistant identity (Dec 17, 2026): the assistant's name
+  // and its saved profiles. The Python agent re-reads both from
+  // agent_config.json at the top of every turn, so a Settings save
+  // applies live on the next message.
+  'assistant_name',
+  'assistant_profiles',
   // Cloud Brain settings (enabled/provider/model) — the API key itself
   // is NOT a config key: it is saved via POST /api/connectors/set-key
   // and lives in agent_config.json -> mcp_api_keys, never in a config
@@ -1381,7 +1387,23 @@ app.post('/api/context', (req, res) => {
     }
     const { user, identity, memory, rules } = req.body || {};
     if (typeof user === 'string') fs.writeFileSync(path.join(contextDir, 'USER.md'), user, 'utf8');
-    if (typeof identity === 'string') fs.writeFileSync(path.join(contextDir, 'IDENTITY.md'), identity, 'utf8');
+    if (typeof identity === 'string') {
+      // Never silently destroy an edited identity file (Dec 17, 2026):
+      // before IDENTITY.md is overwritten with different content, the
+      // outgoing content is copied to IDENTITY.md.bak. Profile applies
+      // restore identity through this endpoint, so this is what makes
+      // switching personalities safe.
+      const identityPath = path.join(contextDir, 'IDENTITY.md');
+      try {
+        if (fs.existsSync(identityPath)) {
+          const previous = fs.readFileSync(identityPath, 'utf8');
+          if (previous !== identity) {
+            fs.writeFileSync(path.join(contextDir, 'IDENTITY.md.bak'), previous, 'utf8');
+          }
+        }
+      } catch (e) { /* backup is best-effort; the write below still proceeds */ }
+      fs.writeFileSync(identityPath, identity, 'utf8');
+    }
     if (typeof memory === 'string') fs.writeFileSync(path.join(contextDir, 'MEMORY.md'), memory, 'utf8');
     if (typeof rules === 'string') fs.writeFileSync(path.join(contextDir, 'RULES.md'), rules, 'utf8');
     res.json({ success: true, syncedAt: new Date().toISOString() });

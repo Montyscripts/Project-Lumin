@@ -310,6 +310,12 @@ export class GdmLiveAudio extends LitElement {
   }
   @state() private userName = localStorage.getItem('project_lumin_user_name') || 'You';
   @state() private systemName = localStorage.getItem('project_lumin_system_name') || 'LUMIN';
+  // The one name the UI shows for the assistant: the configured
+  // assistant_name when set, else the legacy systemName, else the
+  // project name.
+  private get assistantDisplayName(): string {
+    return this.assistantName || this.systemName || 'LUMIN';
+  }
   @state() private userAvatar = localStorage.getItem('project_lumin_user_avatar') || 'U';
   @state() private systemAvatar = localStorage.getItem('project_lumin_system_avatar') || 'S';
   @state() private isAutoLaunchOnWakeWord = localStorage.getItem('project_lumin_auto_launch_wake') === 'true';
@@ -362,6 +368,19 @@ export class GdmLiveAudio extends LitElement {
   @state() private cloudBrainLoading = false;
   @state() private cloudBrainSaving = false;
   @state() private cloudBrainKeyStatus = '';
+  // Renameable assistant identity (Dec 17, 2026): the assistant's name
+  // is the user's choice, stored in agent_config.json as
+  // `assistant_name` (GET/POST /api/config) with saved setups in
+  // `assistant_profiles`. assistantName is '' while unset — the
+  // display name then falls back to the legacy systemName, then to
+  // the project name. The top-left title and the chat speaker labels
+  // both render assistantDisplayName, so a rename shows up everywhere
+  // at once.
+  @state() private assistantName = '';
+  @state() private assistantProfiles: Record<string, any> = {};
+  @state() private assistantSettingsLoading = false;
+  @state() private assistantSettingsLoaded = false;
+  @state() private assistantNameStatus = '';
   // Threads (Dec 15, 2026): persistent conversation threads saved on
   // disk in agent_memory.json. Two actions in the UI: delete (removes
   // from disk for good) and keep (survives trimming/summarization).
@@ -5949,6 +5968,11 @@ export class GdmLiveAudio extends LitElement {
     // Initial backend model sync
     this.syncActiveModelFromBackend();
 
+    // Renameable identity: pick up the configured assistant name (and
+    // saved profiles) so the title and speaker labels are right from
+    // the first render.
+    this.loadAssistantSettings();
+
     // Subscribe to contextManager updates
     contextManager.subscribe(() => {
       this.requestUpdate();
@@ -6026,6 +6050,173 @@ export class GdmLiveAudio extends LitElement {
     } catch (e) {
       console.warn('Failed to sync cloud_brain to backend config:', e);
     }
+  }
+
+  // Renameable assistant identity (Dec 17, 2026): load / save the
+  // assistant name and saved profiles from agent_config.json via
+  // /api/config — the same save pattern as the Cloud Brain settings
+  // above. The Python agent re-reads the name at the top of every
+  // turn, so a save here applies live on the next chat message; the
+  // title and speaker labels re-render immediately from state.
+  private sanitizeAssistantName(raw: any): string {
+    if (typeof raw !== 'string') return '';
+    const cleaned = raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').replace(/\s+/g, ' ').trim();
+    return cleaned.slice(0, 40).trim();
+  }
+
+  private syncAssistantNameChrome() {
+    // Keep the legacy speaker-label state and the tab title in step
+    // with the configured name.
+    this.systemName = this.assistantDisplayName;
+    try {
+      localStorage.setItem('project_lumin_system_name', this.systemName);
+    } catch (e) {}
+    try {
+      document.title = this.assistantDisplayName;
+    } catch (e) {}
+  }
+
+  public async loadAssistantSettings() {
+    if (this.assistantSettingsLoading) return;
+    this.assistantSettingsLoading = true;
+    try {
+      const res = await fetch('/api/config');
+      if (res.ok) {
+        const data = await res.json();
+        const cfg = (data && data.config) || {};
+        this.assistantName = this.sanitizeAssistantName(cfg.assistant_name);
+        this.assistantProfiles =
+          cfg.assistant_profiles && typeof cfg.assistant_profiles === 'object'
+            ? cfg.assistant_profiles
+            : {};
+        this.assistantSettingsLoaded = true;
+        this.syncAssistantNameChrome();
+      }
+    } catch {
+      // Offline / unreachable: the section shows its own fallback text.
+    }
+    this.assistantSettingsLoading = false;
+    this.requestUpdate();
+  }
+
+  public async saveAssistantName(rawName: string) {
+    const applied = this.sanitizeAssistantName(rawName);
+    this.assistantName = applied;
+    this.syncAssistantNameChrome();
+    this.requestUpdate();
+    try {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assistant_name: applied }),
+      });
+      this.assistantNameStatus = applied
+        ? `Saved — the assistant is ${applied} now.`
+        : 'Saved — back to the default name.';
+    } catch (e) {
+      console.warn('Failed to sync assistant_name to backend config:', e);
+      this.assistantNameStatus = 'Could not reach the server — is Lumin running?';
+    }
+    this.requestUpdate();
+  }
+
+  // Saved profiles: a profile captures the current assistant name and
+  // the current personality text (lumin_context/IDENTITY.md, read via
+  // GET /api/context) into agent_config.json -> assistant_profiles.
+  // Applying one writes the name back through /api/config and the
+  // personality back through POST /api/context — and the server backs
+  // the outgoing IDENTITY.md up to IDENTITY.md.bak before overwriting
+  // it, so an edited identity file is never silently destroyed.
+  public async saveAssistantProfile() {
+    const pnameRaw = window.prompt('Save the current assistant as a profile named:');
+    const pname = (pnameRaw || '').replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim();
+    if (!pname) return;
+    let identity = '';
+    try {
+      const res = await fetch('/api/context');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.context && typeof data.context.identity === 'string') {
+          identity = data.context.identity;
+        }
+      }
+    } catch {
+      // Personality capture is best-effort; the name still saves.
+    }
+    const profiles = {
+      ...this.assistantProfiles,
+      [pname]: {
+        assistant_name: this.assistantName || 'LUMIN',
+        identity,
+        saved_at: new Date().toISOString(),
+      },
+    };
+    this.assistantProfiles = profiles;
+    this.requestUpdate();
+    try {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assistant_profiles: profiles }),
+      });
+      this.assistantNameStatus = `Profile "${pname}" saved.`;
+    } catch (e) {
+      console.warn('Failed to save assistant profile:', e);
+      this.assistantNameStatus = 'Could not reach the server — is Lumin running?';
+    }
+    this.requestUpdate();
+  }
+
+  public async applyAssistantProfile(pname: string) {
+    const entry = (this.assistantProfiles || {})[pname];
+    if (!entry) return;
+    const applied = this.sanitizeAssistantName(entry.assistant_name);
+    this.assistantName = applied;
+    this.syncAssistantNameChrome();
+    this.requestUpdate();
+    try {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assistant_name: applied }),
+      });
+      if (typeof entry.identity === 'string' && entry.identity.trim()) {
+        await fetch('/api/context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identity: entry.identity }),
+        });
+        // Resync the Context editor with what is now on disk.
+        try {
+          await contextManager.fetchServerContext();
+        } catch (e) {}
+      }
+      this.assistantNameStatus = `Profile "${pname}" applied.`;
+    } catch (e) {
+      console.warn('Failed to apply assistant profile:', e);
+      this.assistantNameStatus = 'Could not reach the server — is Lumin running?';
+    }
+    this.requestUpdate();
+  }
+
+  public async deleteAssistantProfile(pname: string) {
+    const profiles = { ...(this.assistantProfiles || {}) };
+    if (!(pname in profiles)) return;
+    delete profiles[pname];
+    this.assistantProfiles = profiles;
+    this.requestUpdate();
+    try {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assistant_profiles: profiles }),
+      });
+      this.assistantNameStatus = `Profile "${pname}" deleted.`;
+    } catch (e) {
+      console.warn('Failed to delete assistant profile:', e);
+      this.assistantNameStatus = 'Could not reach the server — is Lumin running?';
+    }
+    this.requestUpdate();
   }
 
   public async saveCloudBrainKey(key: string, provider: string = 'gemini') {
@@ -12711,7 +12902,7 @@ Available Effects:
                 <div class="transcription-speaker" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;">
                   <span style="display: flex; align-items: center; gap: 6px;">
                     ${this.renderAvatarIcon(entry.speaker)}
-                    <span style="font-weight: 600;">${entry.speaker === 'user' ? (this.userName || 'You') : (this.systemName || 'LUMIN')}</span>
+                    <span style="font-weight: 600;">${entry.speaker === 'user' ? (this.userName || 'You') : this.assistantDisplayName}</span>
                     ${entry.text && !entry.isLoading ? html`
                       <button
                         class="msg-copy-btn"
@@ -13611,7 +13802,7 @@ Available Effects:
             @click=${this.handleLuminTitleClick} 
             title="LUMIN AI Workstation"
           >
-            <span class="brand-title-compact">LUMIN</span>
+            <span class="brand-title-compact">${this.assistantDisplayName}</span>
           </div>
 
           ${this.unrestrictedMode ? html`

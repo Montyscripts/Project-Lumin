@@ -167,6 +167,8 @@ except ImportError:
 
 from core.prompts import (
     SYSTEM_PROMPT,
+    DEFAULT_ASSISTANT_NAME,
+    sanitize_assistant_name,
     UNCENSORED_DIRECTIVE,
     PERSONA_VOICE_DIRECTIVE,
     SIMPLE_LANGUAGE_DIRECTIVE,
@@ -313,6 +315,7 @@ class LuminAgent:
         self.router_suggestions = self.config.get("router_suggestions", True)
         self.enable_mcp = self.config.get("enable_mcp", False)
         self.user_system_prompt = self.config.get("user_system_prompt", "")
+        self.assistant_name = sanitize_assistant_name(self.config.get("assistant_name"))
         self.mcp_server = None
         self.last_analyzed_file = None
         self.last_analyzed_content = None
@@ -572,6 +575,7 @@ class LuminAgent:
                     self.force_model = cfg.get("force_model", None)
                     self.enable_mcp = cfg.get("enable_mcp", False)
                     self.user_system_prompt = cfg.get("user_system_prompt", "")
+                    self.assistant_name = sanitize_assistant_name(cfg.get("assistant_name"))
                     self.cloud_brain_config = self._read_cloud_brain_config(cfg)
             except Exception as e:
                 logger.error(f"Error loading agent config: {e}")
@@ -598,6 +602,14 @@ class LuminAgent:
             cfg["force_model"] = self.force_model
             cfg["enable_mcp"] = self.enable_mcp
             cfg["user_system_prompt"] = self.user_system_prompt
+            cfg["assistant_name"] = self._assistant_name()
+            # Assistant profiles (Dec 17, 2026): same pattern as
+            # cloud_brain below — the dict is refreshed from disk at
+            # the top of every turn, so writing it back never clobbers
+            # a Settings-side change with a stale copy.
+            _profiles = self.config.get("assistant_profiles") if isinstance(getattr(self, "config", None), dict) else None
+            if isinstance(_profiles, dict):
+                cfg["assistant_profiles"] = _profiles
             # Cloud Brain settings the agent itself changed (a selector
             # lock flips enabled on) must persist too — the dict is
             # refreshed from disk before any agent-side edit, so this
@@ -638,6 +650,7 @@ class LuminAgent:
             resource_governor=getattr(self, "resource_governor", None),
             deep_conversation=deep_conversation,
             casual=casual,
+            assistant_name=getattr(self, "assistant_name", None),
         )
 
     def _is_deep_conversation(self, query: str, task: str = "other") -> bool:
@@ -1421,7 +1434,7 @@ class LuminAgent:
         return res
 
     _IDENTITY_QUESTION_RE = re.compile(
-        r"\b(who\s+are\s+you|what\s+are\s+you|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b")
+        r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b")
 
     def _is_identity_question(self, query: str) -> bool:
         """True when the user actually asked who/what the agent is —
@@ -1440,7 +1453,7 @@ class LuminAgent:
         if len(clean) > 600:
             return False
         low = clean.lower()
-        if not low.startswith("i am lumin"):
+        if not low.startswith(f"i am {self._assistant_name().lower()}"):
             return False
         markers = (
             "high-fidelity", "high fidelity", "local-first", "fully local",
@@ -3102,8 +3115,8 @@ class LuminAgent:
             ]
             return "- " + "\n- ".join(important)
 	            # --- Identity (Who are you) ---
-        if re.search(r"\b(who\s+are\s+you|what\s+are\s+you|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b", low):
-            return "I am LUMIN, a high-fidelity local-first AI software engineering partner that runs entirely on your machine using Ollama."
+        if re.search(r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b", low):
+            return f"I am {self._assistant_name()}, a high-fidelity local-first AI software engineering partner that runs entirely on your machine using Ollama."
 
         # --- Grounded answer for uploaded documents / PDFs ---
         if hasattr(self, "upload_pipeline") and self.upload_pipeline:
@@ -4524,7 +4537,7 @@ class LuminAgent:
         
         # Conversational greetings & chit-chat checks
         if any(w in low for w in ("hello", "hi", "hey", "greetings", "good morning", "good afternoon", "good evening", "howdy")):
-            return f"Hello! I am LUMIN, your local AI desktop assistant. How can I assist you today? ({time_str})"
+            return f"Hello! I am {self._assistant_name()}, your local AI desktop assistant. How can I assist you today? ({time_str})"
         if "how are you" in low or "how was your day" in low or "how's it going" in low or "how do you do" in low:
             return f"I'm doing great and ready to help! All system capabilities are active. To enable full AI chat capabilities, make sure Ollama is installed with a model like `llama3.2:3b`. What would you like to work on?"
         
@@ -5455,6 +5468,177 @@ class LuminAgent:
                 self.cloud_brain_config = self._read_cloud_brain_config(cfg)
             except Exception as e:
                 logger.error(f"Error refreshing cloud brain config: {e}")
+
+    # --- Renameable assistant identity (Dec 17, 2026) -----------------
+    # The project is Lumin; the assistant's NAME is the user's choice.
+    # It lives in agent_config.json as `assistant_name`, is sanitized
+    # on every read/write, and falls back to the project name. With the
+    # default in place, every user-facing string is byte-identical to
+    # the pre-rename behavior.
+
+    def _assistant_name(self) -> str:
+        """The configured assistant name, sanitized, defaulting to the
+        project name when unset or unusable."""
+        return sanitize_assistant_name(getattr(self, "assistant_name", None))
+
+    def set_assistant_name(self, name) -> str:
+        """Sets, persists, and applies the assistant name. Returns the
+        name actually applied (after sanitizing)."""
+        applied = sanitize_assistant_name(name)
+        self.assistant_name = applied
+        if isinstance(getattr(self, "config", None), dict):
+            self.config["assistant_name"] = applied
+        self._save_config()
+        logger.info(f"Assistant name updated and persisted: {applied!r}.")
+        return applied
+
+    def _refresh_assistant_name_from_config(self):
+        """Re-reads assistant_name (and assistant_profiles) from
+        agent_config.json so Settings UI changes apply on the next
+        turn without restarting the agent — the same live-sync pattern
+        as the cloud-brain refresh above."""
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                self.assistant_name = sanitize_assistant_name(cfg.get("assistant_name"))
+                if isinstance(getattr(self, "config", None), dict):
+                    self.config["assistant_name"] = self.assistant_name
+                    profiles = cfg.get("assistant_profiles")
+                    if isinstance(profiles, dict):
+                        self.config["assistant_profiles"] = profiles
+            except Exception as e:
+                logger.error(f"Error refreshing assistant name from config: {e}")
+
+    # Chat rename commands: an explicit instruction to take a new name
+    # ("call yourself X", "change your name to X", "rename yourself
+    # to X", "your name is X"). Anchored at the start of the message
+    # and never fired by a question (trailing "?"), so asking ABOUT the
+    # name — "what is your name", "who are you" — still reaches the
+    # canned identity answer untouched.
+    _ASSISTANT_RENAME_RE = re.compile(
+        r"^(?:please\s+)?(?:call\s+yourself|change\s+your\s+name\s+to|"
+        r"rename\s+yourself\s+to|your\s+name\s+is)\s+(.+)$",
+        re.IGNORECASE)
+
+    def _extract_assistant_rename(self, query: str):
+        """The new name requested by a chat rename command, sanitized,
+        or None when the message is not a rename command."""
+        text = (query or "").strip()
+        if not text or text.endswith("?"):
+            return None
+        m = self._ASSISTANT_RENAME_RE.match(text)
+        if not m:
+            return None
+        candidate = m.group(1).strip().rstrip(".!").strip()
+        if not candidate:
+            return None
+        return sanitize_assistant_name(candidate)
+
+    def _handle_assistant_rename(self, new_name: str) -> str:
+        """Applies a chat rename command and returns the one-line
+        confirmation, spoken in the new name's first turn."""
+        applied = self.set_assistant_name(new_name)
+        return f"Done — I'll go by {applied} from now on."
+
+    # --- Assistant profiles (Dec 17, 2026) ----------------------------
+    # A profile is a saved assistant setup the user can switch back
+    # to: the assistant name plus the personality text (the current
+    # lumin_context/IDENTITY.md content). Profiles live in
+    # agent_config.json under `assistant_profiles`. Applying one
+    # restores name + personality together; the outgoing IDENTITY.md
+    # is first copied to IDENTITY.md.bak so a user's edited identity
+    # file is never silently destroyed.
+
+    @staticmethod
+    def _sanitize_profile_name(value) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = "".join(ch if (ch.isprintable() or ch == " ") else " " for ch in value)
+        return " ".join(cleaned.split())[:60].strip()
+
+    def _assistant_profiles(self) -> dict:
+        profiles = self.config.get("assistant_profiles") if isinstance(getattr(self, "config", None), dict) else None
+        return profiles if isinstance(profiles, dict) else {}
+
+    def _identity_context_path(self) -> str:
+        return os.path.join(self.base_dir, "lumin_context", "IDENTITY.md")
+
+    def _read_identity_context(self):
+        try:
+            path = self._identity_context_path()
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    return f.read()
+        except Exception as e:
+            logger.error(f"Error reading identity context: {e}")
+        return None
+
+    def save_assistant_profile(self, profile_name):
+        """Saves the current name + personality text under a profile
+        name. Returns the stored profile name, or None if the name is
+        unusable."""
+        pname = self._sanitize_profile_name(profile_name)
+        if not pname:
+            return None
+        profiles = dict(self._assistant_profiles())
+        profiles[pname] = {
+            "assistant_name": self._assistant_name(),
+            "identity": self._read_identity_context() or "",
+            "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        if isinstance(getattr(self, "config", None), dict):
+            self.config["assistant_profiles"] = profiles
+        self._save_config()
+        logger.info(f"Assistant profile saved: {pname!r}.")
+        return pname
+
+    def apply_assistant_profile(self, profile_name):
+        """Restores a saved profile: writes its personality text back
+        to lumin_context/IDENTITY.md (backing the outgoing file up to
+        IDENTITY.md.bak first) and applies its assistant name.
+        Returns the profile name applied, or None if not found."""
+        profiles = self._assistant_profiles()
+        pname = self._sanitize_profile_name(profile_name)
+        entry = profiles.get(pname) if pname else None
+        if entry is None:
+            # Tolerate an exact unsanitized key match as well.
+            entry = profiles.get(profile_name) if isinstance(profile_name, str) else None
+            pname = profile_name if entry is not None else pname
+        if not isinstance(entry, dict):
+            return None
+        identity = entry.get("identity")
+        if isinstance(identity, str) and identity.strip():
+            try:
+                path = self._identity_context_path()
+                current = self._read_identity_context()
+                if current is not None and current != identity:
+                    with open(path + ".bak", "w", encoding="utf-8") as f:
+                        f.write(current)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(identity)
+            except Exception as e:
+                logger.error(f"Error applying profile identity: {e}")
+                return None
+        self.set_assistant_name(entry.get("assistant_name"))
+        logger.info(f"Assistant profile applied: {pname!r}.")
+        return pname
+
+    def delete_assistant_profile(self, profile_name) -> bool:
+        """Removes a saved profile. Returns True when one was deleted."""
+        profiles = dict(self._assistant_profiles())
+        pname = self._sanitize_profile_name(profile_name)
+        removed = False
+        for key in (pname, profile_name):
+            if key in profiles:
+                del profiles[key]
+                removed = True
+        if removed:
+            if isinstance(getattr(self, "config", None), dict):
+                self.config["assistant_profiles"] = profiles
+            self._save_config()
+        return removed
 
     def _locked_cloud_provider(self):
         """The provider the selector lock names, or None when the
@@ -7419,6 +7603,15 @@ class LuminAgent:
 
     def play_speech_response(self, text: str):
         """Synthesizes text input to local speakers with local-first priority (LocalTTSEngine -> optional Cloud Edge-TTS)."""
+        # Direct-command turns hand speech the tool's raw ToolResult
+        # (Dec 17, 2026): _execute_single_intent returns execute_tool's
+        # ToolResult unconverted, process_query passes it straight here,
+        # and _strip_tts_meta's regex died on it — "expected string or
+        # bytes-like object, got 'ToolResult'" printed as a System Error
+        # after every successful "open youtube". Render any non-string
+        # to its display text at this boundary, before the regex work.
+        if not isinstance(text, str):
+            text = _tool_result_to_display(text)
         cfg = self.tool_registry._get_config()
         tts_mode = cfg.get("tts_mode", getattr(self, "tts_mode", "full"))
         if not getattr(self, "tts_enabled", True) or tts_mode == "off":
@@ -7900,6 +8093,7 @@ class LuminAgent:
         """Standard pipeline: retrieve memory context, classify, route, execute, and respond."""
         self._refresh_force_model_from_config()
         self._refresh_cloud_brain_config_from_config()
+        self._refresh_assistant_name_from_config()
         query = query.strip() if isinstance(query, str) else str(query)
         if not query:
             return
@@ -8002,6 +8196,26 @@ class LuminAgent:
             except Exception:
                 pass
             return thread_reply
+
+        # Assistant rename command ("call yourself X", "change your
+        # name to X", "rename yourself to X", "your name is X"): the
+        # name is the user's choice and applies at once — config,
+        # canned answers, prompts, and the UI title all read the same
+        # `assistant_name`. Questions about the name never match (see
+        # _extract_assistant_rename), so "who are you" / "what is your
+        # name" still reach the canned identity answer below.
+        rename_to = self._extract_assistant_rename(original_user_query)
+        if rename_to is not None:
+            reply = self._handle_assistant_rename(rename_to)
+            print(f"Agent Response: {reply}")
+            flush_stdout()
+            self.play_speech_response(reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(reply))
+            except Exception:
+                pass
+            return reply
 
         # Check for direct text paste OR large pasted code/text input
         low_query_check = query.strip().lower()

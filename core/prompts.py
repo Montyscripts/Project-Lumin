@@ -6,6 +6,26 @@ Provides centralized prompt construction, safety taxonomy, and dynamic directive
 import re
 from typing import Any, Dict, List, Optional
 
+# Assistant display name (Dec 17, 2026): the assistant's name is the
+# user's choice, stored in agent_config.json as `assistant_name` and
+# carried into the prompts at assembly time. The default is the
+# project's own name; while the default is configured, every prompt
+# produced here is byte-identical to the pre-rename text.
+DEFAULT_ASSISTANT_NAME = "LUMIN"
+_ASSISTANT_NAME_MAX_LEN = 40
+
+
+def sanitize_assistant_name(value) -> str:
+    """Normalizes a user-chosen assistant name: trims whitespace,
+    strips newlines/control characters, caps the length, and falls
+    back to the default name when nothing usable remains."""
+    if not isinstance(value, str):
+        return DEFAULT_ASSISTANT_NAME
+    cleaned = "".join(ch if (ch.isprintable() or ch == " ") else " " for ch in value)
+    cleaned = " ".join(cleaned.split())
+    cleaned = cleaned[:_ASSISTANT_NAME_MAX_LEN].strip()
+    return cleaned or DEFAULT_ASSISTANT_NAME
+
 SYSTEM_PROMPT = """Grounding Rule: You are connected to a real application with a 3D visualizer. 
 PROJECT FILE ACCESS:
 - You are running inside a local project workspace.
@@ -421,6 +441,18 @@ CASUAL_SYSTEM_PROMPT = (
 )
 
 
+def casual_system_prompt(assistant_name: Optional[str] = None) -> str:
+    """The casual-turn system prompt carrying the configured assistant
+    name. With the default name this returns CASUAL_SYSTEM_PROMPT
+    unchanged — the Dec 16 short-plain-paragraph design is untouched;
+    only the name token is swapped."""
+    name = sanitize_assistant_name(assistant_name)
+    if name == DEFAULT_ASSISTANT_NAME:
+        return CASUAL_SYSTEM_PROMPT
+    return CASUAL_SYSTEM_PROMPT.replace(
+        f"You are {DEFAULT_ASSISTANT_NAME},", f"You are {name},", 1)
+
+
 # Short restatement of the DIRECT FIRST-PERSON ANSWERS rule, appended at
 # the very end of every assembled system prompt so it is the last
 # instruction the model reads. A custom system prompt is prepended ahead
@@ -456,6 +488,7 @@ def assemble_effective_system_prompt(
     resource_governor: Optional[Any] = None,
     deep_conversation: bool = False,
     casual: bool = False,
+    assistant_name: Optional[str] = None,
 ) -> str:
     """
     Constructs the full system prompt by combining:
@@ -477,6 +510,11 @@ def assemble_effective_system_prompt(
        only CASUAL_SYSTEM_PROMPT, one short plain paragraph. The full
        prompt is what the weak 3B echoed verbatim and misapplied, so a
        casual turn must never see it.
+    10. assistant_name (Dec 17, 2026): the user-chosen assistant name.
+        It is carried into the casual prompt's identity line and into
+        the custom prompt's "You are <name>" identity assertion. With
+        the default name (or None) the output is byte-identical to the
+        pre-rename assembly.
     """
     if casual:
         # Casual/chat turns get ONLY the short casual prompt. The full
@@ -488,9 +526,16 @@ def assemble_effective_system_prompt(
         # new". A short plain paragraph is all a casual turn needs —
         # there is nothing to echo, and the honesty guidance is scoped
         # to facts only, so a greeting never gets an "I don't know".
-        return CASUAL_SYSTEM_PROMPT
+        return casual_system_prompt(assistant_name)
 
     user_prompt = (user_system_prompt or "").strip()
+    _name = sanitize_assistant_name(assistant_name)
+    if _name != DEFAULT_ASSISTANT_NAME and user_prompt:
+        # The custom prompt's identity assertion ("You are LUMIN — ...")
+        # carries the configured name. Only that exact assertion is
+        # rewritten; the rest of the user's own text stays untouched.
+        user_prompt = user_prompt.replace(
+            f"You are {DEFAULT_ASSISTANT_NAME}", f"You are {_name}")
     base_prompt = f"{user_prompt}\n\n{SYSTEM_PROMPT}" if user_prompt else SYSTEM_PROMPT
 
     if system_prompt_extension:
