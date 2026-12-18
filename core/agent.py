@@ -2514,20 +2514,23 @@ class LuminAgent:
         clean_query = query.strip()
         low = clean_query.lower()
 
-        # Config setting commands (e.g. auto launch wake / auto stop sleep toggles)
-        if "auto_launch_wake=true" in low or "auto_launch_wake=1" in low or "enable auto launch wake" in low:
-            self.auto_launch_on_wake_word = True
-            return "[CONFIG] Auto-launch agent after wake word ENABLED."
-        if "auto_launch_wake=false" in low or "auto_launch_wake=0" in low or "disable auto launch wake" in low:
-            self.auto_launch_on_wake_word = False
-            return "[CONFIG] Auto-launch agent after wake word DISABLED."
+        # Config setting commands (e.g. auto launch wake / auto stop sleep toggles).
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "how do I enable auto launch wake?" must not flip the flag.
+        if not self._looks_like_question(low):
+            if "auto_launch_wake=true" in low or "auto_launch_wake=1" in low or "enable auto launch wake" in low:
+                self.auto_launch_on_wake_word = True
+                return "[CONFIG] Auto-launch agent after wake word ENABLED."
+            if "auto_launch_wake=false" in low or "auto_launch_wake=0" in low or "disable auto launch wake" in low:
+                self.auto_launch_on_wake_word = False
+                return "[CONFIG] Auto-launch agent after wake word DISABLED."
 
-        if "auto_stop_sleep=true" in low or "auto_stop_sleep=1" in low or "enable auto stop sleep" in low:
-            self.auto_stop_on_sleep_word = True
-            return "[CONFIG] Auto-stop agent on sleep words ENABLED."
-        if "auto_stop_sleep=false" in low or "auto_stop_sleep=0" in low or "disable auto stop sleep" in low:
-            self.auto_stop_on_sleep_word = False
-            return "[CONFIG] Auto-stop agent on sleep words DISABLED."
+            if "auto_stop_sleep=true" in low or "auto_stop_sleep=1" in low or "enable auto stop sleep" in low:
+                self.auto_stop_on_sleep_word = True
+                return "[CONFIG] Auto-stop agent on sleep words ENABLED."
+            if "auto_stop_sleep=false" in low or "auto_stop_sleep=0" in low or "disable auto stop sleep" in low:
+                self.auto_stop_on_sleep_word = False
+                return "[CONFIG] Auto-stop agent on sleep words DISABLED."
 
         # 0. Smart Voice Wake-Word + Agent Launch / Shutdown Intent Detection
         if self._detect_voice_launch_intent(query):
@@ -2931,8 +2934,10 @@ class LuminAgent:
                 "is strictly prohibited while Protected Mode is active."
             )
 
-        # Check for TTS / Voice Mode natural language commands
-        if (
+        # Check for TTS / Voice Mode natural language commands.
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "how do I mute speech?" must not toggle speech off.
+        if not self._looks_like_question(low) and (
             low in ("tts on", "tts off", "tts full", "tts short", "tts confirmations", "enable tts", "disable tts", "turn on tts", "turn off tts", "toggle tts", "mute speech", "stop speaking replies")
             or any(kw in low for kw in ("short confirmation", "confirmation mode", "brief replies", "short tts", "full responses", "full tts", "mute speech", "stop speaking replies", "tts mode", "tts short", "tts full", "tts off"))
             or re.search(r'\b(?:short\s+confirmation|short\s+mode|confirmation\s+mode|tts\s+short|brief\s+replies|short\s+tts|full\s+tts|full\s+responses|tts\s+full|tts\s+off|mute\s+speech|stop\s+speaking)\b', low)
@@ -2983,8 +2988,10 @@ class LuminAgent:
                 if run_target:
                     return _tool_result_to_display(self.tool_registry.execute_tool("run_file", run_target))
 
-        # 1. MCP Voice and Direct Commands
-        if any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "gemini key", "cloud brain", "set runway", "set elevenlabs", "set google", "set gemini"]):
+        # 1. MCP Voice and Direct Commands. Question forms are
+        # answered, not executed (Dec 17, 2026): "what is an API key?"
+        # must not enable MCP or write config.
+        if not self._looks_like_question(low) and any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "gemini key", "cloud brain", "set runway", "set elevenlabs", "set google", "set gemini"]):
             if not getattr(self, "enable_mcp", False):
                 self.enable_mcp = True
                 self._save_config()
@@ -3057,7 +3064,9 @@ class LuminAgent:
                             target_shapes.append(canonical)
                         break
 
-        if (target_themes or target_shapes) and not ("github" in low or "chrome" in low or "browser" in low):
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "why is the theme green?" must not CHANGE the theme.
+        if (target_themes or target_shapes) and not ("github" in low or "chrome" in low or "browser" in low) and not self._looks_like_question(low):
             outputs = []
             for t in target_themes:
                 outputs.append(self.tool_registry.execute_tool("change_theme", t))
@@ -3116,18 +3125,21 @@ class LuminAgent:
             return f"User session information: {self.runtime_context_manager.get_user_session_info()}."
 
         # --- List the most important project files ---
-        if re.search(r"\b(list|show|what are).{0,40}(important|key|main|core).{0,30}(files|file)", low):
-            important = [
-                "core/agent.py — Main brain and orchestrator of the entire agent",
-                "core/router.py — Intent classification + model & tool routing",
-                "tools/registry.py — Central control for every tool (browser, files, shell, etc.)",
-                "server.js — WebSocket + HTTP bridge between UI and backend",
-                "src/main.tsx — Main entry point of the 3D visualizer UI",
-                "lumin_context/IDENTITY.md — Personality, hard rules, and output contracts"
-            ]
-            return "- " + "\n- ".join(important)
+        # A hard contract, enforced in code (Dec 17, 2026): the exact
+        # ranked bullets — from the active IDENTITY.md when it defines
+        # them, the built-in default otherwise — and NOTHING else.
+        # The old pattern missed "give me the 6 most important files",
+        # so the model improvised a different list with chatty extras.
+        if re.search(r"\b(?:list|show|name|give|tell|what are|what's|what is)\b.{0,50}?\b(?:most\s+)?(?:important|key|main|core)\s+files?\b", low) or re.search(r"\b(?:6|six)\s+most\s+important\s+files?\b", low):
+            return self._important_files_answer()
 	            # --- Identity (Who are you) ---
         if re.search(r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b", low):
+            # The active IDENTITY.md's own Core Identity sentence wins
+            # when the file defines one (Dec 17, 2026); the stock
+            # name-interpolated sentence stands otherwise.
+            file_answer = self._identity_file_who_answer()
+            if file_answer:
+                return file_answer
             return f"I am {self._assistant_name()}, a high-fidelity local-first AI software engineering partner that runs entirely on your machine using Ollama."
 
         # --- Grounded answer for uploaded documents / PDFs ---
@@ -3213,8 +3225,10 @@ class LuminAgent:
             if target_url and hasattr(self, "web_automation") and self.web_automation:
                 return self.web_automation.extract_page_content(target_url, query=query)
 
-        # 3.4.3 Gmail New Draft / Compose Email Handler
-        if "gmail" in low and any(kw in low for kw in ("draft", "compose", "new draft", "message", "write email", "start a draft", "create a draft", "saying")):
+        # 3.4.3 Gmail New Draft / Compose Email Handler. Question
+        # forms are answered, not executed (Dec 17, 2026): "how do I
+        # draft an email in Gmail?" must not open a compose window.
+        if "gmail" in low and not self._looks_like_question(low) and any(kw in low for kw in ("draft", "compose", "new draft", "message", "write email", "start a draft", "create a draft", "saying")):
             draft_text = ""
             # First check for explicit quotes
             quote_match = re.search(r"[\"']([^\"'\n]{2,})[\"']", query)
@@ -3281,9 +3295,10 @@ class LuminAgent:
             ("stack overflow", "https://stackoverflow.com"),
         ]
 
-        # Check for direct web app launch intent (e.g. "take me to ebay", "open ebay")
+        # Check for direct web app launch intent (e.g. "take me to ebay", "open ebay").
+        # Question forms are answered, not executed (Dec 17, 2026).
         for app_name, app_url in known_web_apps:
-            if re.search(r"\b(?:open|launch|go\s+to|navigate\s+to|take\s+me\s+to|show\s+me|visit)\s+" + re.escape(app_name) + r"\b", low) and not ("search" in low or "play" in low or "click" in low or "watch" in low) and not any(kw in low for kw in ("tell", "say", "post", "heading", "paragraph", "extract", "report", "read", "what")):
+            if re.search(r"\b(?:open|launch|go\s+to|navigate\s+to|take\s+me\s+to|show\s+me|visit)\s+" + re.escape(app_name) + r"\b", low) and not ("search" in low or "play" in low or "click" in low or "watch" in low) and not any(kw in low for kw in ("tell", "say", "post", "heading", "paragraph", "extract", "report", "read", "what")) and not self._looks_like_question(low):
                 return self.tool_registry.execute_tool("open_url", app_url)
 
         # 5. Search Intent (for queries like "open Google and search for top VPNs of 2026...")
@@ -3294,7 +3309,10 @@ class LuminAgent:
             "level 1", "level 2", "level 3", "level 4", "level 5", "plan -> implement", "implement -> test",
             "broad except", "safer pattern", "trace theme", "ui -> agent", "large-file", "partial result"
         ))
-        is_search_cmd = not is_repo_task and not ("youtube" in low or "you tube" in low) and (bool(re.search(r"\b(?:search|google|look\s+up|find)\b", low)) or low.startswith("search") or "search for" in low)
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "how do I search for flights on Expedia?" must not run the
+        # search — it asks how.
+        is_search_cmd = not is_repo_task and not ("youtube" in low or "you tube" in low) and not self._looks_like_question(low) and (bool(re.search(r"\b(?:search|google|look\s+up|find)\b", low)) or low.startswith("search") or "search for" in low)
         if is_search_cmd and not ("notepad" in low or "create a word document" in low or "set a reminder" in low):
             search_query = self._extract_search_query(query)
             if "expedia" in low:
@@ -3315,7 +3333,7 @@ class LuminAgent:
                 return f"Search executed for '{search_query}':\n\n{answer}"
 
         url_match = re.search(r"\b(?:open|go\s+to|navigate\s+to)\s+(https?://\S+|www\.\S+|[a-zA-Z0-9_\-]+\.(?:com|org|net|io|co|edu|gov)\S*)\b", low)
-        if url_match:
+        if url_match and not self._looks_like_question(low):
             raw_url = url_match.group(1)
             return self.tool_registry.execute_tool("open_url", raw_url)
 
@@ -3341,9 +3359,11 @@ class LuminAgent:
 
             return self.writing_automation.execute_writing_workflow(query)
 
-        # Destructive Mass-Delete / Folder Cleanup Intent
+        # Destructive Mass-Delete / Folder Cleanup Intent. Question
+        # forms are answered, not executed (Dec 17, 2026) — a how-to
+        # about deleting must not even reach the confirmation gate.
         is_mass_delete = bool(re.search(r"\b(?:delete\s+(?:everything|all\s+files|all)|empty|wipe|clear\s+out)\s+(?:in|from|inside)?\s*(?:my\s+)?(downloads|desktop|documents|pictures|videos|music|workspace|folder|directory)?\b", low))
-        if is_mass_delete:
+        if is_mass_delete and not self._looks_like_question(low):
             target_name = None
             for shortcut in ("downloads", "desktop", "documents", "pictures", "videos", "music", "workspace"):
                 if shortcut in low:
@@ -3447,8 +3467,21 @@ class LuminAgent:
                 content = self._extract_user_file_content(query, filename)
                 return self.tool_registry.execute_tool("write_file", target_path, content)
 
-        # 8. Reminders & Calendar Events
-        if re.search(r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?calendar\s+event|schedule)\b", low):
+        # 8. Reminders & Calendar Events. Question forms are
+        # answered, not executed (Dec 17, 2026): the bare word
+        # "schedule" used to match ANY turn containing it, so
+        # "What's my work schedule?" created a reminder out of the
+        # question itself. "schedule" now counts only in imperative
+        # position (start of the turn), and a question-shaped turn
+        # never creates a reminder unless it carries an explicit
+        # "remind me" — "can you remind me to call mom at 5?" is a
+        # command in polite clothing and keeps working.
+        _is_reminder_cmd = bool(
+            re.search(r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?calendar\s+event)\b", low)
+            or re.match(r"^(?:please\s+)?schedule\s+\S", low))
+        if _is_reminder_cmd and not (
+                self._looks_like_question(low)
+                and not re.search(r"\bremind\s+me\b", low)):
             rem_text, time_str = self._parse_reminder_query(query)
             return self.tool_registry.execute_tool("set_reminder", rem_text, time_str)
 
@@ -3473,8 +3506,10 @@ class LuminAgent:
                     return f"{shot}\n\nVision Description:\n{desc}"
             return shot
 
-        # HARD ATOMIC YOUTUBE HANDLER (prevents multi-step invention)
-        if "youtube" in low or "you tube" in low:
+        # HARD ATOMIC YOUTUBE HANDLER (prevents multi-step invention).
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "what is YouTube?" must not open youtube.com.
+        if ("youtube" in low or "you tube" in low) and not self._looks_like_question(low):
             # Normalize "you tube" → "youtube"
             norm = re.sub(r"\byou\s+tube\b", "youtube", low, flags=re.IGNORECASE)
 
@@ -3517,13 +3552,16 @@ class LuminAgent:
 
             return self.tool_registry.execute_tool("search_youtube", yt_term)
 
-        # 12. Desktop Applications Launching / Closing
+        # 12. Desktop Applications Launching / Closing. Question
+        # forms are answered, not executed (Dec 17, 2026): "how do I
+        # open Chrome?" must not launch it, "how do I close Chrome?"
+        # must not close it.
         launch_match = re.search(r"\b(?:launch|run|open|start)\s+(chrome|firefox|edge|notepad|calculator|calc|cmd|powershell|word|excel|vscode|code|paint|spotify|explorer)\b", low)
-        if launch_match and not ("search" in low or "write" in low or "note" in low):
+        if launch_match and not ("search" in low or "write" in low or "note" in low) and not self._looks_like_question(low):
             app = launch_match.group(1)
             return self.tool_registry.execute_tool("launch_application", app)
         close_match = re.search(r"\b(?:close|quit|stop|terminate|kill)\s+(chrome|firefox|edge|notepad|calculator|calc|cmd|powershell|word|excel|vscode|code|paint|spotify)\b", low)
-        if close_match:
+        if close_match and not self._looks_like_question(low):
             app = close_match.group(1)
             return self.tool_registry.execute_tool("close_application", app)
 
@@ -5928,6 +5966,174 @@ class LuminAgent:
             return "Okay — dropped it. Nothing added to my persona."
         return None
 
+    # --- Question vs command (Dec 17, 2026) ---------------------------
+    # The app must know what the user is WANTING: a question gets an
+    # answer, a command gets done — never the twain confused. Caleb's
+    # live test proved the class: "What's my work schedule?" created
+    # a reminder (the bare word "schedule" matched the reminder
+    # branch), "How do I open Chrome?" launched Chrome, "Why is the
+    # theme green?" CHANGED the theme. The guards below share one
+    # definition of a question-shaped turn so every action branch in
+    # the direct-command path applies the same rule: question forms
+    # are answered (by the model, with context), not executed.
+    # Genuine commands keep working exactly as before — none of the
+    # command phrasings starts with an interrogative opener, and
+    # polite commands ("can you open chrome?") are NOT question
+    # forms here: "can you" asks the agent to do it.
+
+    _QUESTION_OPENER_RE = re.compile(
+        r"^(?:what|who|whom|whose|when|where|why|which|how|"
+        r"is|are|was|were|do|does|did|"
+        r"can\s+i|could\s+i|should\s+i|would\s+i)\b")
+
+    @classmethod
+    def _looks_like_question(cls, low: str) -> bool:
+        """True when a (lowercased) turn is shaped like an information
+        question rather than an instruction: an interrogative or
+        auxiliary opener ("what…", "how do i…", "is…", "can i…")."""
+        return bool(cls._QUESTION_OPENER_RE.match(str(low or "").strip()))
+
+    # Personal questions: question-shaped turns asking about the USER
+    # (their name, home, pets, schedule, job, age, family…). Their
+    # answers live in lumin_context/USER.md — never on the web, never
+    # in a tool. The lane in process_query keeps them out of the
+    # research pipeline and away from every tool, and lets the normal
+    # model path answer with the context block injected.
+    _PERSONAL_FACT_RE = re.compile(
+        r"\bmy\s+(?:name|address|hometown|age|birthday|birth\s*date|job|"
+        r"work\s+schedule|schedule|cats?|dogs?|pets?|wife|husband|kids?|"
+        r"children|family|brother|sister|mom|dad|mother|father|"
+        r"phone(?:\s+number)?|email(?:\s+address)?)\b"
+        r"|\bwhere\s+do\s+i\s+(?:live|work|come\s+from)\b"
+        r"|\bhow\s+old\s+am\s+i\b"
+        r"|\bwhat\s+do\s+you\s+know\s+about\s+me\b"
+        r"|\babout\s+myself\b",
+        re.IGNORECASE)
+
+    def _is_personal_question(self, query: str) -> bool:
+        """True for a question about the user themselves. A genuine
+        command always wins: an explicit reminder imperative ("remind
+        me…", "set a reminder…") is a command even when it mentions
+        personal words, and a bare statement ("my name is Caleb") is
+        not a question at all."""
+        q = str(query or "").strip()
+        if not q:
+            return False
+        low = q.lower()
+        if re.search(
+                r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|"
+                r"add\s+(?:a\s+)?reminder)\b", low):
+            return False
+        if not self._PERSONAL_FACT_RE.search(low):
+            return False
+        if q.endswith("?"):
+            return True
+        return bool(re.match(
+            r"^(?:what|what's|who|when|where|why|which|how|do|does|did|"
+            r"is|are|can|could|would|should|tell)\b", low))
+
+    # --- Hard contracts from IDENTITY.md, enforced in code -----------
+    # Two of IDENTITY.md's "hard rules" used to be mere words the
+    # model could ignore (Caleb's live test: the 6-files rule got an
+    # improvised list with chatty extras). They are code now: the
+    # file's own text is parsed for the ranked list and the Core
+    # Identity sentence, with the built-in defaults standing when the
+    # file doesn't define them.
+
+    _DEFAULT_IMPORTANT_FILES = [
+        "core/agent.py — Main brain and orchestrator of the entire agent",
+        "core/router.py — Intent classification + model & tool routing",
+        "tools/registry.py — Central control for every tool (browser, files, shell, etc.)",
+        "server.js — WebSocket + HTTP bridge between UI and backend",
+        "src/main.tsx — Main entry point of the 3D visualizer UI",
+        "lumin_context/IDENTITY.md — Personality, hard rules, and output contracts",
+    ]
+
+    @staticmethod
+    def _unescape_context_line(line: str) -> str:
+        """Normalizes one lumin_context line for parsing: the shipped
+        default files escape markdown (`##### \\- text`), user files
+        don't. Strips the `#####` line prefix and backslash escapes so
+        both forms parse identically."""
+        s = re.sub(r"^#####\s?", "", str(line or ""))
+        return re.sub(r"\\([#\-_&*.>])", r"\1", s)
+
+    def _identity_ranked_files(self):
+        """The ranked important-files bullets defined by the active
+        IDENTITY.md's CRITICAL FILE RANKING section, or None when the
+        file doesn't define a usable list."""
+        content = self._read_identity_context()
+        if not content:
+            return None
+        lines = [self._unescape_context_line(l) for l in content.splitlines()]
+        start = None
+        for i, line in enumerate(lines):
+            if "critical file ranking" in line.lower():
+                start = i
+                break
+        if start is None:
+            return None
+        bullets = []
+        for line in lines[start + 1:]:
+            s = line.strip()
+            m = re.match(r"^[-*•]\s+(.+)$", s)
+            if m:
+                bullets.append(m.group(1).strip())
+                if len(bullets) == 6:
+                    break
+            elif bullets:
+                break
+        if len(bullets) < 4:
+            return None
+        pathish = sum(
+            1 for b in bullets
+            if "/" in b or re.search(r"\.\w{1,4}\b", b))
+        if pathish < len(bullets) // 2:
+            return None
+        return bullets
+
+    def _important_files_answer(self) -> str:
+        """The exact ranked-files reply: the IDENTITY.md list when
+        the file defines one, the built-in default otherwise — the
+        bullets and NOTHING else."""
+        bullets = self._identity_ranked_files() or list(
+            self._DEFAULT_IMPORTANT_FILES)
+        return "- " + "\n- ".join(bullets)
+
+    def _identity_file_who_answer(self):
+        """The who-are-you sentence defined by the active IDENTITY.md
+        (its Core Identity section's quoted "I am …" sentence), or
+        None when the file defines none. When the sentence names the
+        default LUMIN but the user renamed the assistant, the
+        configured name is substituted — the same in-memory-only rule
+        the runtime context layer applies to the built-in default."""
+        content = self._read_identity_context()
+        if not content:
+            return None
+        lines = [self._unescape_context_line(l) for l in content.splitlines()]
+        in_core = False
+        sentence = None
+        for line in lines:
+            s = line.strip()
+            if re.match(r"^#{1,6}\s+core identity\b", s.lower()):
+                in_core = True
+                continue
+            if in_core and re.match(r"^#{1,6}\s+", s):
+                break
+            if in_core:
+                m = re.search(r"[\"“](I am\s+[^\"”]{10,}?)[\"”]", s)
+                if m:
+                    sentence = m.group(1).strip()
+                    break
+        if not sentence:
+            return None
+        name = self._assistant_name()
+        if name != DEFAULT_ASSISTANT_NAME:
+            sentence = re.sub(
+                rf"^I am\s+{re.escape(DEFAULT_ASSISTANT_NAME)}\b",
+                f"I am {name}", sentence)
+        return sentence
+
     def add_persona_addition(self, text) -> bool:
         """Appends one instruction as a bullet in the user-added
         section of lumin_context/IDENTITY.md, creating the section
@@ -6546,6 +6752,13 @@ class LuminAgent:
         phrasing is stripped so the work itself is a clean request."""
         low = str(query or "").strip().lower()
         if not any(p in low for p in self._BACKGROUND_PHRASES):
+            return None
+        # Question forms are answered, not executed (Dec 17, 2026):
+        # "how do I research X in the background?" asks how — it must
+        # not launch the job. The command form ("research X in the
+        # background", "can you research X in the background?") is
+        # untouched.
+        if self._looks_like_question(low):
             return None
         work = str(query or "").strip()
         for phrase in self._BACKGROUND_PHRASES:
@@ -8632,6 +8845,22 @@ class LuminAgent:
         task_hint = self._classify_query_task(original_user_query)
         is_deep = self._is_deep_conversation(original_user_query, task_hint)
 
+        # Personal-question lane (Dec 17, 2026): a question about the
+        # USER ("what's my name and where do I live?", "what are my
+        # cats' names?", "what's my work schedule?") is answered from
+        # the lumin_context files by the normal model path — it must
+        # NOT enter the grounded research pipeline (Caleb's live test
+        # web-searched his own name, then answered "I don't know") and
+        # must NOT execute any tool (the same test's schedule question
+        # created a reminder). The flag gates the app-command
+        # interception, the direct-command path, and the research
+        # check below; everything else about the turn is untouched,
+        # including the cloud-brain lock.
+        is_personal_question = self._is_personal_question(original_user_query)
+        if is_personal_question:
+            print(">>> [PERSONAL CONTEXT]: Question about you — answering from your context files (no web search, no tools).")
+            flush_stdout()
+
         # Background tasks: hand over any finished job results BEFORE
         # answering the new message, so a long job's result reaches the
         # user the moment they talk again instead of waiting in silence.
@@ -9449,8 +9678,10 @@ class LuminAgent:
         # Intent Classification & Command Routing BEFORE LLM step
         intent_type, intent_data = self.intent_router.classify(original_user_query)
 
-        # Application commands must NEVER reach the LLM
-        if intent_type == IntentType.APPLICATION_COMMAND:
+        # Application commands must NEVER reach the LLM. Personal
+        # questions are exempt (Dec 17, 2026): they are answered from
+        # context, never intercepted as commands.
+        if intent_type == IntentType.APPLICATION_COMMAND and not is_personal_question:
             app_cmd_output = self.intent_router.execute_application_command(original_user_query, intent_data)
             print(f"Agent Response: {app_cmd_output}")
             flush_stdout()
@@ -9488,8 +9719,12 @@ class LuminAgent:
                     pass
                 return file_analysis_output
 
-        # Direct Command Interception check (based on original query)
-        direct_output = self._execute_direct_command(original_user_query)
+        # Direct Command Interception check (based on original query).
+        # Personal questions skip it entirely (Dec 17, 2026): no tool
+        # may fire on a question about the user.
+        direct_output = None
+        if not is_personal_question:
+            direct_output = self._execute_direct_command(original_user_query)
         if direct_output:
             print(f"Agent Response: {direct_output}")
             flush_stdout()
@@ -9550,7 +9785,13 @@ class LuminAgent:
         # talk, and simple general-knowledge questions; deep turns keep
         # the deep prompt, and research/code/file tasks keep the full
         # prompt.
-        is_casual = (task == "other" and not is_deep)
+        # Personal questions are not casual (Dec 17, 2026): the
+        # casual path gets ONLY the short casual prompt — no runtime
+        # context block — so a personal question sent there could
+        # never see the USER.md facts it asks about. The lane takes
+        # the full prompt assembly, where the lumin_context block is
+        # injected.
+        is_casual = (task == "other" and not is_deep and not is_personal_question)
         client_type, active_model = self._route_hybrid_model(task, query=original_user_query)
         
         # Phase 4.5: Advanced Dynamic Vision/File Re-activation Override
@@ -9697,7 +9938,7 @@ class LuminAgent:
         # never reaches this (see _needs_factual_search). Deep
         # conversations never reach it either: there is nothing to look
         # up, the point is to think it through with the 8B model.
-        is_research_query = (not is_deep) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
+        is_research_query = (not is_deep) and (not is_personal_question) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
             "flight research", "research flights", "flight options", "search flights", "find flights",
             "flight from", "flights from", "flight to", "flights to", "tulsa to tokyo", "tulsa -> tokyo",
             "search web", "web search"

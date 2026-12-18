@@ -637,8 +637,39 @@ class IntentRouter:
 
         return False
 
+    # Tokens that can plausibly name a model target for the fuzzy
+    # "set/switch/lock <target>" pattern: a real model name carries a
+    # digit or name punctuation, or is a known brain/alias word.
+    # Plain English objects ("a", "the", "reminder") never qualify —
+    # "set a reminder" used to classify as a model command (Dec 17,
+    # 2026 question-vs-command audit).
+    _MODEL_TARGET_WORDS = frozenset({
+        "cloud_brain", "cloud", "auto", "router", "gemini", "chatgpt",
+        "openai", "claude", "anthropic", "llama", "qwen", "phi",
+        "minicpm", "dolphin", "mistral", "gemma", "deepseek",
+    })
+
+    @classmethod
+    def _plausible_model_target(cls, token: str) -> bool:
+        t = (token or "").strip().lower()
+        if not t:
+            return False
+        if t in cls._MODEL_TARGET_WORDS:
+            return True
+        return any(ch.isdigit() or ch in ":._-" for ch in t)
+
     def _is_application_command(self, low: str, raw: str) -> bool:
         """Determines if prompt is an administrative/application control command."""
+        # Question-shaped turns (Dec 17, 2026): a how-to or wh-
+        # question is ANSWERED, not executed. The fuzzy state-changing
+        # patterns below (model switching, TTS toggles, theme
+        # changes, mode toggles) are guarded with this flag; the
+        # exact-match info commands (status, capabilities, hardware
+        # profile, model info) intentionally still classify, because
+        # their "execution" IS the answer — a report.
+        _is_question = bool(re.match(
+            r"^(?:how|what|what's|who|whom|whose|when|where|why|which)\b",
+            low))
         # Help & System commands
         if low in ("help", "?", "exit", "quit", "status", "show status", "agent status", "system status", "diagnostics"):
             return True
@@ -674,11 +705,18 @@ class IntentRouter:
             return True
         if low.startswith("model ") or low == "model" or low == "model auto":
             return True
-        if re.search(r'\b(?:switch|change|set|toggle|rotate|swap|use)\b.*\bmodel\b', low):
+        # Fuzzy switch patterns: never on a question form ("how do I
+        # change the model?" used to classify as a command and the
+        # executor ROTATED the locked model), and the bare-target
+        # pattern only when the captured token plausibly names a
+        # model ("set a reminder" captured "a").
+        if not _is_question and re.search(r'\b(?:switch|change|set|toggle|rotate|swap|use)\b.*\bmodel\b', low):
             return True
-        if re.search(r'\b(?:switch|change|set|lock)\s+(?:model\s+)?(?:to\s+)?([a-z0-9_.:\-]+)\b', low):
-            return True
-        if re.search(r'\b(?:switch\s+to|change\s+to|use)\s+(?:the\s+)?([a-z0-9_.:\-]+)\s+model\b', low):
+        if not _is_question:
+            _target_match = re.search(r'\b(?:switch|change|set|lock)\s+(?:model\s+)?(?:to\s+)?([a-z0-9_.:\-]+)\b', low)
+            if _target_match and self._plausible_model_target(_target_match.group(1)):
+                return True
+        if not _is_question and re.search(r'\b(?:switch\s+to|change\s+to|use)\s+(?:the\s+)?([a-z0-9_.:\-]+)\s+model\b', low):
             return True
 
         # TTS & Voice Engine commands
@@ -686,23 +724,26 @@ class IntentRouter:
             return True
         if low.startswith("tts ") or low == "tts":
             return True
-        if re.search(r'\b(?:enable|disable|turn\s+on|turn\s+off|toggle|mute|stop)\s+(?:tts|speech|voice)\b', low):
+        # Phrase-based TTS/voice patterns: never on a question form
+        # (Dec 17, 2026) — "how do I turn off TTS?" asks how; it must
+        # not toggle speech. The exact-match list above is unaffected.
+        if not _is_question and re.search(r'\b(?:enable|disable|turn\s+on|turn\s+off|toggle|mute|stop)\s+(?:tts|speech|voice)\b', low):
             return True
-        if re.search(r'\b(?:short\s+confirmation|short\s+mode|confirmation\s+mode|tts\s+short|brief\s+replies|short\s+tts|short\s+action\s+confirmations|tts\s+confirmations)\b', low):
+        if not _is_question and re.search(r'\b(?:short\s+confirmation|short\s+mode|confirmation\s+mode|tts\s+short|brief\s+replies|short\s+tts|short\s+action\s+confirmations|tts\s+confirmations)\b', low):
             return True
-        if re.search(r'\b(?:full\s+tts|full\s+responses|tts\s+full|full\s+spoken\s+responses|full\s+tts\s+mode|full\s+mode)\b', low):
+        if not _is_question and re.search(r'\b(?:full\s+tts|full\s+responses|tts\s+full|full\s+spoken\s+responses|full\s+tts\s+mode|full\s+mode)\b', low):
             return True
-        if re.search(r'\b(?:tts\s+off|mute\s+speech|stop\s+speaking|stop\s+speaking\s+replies|mute\s+tts|disable\s+tts|turn\s+off\s+tts|disable\s+speech|mute\s+voice)\b', low):
+        if not _is_question and re.search(r'\b(?:tts\s+off|mute\s+speech|stop\s+speaking|stop\s+speaking\s+replies|mute\s+tts|disable\s+tts|turn\s+off\s+tts|disable\s+speech|mute\s+voice)\b', low):
             return True
-        if "tts" in low and any(w in low for w in ("mode", "short", "full", "off", "on", "confirmation", "confirmations", "speak", "mute")):
+        if not _is_question and "tts" in low and any(w in low for w in ("mode", "short", "full", "off", "on", "confirmation", "confirmations", "speak", "mute")):
             return True
-        if ("speak" in low or "speech" in low or "voice" in low) and any(w in low for w in ("short confirmation", "brief replies", "mute speech", "stop speaking", "full responses", "confirmation mode")):
+        if not _is_question and ("speak" in low or "speech" in low or "voice" in low) and any(w in low for w in ("short confirmation", "brief replies", "mute speech", "stop speaking", "full responses", "confirmation mode")):
             return True
-        if re.search(r'\b(?:change|switch|set|use)\s+tts\s+engine\b', low) or re.search(r'\b(?:tts\s+engine|engine)\s+(?:to\s+)?(local_piper|piper|native|os_native|edge_tts|edge|cloud|auto|automatic)\b', low):
+        if not _is_question and (re.search(r'\b(?:change|switch|set|use)\s+tts\s+engine\b', low) or re.search(r'\b(?:tts\s+engine|engine)\s+(?:to\s+)?(local_piper|piper|native|os_native|edge_tts|edge|cloud|auto|automatic)\b', low)):
             return True
         if low.startswith("voice ") or low in ("voice list", "list voices", "show voices", "supported voices"):
             return True
-        if re.search(r'\b(?:change|switch|set)\s+(?:tts\s+)?voice\b', low):
+        if not _is_question and re.search(r'\b(?:change|switch|set)\s+(?:tts\s+)?voice\b', low):
             return True
 
         # Bare config assignments typed as chat (e.g. "auto_play_tts=true") must
@@ -728,17 +769,19 @@ class IntentRouter:
             return True
         if low in ("mode", "input mode", "change mode", "switch mode", "typing mode", "voice mode", "speak mode"):
             return True
-        if low.startswith("dryrun ") or low.startswith("auto ") or "unrestricted" in low or "sandbox" in low:
+        if low.startswith("dryrun ") or low.startswith("auto ") or (not _is_question and ("unrestricted" in low or "sandbox" in low)):
             return True
         if "auto_launch_wake" in low or "auto_stop_sleep" in low:
             return True
 
-        # Theme & Visualizer commands
-        if any(kw in low for kw in ("change theme", "set theme", "switch theme", "toggle theme", "theme cyber", "theme matrix", "theme dark", "theme light", "visualizer shape", "set visualizer")):
+        # Theme & Visualizer commands. Question forms are answered,
+        # not executed (Dec 17, 2026): "how do I change the theme?"
+        # must not classify as a theme command.
+        if not _is_question and any(kw in low for kw in ("change theme", "set theme", "switch theme", "toggle theme", "theme cyber", "theme matrix", "theme dark", "theme light", "visualizer shape", "set visualizer")):
             return True
-        if re.search(r'\b(?:change|set|switch|toggle)\s+(?:the\s+)?(?:theme|visualizer|shape)\b', low):
+        if not _is_question and re.search(r'\b(?:change|set|switch|toggle)\s+(?:the\s+)?(?:theme|visualizer|shape)\b', low):
             return True
-        if re.search(r'\btheme\s+(?:to\s+)?(cyber|matrix|neon|dark|light|sunset|ocean|emerald|rose|monochrome)\b', low):
+        if not _is_question and re.search(r'\btheme\s+(?:to\s+)?(cyber|matrix|neon|dark|light|sunset|ocean|emerald|rose|monochrome)\b', low):
             return True
 
         # Pure desktop app launch or close commands (e.g. "open notepad", "close chrome")
@@ -1040,10 +1083,16 @@ class IntentRouter:
             self.agent._save_config()
             return "AI routing model selection unlocked. LUMIN will automatically route queries again."
 
-        # Model switching logic
+        # Model switching logic. Defense in depth (Dec 17, 2026): a
+        # question form never switches or rotates the model, even if
+        # it reaches this executor without classification — "how do I
+        # change the model?" used to land here and ROTATE the lock.
+        _is_question_form = bool(re.match(
+            r"^(?:how|what|what's|who|whom|whose|when|where|why|which)\b",
+            low))
         is_model_switch_req = (
             low in ("switch model", "change model", "switch to another model", "change to another model", "use another model", "next model", "swap model", "rotate model")
-            or bool(re.search(r'\b(?:switch|change|set|toggle|rotate|swap|use)\b.*\bmodel\b', low))
+            or (bool(re.search(r'\b(?:switch|change|set|toggle|rotate|swap|use)\b.*\bmodel\b', low)) and not _is_question_form)
             or low.startswith("model ")
         )
 

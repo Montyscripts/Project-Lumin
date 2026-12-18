@@ -42,6 +42,20 @@ CANNED_DEFAULT = (
     "I am LUMIN, a high-fidelity local-first AI software engineering "
     "partner that runs entirely on your machine using Ollama."
 )
+# Dec 17 (question-vs-command round): the canned identity answer now
+# uses the active IDENTITY.md's own Core Identity sentence when the
+# file defines one — and this suite does NOT repoint base_dir, so the
+# active file is the shipped default, which DOES define one. The
+# stock CANNED_DEFAULT above now stands only when a file defines no
+# sentence (pinned against tmp fixtures in
+# test_dec17_question_vs_command.py). FILE_WHO_* are the shipped
+# file's sentence, with the configured name substituted on a rename.
+FILE_WHO_DEFAULT = (
+    "I am LUMIN, a fully local, high-fidelity AI software engineering "
+    "partner that runs on your machine via Ollama, with tools for code, "
+    "documents, browser automation, and desktop control."
+)
+FILE_WHO_MONTY = FILE_WHO_DEFAULT.replace("I am LUMIN,", "I am Monty,", 1)
 GREETING_PREFIX_DEFAULT = (
     "Hello! I am LUMIN, your local AI desktop assistant. "
     "How can I assist you today? ("
@@ -96,8 +110,12 @@ class TestSanitizeAssistantName(unittest.TestCase):
 
 class TestCannedAnswers(_AgentCase):
     def test_default_identity_answer_is_byte_identical(self):
+        # Updated Dec 17 (question-vs-command round): with no rename,
+        # the answer is the shipped IDENTITY.md's Core Identity
+        # sentence, byte-identical — the file defines it, so it wins
+        # over the stock sentence (see FILE_WHO_DEFAULT note above).
         self.assertEqual(
-            self.agent._execute_single_intent("who are you"), CANNED_DEFAULT)
+            self.agent._execute_single_intent("who are you"), FILE_WHO_DEFAULT)
 
     def test_default_greeting_is_byte_identical(self):
         greeting = self.agent._handle_general_action_fallback("hello")
@@ -107,15 +125,16 @@ class TestCannedAnswers(_AgentCase):
     def test_what_is_your_name_hits_canned_answer(self):
         self.assertEqual(
             self.agent._execute_single_intent("what is your name"),
-            CANNED_DEFAULT)
+            FILE_WHO_DEFAULT)
 
     def test_custom_name_changes_canned_and_greeting(self):
         self.agent.set_assistant_name("Monty")
+        # The file's sentence wins, with the configured name
+        # substituted for the default name it names (Dec 17,
+        # question-vs-command round).
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
-            "I am Monty, a high-fidelity local-first AI software "
-            "engineering partner that runs entirely on your machine "
-            "using Ollama.")
+            FILE_WHO_MONTY)
         greeting = self.agent._handle_general_action_fallback("hello")
         self.assertTrue(
             greeting.startswith(
@@ -194,9 +213,7 @@ class TestChatRenameCommand(_AgentCase):
         self.assertEqual(self._disk_config().get("assistant_name"), "Monty")
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
-            "I am Monty, a high-fidelity local-first AI software "
-            "engineering partner that runs entirely on your machine "
-            "using Ollama.")
+            FILE_WHO_MONTY)
 
 
 class TestPrompts(unittest.TestCase):
