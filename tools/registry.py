@@ -38,12 +38,12 @@ def clean_search_query(query: str) -> str:
     can actually match.
 
     Bing/DuckDuckGo match on the literal words they are given. A raw
-    question such as "What's the weather like in Tulsa, OK right now?"
+    question such as "What's the weather like in Denver, CO right now?"
     makes the engine match on "what's" / "what" — which is how a weather
     question came back with WhatsApp Web, a "WHAT" dictionary entry and a
     "What What (In the Butt)" video instead of any weather. Stripping the
     question scaffolding ("what's ... like", "open up", "right now",
-    trailing "?") leaves the content words ("weather Tulsa OK") that the
+    trailing "?") leaves the content words ("weather Denver CO") that the
     engine can match. Returns the cleaned query, or the original stripped
     query if cleaning would leave nothing.
     """
@@ -57,13 +57,13 @@ def clean_search_query(query: str) -> str:
         r"search\s+(?:the\s+web\s+)?for|find\s+(?:me\s+)?)\s+",
         "", q, flags=re.IGNORECASE,
     ).strip()
-    # "What's the weather like in Tulsa?" -> "weather in Tulsa".
+    # "What's the weather like in Denver?" -> "weather in Denver".
     q = re.sub(
         r"^(?:what(?:'s| is)|how(?:'s| is)|what(?:'s| is) it)\s+(?:the\s+)?",
         "", q, flags=re.IGNORECASE,
     ).strip()
-    # Possessives add nothing for a search engine ("Tulsa's weather" ->
-    # "Tulsa weather") and the stray apostrophe confuses matching.
+    # Possessives add nothing for a search engine ("Denver's weather" ->
+    # "Denver weather") and the stray apostrophe confuses matching.
     q = re.sub(r"'s\b", "", q)
     # A leftover "like" ("what's the weather like") is question scaffolding,
     # not a search term.

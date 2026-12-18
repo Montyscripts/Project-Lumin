@@ -1,7 +1,7 @@
 /**
  * Chat dictation recording bar — pure logic (Dec 17, 2026).
  *
- * When Caleb taps the mic on the Agent/Chat tab, the input bar swaps
+ * When the user taps the mic on the Agent/Chat tab, the input bar swaps
  * to a recording bar modeled on the Muse app's voice input: a trash
  * (discard) button, a live m:ss timer next to "Listening..." and a
  * pulsing dot, a stop button (transcribe into the input), and a send

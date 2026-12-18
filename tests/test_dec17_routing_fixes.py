@@ -1,15 +1,15 @@
 """Regression tests for the Dec 17, 2026 live-test round (three fixes):
 
-1. WEATHER + COAT misroute: "What's the current weather in Tulsa
-   Oklahoma and should I wear a coat" was classified 'research' and
+1. WEATHER + COAT misroute: "What's the current weather in Denver
+   Colorado and should I wear a coat" was classified 'research' and
    sent to web_search, which matched the word "current" to Wikipedia's
    Electric_current page and answered about amperes. Weather intent —
    including the compound weather + clothing form — is claimed by the
    weather connector BEFORE the research pipeline, and the compound
    answer carries a coat verdict computed from the real feels-like.
 2. STORY misclassified as CODING: "write me a story about the ocean
-   like you're a crackhead from Tulsa Oklahoma" hit the coding branch
-   via the bare substring "from " ("from Tulsa") and qwen2.5-coder
+   like you're a crackhead from Denver Colorado" hit the coding branch
+   via the bare substring "from " ("from Denver") and qwen2.5-coder
    refused it after 79s. Creative-writing intent now beats the loose
    coding indicators and routes to the writing path (dolphin3 first).
    Genuine code asks containing "write" still route to coding.
@@ -38,6 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import core.agent as agent_module
 from core.agent import LuminAgent
+from core.profile import ProfileService
 
 
 FAKE_MODELS = ["llama3.2:3b", "llama3.1:8b", "dolphin3", "qwen2.5-coder:7b", "phi4-mini"]
@@ -56,7 +57,7 @@ FAKE_CURRENT = {
 }
 FAKE_GEOCODE = {
     "success": True,
-    "data": {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa, OK"},
+    "data": {"latitude": 39.74, "longitude": -104.99, "place": "Denver, CO"},
 }
 
 
@@ -68,15 +69,15 @@ def _fake_weather_tool(tool_name, arguments):
     return {"success": False, "error": True, "message": "nope"}
 
 
-COMPOUND = "What's the current weather in Tulsa and should I wear a coat?"
-COMPOUND_SPOKEN = "what's the current weather in Tulsa Oklahoma and should I wear a coat"
+COMPOUND = "What's the current weather in Denver and should I wear a coat?"
+COMPOUND_SPOKEN = "what's the current weather in Denver Colorado and should I wear a coat"
 DOUBLED = (
-    ", what's the current weather in Tulsa Oklahoma and should I wear a coat "
-    "what's the current weather in Tulsa Oklahoma and should I wear a coat"
+    ", what's the current weather in Denver Colorado and should I wear a coat "
+    "what's the current weather in Denver Colorado and should I wear a coat"
 )
-STORY = "write me a story about the ocean like you're a crackhead from Tulsa Oklahoma"
+STORY = "write me a story about the ocean like you're a crackhead from Denver Colorado"
 STORY_TEXT = (
-    "Down on the riverbank, DeWayne watched the water roll past Tulsa "
+    "Down on the riverbank, DeWayne watched the water roll past Denver "
     "like it owed him money, and he laughed his wild laugh and told the "
     "current every one of his secrets."
 )
@@ -114,6 +115,19 @@ class _AgentCase(unittest.TestCase):
 # Bug 1 — weather + coat must never reach web_search
 # ----------------------------------------------------------------------
 class TestCompoundWeatherCoat(_AgentCase):
+    def setUp(self):
+        super().setUp()
+        # The standalone coat-only form names no place; it takes its
+        # place from the user's profile, so state one here.
+        ctx_dir = os.path.join(self.temp_dir, "lumin_context")
+        os.makedirs(ctx_dir, exist_ok=True)
+        with open(os.path.join(ctx_dir, "USER.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# USER.md\n\n## Identity\n"
+                    "- **Name**: Alex Rivera, 34, Denver, Colorado\n")
+        self.agent.profile_service = ProfileService(
+            lambda: ctx_dir, name_provider=lambda: "LUMIN")
+
     def test_compound_is_a_weather_query(self):
         self.assertTrue(self.agent._is_weather_query(COMPOUND))
         self.assertTrue(self.agent._is_weather_query(COMPOUND_SPOKEN))
@@ -132,9 +146,9 @@ class TestCompoundWeatherCoat(_AgentCase):
     def test_compound_place_extraction_stops_at_the_coat_clause(self):
         self.assertEqual(
             self.agent._extract_weather_place(COMPOUND_SPOKEN),
-            "Tulsa Oklahoma",
+            "Denver Colorado",
         )
-        self.assertEqual(self.agent._extract_weather_place(COMPOUND), "Tulsa")
+        self.assertEqual(self.agent._extract_weather_place(COMPOUND), "Denver")
 
     def test_compound_answer_has_readings_and_coat_verdict(self):
         with patch.object(self.agent, "_call_weather_tool",
@@ -160,7 +174,7 @@ class TestCompoundWeatherCoat(_AgentCase):
         with patch.object(self.agent, "_call_weather_tool",
                           side_effect=_fake_weather_tool):
             plain = self.agent._handle_weather_query(
-                "what is the current weather in Tulsa Oklahoma")
+                "what is the current weather in Denver Colorado")
             coat_only = self.agent._handle_weather_query(
                 "Should I bring a coat to work tonight?")
         self.assertIn("52", plain)
@@ -205,7 +219,7 @@ class TestStoryNotCoding(_AgentCase):
         self.agent.ollama_client.generate_content.side_effect = fake_generate
         # Governor neutralized (same pattern as _route): this VM's
         # 6 GB sandbox cap would filter the 8B out of the candidate
-        # list — on Caleb's 32 GB machine dolphin3 is allowed, as the
+        # list — on the user's 32 GB machine dolphin3 is allowed, as the
         # Dec 16 live story test proved.
         with patch.object(self.agent.resource_governor, "is_model_allowed", return_value=(True, "OK")), \
                 patch.object(self.agent.resource_governor, "filter_allowed_models", side_effect=lambda c: list(c)):
@@ -263,7 +277,7 @@ class TestDoubledUtteranceCollapse(_AgentCase):
     def test_exact_doubled_string_collapses(self):
         self.assertEqual(
             LuminAgent._collapse_doubled_utterance(DOUBLED),
-            "what's the current weather in Tulsa Oklahoma "
+            "what's the current weather in Denver Colorado "
             "and should I wear a coat",
         )
 
@@ -271,13 +285,13 @@ class TestDoubledUtteranceCollapse(_AgentCase):
         self.assertEqual(
             LuminAgent._collapse_doubled_utterance(
                 "what's the current weather what's the current weather "
-                "in Tulsa Oklahoma and should I wear a coat"),
-            "what's the current weather in Tulsa Oklahoma "
+                "in Denver Colorado and should I wear a coat"),
+            "what's the current weather in Denver Colorado "
             "and should I wear a coat",
         )
 
     def test_single_utterance_passes_through(self):
-        single = "what is the current weather in Tulsa Oklahoma"
+        single = "what is the current weather in Denver Colorado"
         self.assertEqual(LuminAgent._collapse_doubled_utterance(single), single)
 
     def test_two_different_sentences_are_not_collapsed(self):
@@ -286,7 +300,7 @@ class TestDoubledUtteranceCollapse(_AgentCase):
         self.assertEqual(LuminAgent._collapse_doubled_utterance(two), two)
 
     def test_similar_but_different_questions_are_not_collapsed(self):
-        two = "what's the weather in Tulsa what's the weather in Dallas"
+        two = "what's the weather in Denver what's the weather in Dallas"
         self.assertEqual(LuminAgent._collapse_doubled_utterance(two), two)
 
     def test_listen_path_returns_the_collapsed_transcript(self):
@@ -298,7 +312,7 @@ class TestDoubledUtteranceCollapse(_AgentCase):
             heard = self.agent._listen_for_speech()
         self.assertEqual(
             heard,
-            "what's the current weather in Tulsa Oklahoma "
+            "what's the current weather in Denver Colorado "
             "and should I wear a coat",
         )
 

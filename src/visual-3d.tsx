@@ -2452,7 +2452,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     }
 
     // Update the output analyser only. The user's microphone input is
-    // deliberately NEVER read here: per Caleb's rule the visualizer
+    // deliberately NEVER read here: per the user's rule the visualizer
     // animates only with the agent's voice (TTS output), never with
     // the user's mic.
     if (this.outputAnalyser) this.outputAnalyser.update();
@@ -2495,7 +2495,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     this.visualizerTime += dt * 16.666 * this.visualizerSpeed;
 
     // Audio metrics come from the OUTPUT (agent's voice) only — the
-    // user's microphone never drives the visualizer (Caleb's rule).
+    // user's microphone never drives the visualizer (the user's rule).
     const outputSum = this.outputAnalyser ? this.outputAnalyser.data.reduce((a, b) => a + b, 0) : 0;
 
     const activeSum = outputSum;

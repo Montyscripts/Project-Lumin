@@ -1,7 +1,7 @@
 """Tests for the Dec 15, 2026 weather fix round.
 
-Caleb asked "What's the weather like in Tulsa, OK right now?" and "Open
-up Tulsa's weather." Both went to generic web_search, which matched on the
+The user asked "What's the weather like in Denver, CO right now?" and "Open
+up Denver's weather." Both went to generic web_search, which matched on the
 question words ("what's", "open") and returned WhatsApp pages instead of
 weather. The agent honestly said it didn't know — but the user got no
 weather at all.
@@ -32,6 +32,7 @@ if PROJECT_ROOT not in sys.path:
 
 from connectors.weather import WeatherConnector
 from core.agent import Agent
+from core.profile import ProfileService
 from tools.registry import clean_search_query, filter_search_results
 
 
@@ -60,9 +61,9 @@ def _weather_urlopen(request, timeout=10):
     url = request.full_url if hasattr(request, "full_url") else str(request)
     if "geocoding-api.open-meteo.com" in url:
         return _FakeResponse({"results": [{
-            "name": "Tulsa", "admin1": "Oklahoma",
+            "name": "Denver", "admin1": "Colorado",
             "country": "United States",
-            "latitude": 36.15, "longitude": -95.99,
+            "latitude": 39.74, "longitude": -104.99,
         }]})
     if "api.open-meteo.com" in url and "daily=" in url:
         return _FakeResponse({"daily": {
@@ -90,12 +91,12 @@ def _weather_urlopen(request, timeout=10):
 class TestCleanSearchQuery(unittest.TestCase):
     def test_weather_question_becomes_keyword_query(self):
         self.assertEqual(
-            clean_search_query("What's the weather like in Tulsa, OK right now?"),
-            "weather in Tulsa, OK",
+            clean_search_query("What's the weather like in Denver, CO right now?"),
+            "weather in Denver, CO",
         )
         self.assertEqual(
-            clean_search_query("Open up Tulsa's weather."),
-            "Tulsa weather",
+            clean_search_query("Open up Denver's weather."),
+            "Denver weather",
         )
 
     def test_other_questions_keep_their_content_words(self):
@@ -115,19 +116,19 @@ class TestCleanSearchQuery(unittest.TestCase):
 class TestFilterSearchResults(unittest.TestCase):
     WHATSAPP = ("• **Title**: WhatsApp Web\n  **Source**: https://web.whatsapp.com/\n"
                 "  **Snippet**: Log in to WhatsApp Web for simple messaging.")
-    WEATHER = ("• **Title**: Weather Forecast and Conditions for Tulsa\n"
-               "  **Source**: https://weather.com/us/oklahoma/city/tulsa/today\n"
-               "  **Snippet**: Today's Tulsa weather forecast, conditions and radar.")
+    WEATHER = ("• **Title**: Weather Forecast and Conditions for Denver\n"
+               "  **Source**: https://weather.com/us/colorado/city/denver/today\n"
+               "  **Snippet**: Today's Denver weather forecast, conditions and radar.")
 
     def test_unrelated_results_are_dropped(self):
         kept = filter_search_results(
-            [self.WHATSAPP, self.WEATHER], "weather in Tulsa, OK")
+            [self.WHATSAPP, self.WEATHER], "weather in Denver, CO")
         self.assertEqual(kept, [self.WEATHER])
 
     def test_filter_never_empties_a_working_search(self):
         # If nothing matches, the unfiltered list comes back — filtering
         # must never turn a search with results into an empty one.
-        kept = filter_search_results([self.WHATSAPP], "weather in Tulsa, OK")
+        kept = filter_search_results([self.WHATSAPP], "weather in Denver, CO")
         self.assertEqual(kept, [self.WHATSAPP])
 
 
@@ -139,8 +140,8 @@ class TestWebSearchRelevance(unittest.TestCase):
     <html><body><ul>
     <li class="b_algo"><h2><a href="https://web.whatsapp.com/">WhatsApp Web</a></h2>
     <p>Log in to WhatsApp Web for simple, reliable and private messaging.</p></li>
-    <li class="b_algo"><h2><a href="https://weather.com/us/oklahoma/city/tulsa/today">Weather Forecast and Conditions for Tulsa</a></h2>
-    <p>Today's and tonight's Tulsa, Oklahoma weather forecast, weather conditions and Doppler radar.</p></li>
+    <li class="b_algo"><h2><a href="https://weather.com/us/colorado/city/denver/today">Weather Forecast and Conditions for Denver</a></h2>
+    <p>Today's and tonight's Denver, Colorado weather forecast, weather conditions and Doppler radar.</p></li>
     </ul></body></html>
     """
 
@@ -150,9 +151,9 @@ class TestWebSearchRelevance(unittest.TestCase):
         with patch("urllib.request.urlopen",
                    return_value=_FakeResponse(self.BING_HTML)):
             result = registry.web_search(
-                "What's the weather like in Tulsa, OK right now?")
+                "What's the weather like in Denver, CO right now?")
         self.assertEqual(result.status, "success")
-        self.assertIn("Tulsa", result.succeeded)
+        self.assertIn("Denver", result.succeeded)
         self.assertNotIn("WhatsApp", result.succeeded)
 
 
@@ -165,11 +166,11 @@ class TestWeatherConnectorGeocode(unittest.TestCase):
 
     def test_geocode_place_returns_coordinates(self):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
-            res = self.conn.call_tool("geocode_place", {"place": "Tulsa, OK"})
+            res = self.conn.call_tool("geocode_place", {"place": "Denver, CO"})
         self.assertTrue(res.get("success"))
-        self.assertEqual(res["data"]["latitude"], 36.15)
-        self.assertEqual(res["data"]["longitude"], -95.99)
-        self.assertIn("Tulsa", res["data"]["place"])
+        self.assertEqual(res["data"]["latitude"], 39.74)
+        self.assertEqual(res["data"]["longitude"], -104.99)
+        self.assertIn("Denver", res["data"]["place"])
 
     def test_geocode_unknown_place_is_an_error(self):
         def _no_results(request, timeout=10):
@@ -182,7 +183,7 @@ class TestWeatherConnectorGeocode(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             res = self.conn.call_tool(
                 "get_current_weather",
-                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+                {"latitude": 39.74, "longitude": -104.99, "place": "Denver"})
         self.assertTrue(res.get("success"))
         self.assertIn("72.5", res["message"])
         self.assertIn("70.1", res["message"])  # feels-like
@@ -208,37 +209,56 @@ class TestWeatherRouting(unittest.TestCase):
             self.agent.tool_registry, "execute_tool",
             side_effect=AssertionError("web_search must not be called for weather"))
 
-    def test_tulsa_weather_question_uses_connector(self):
+    def test_denver_weather_question_uses_connector(self):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             with self._assert_no_web_search():
                 out = self.agent.process_query(
-                    "What's the weather like in Tulsa, OK right now?")
+                    "What's the weather like in Denver, CO right now?")
         self.assertIn("72.5", out)
         self.assertIn("70.1", out)  # feels-like
         self.assertIn("clear sky", out.lower())
-        self.assertIn("Tulsa", out)
+        self.assertIn("Denver", out)
         self.assertNotIn("WhatsApp", out)
         self.assertNotIn("don't know", out.lower())
 
-    def test_open_up_tulsas_weather_uses_connector(self):
+    def test_open_up_denvers_weather_uses_connector(self):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             with self._assert_no_web_search():
-                out = self.agent.process_query("Open up Tulsa's weather.")
+                out = self.agent.process_query("Open up Denver's weather.")
         self.assertIn("72.5", out)
-        self.assertIn("Tulsa", out)
+        self.assertIn("Denver", out)
 
-    def test_weather_without_a_place_defaults_to_tulsa(self):
+    def test_weather_without_a_place_defaults_to_profile_location(self):
+        # The default place comes from the user's profile (USER.md) —
+        # never from a built-in hometown. This fixture profile states
+        # Denver, Colorado, so a place-less question lands there.
+        ctx_dir = os.path.join(self.temp_dir, "lumin_context")
+        os.makedirs(ctx_dir, exist_ok=True)
+        with open(os.path.join(ctx_dir, "USER.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# USER.md\n\n## Identity\n"
+                    "- **Name**: Alex Rivera, 34, Denver, Colorado\n")
+        self.agent.profile_service = ProfileService(
+            lambda: ctx_dir, name_provider=lambda: "LUMIN")
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             with self._assert_no_web_search():
                 out = self.agent.process_query("What's the weather like right now?")
         self.assertIn("72.5", out)
-        self.assertIn("Tulsa", out)
+        self.assertIn("Denver", out)
+
+    def test_weather_without_a_place_or_profile_location_asks(self):
+        # No place named and no location in the profile (the shipped
+        # template states none): LUMIN asks where the user means
+        # instead of guessing a hometown.
+        with self._assert_no_web_search():
+            out = self.agent.process_query("What's the weather like right now?")
+        self.assertIn("Which place", out)
 
     def test_forecast_question_returns_forecast(self):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             with self._assert_no_web_search():
                 out = self.agent.process_query(
-                    "What's the weather forecast for Tulsa tomorrow?")
+                    "What's the weather forecast for Denver tomorrow?")
         self.assertIn("forecast", out.lower())
         self.assertIn("2026-12-16", out)
         self.assertIn("58", out)
@@ -249,7 +269,7 @@ class TestWeatherRouting(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=_weather_urlopen):
             with self._assert_no_web_search():
                 out = self.agent._handle_grounded_research_query(
-                    "What's the weather like in Tulsa, OK right now?",
+                    "What's the weather like in Denver, CO right now?",
                     "llama3.2:3b")
         self.assertIn("72.5", out)
 
@@ -258,16 +278,16 @@ class TestWeatherRouting(unittest.TestCase):
             with patch.object(self.agent, "_check_internet_available",
                              return_value=False):
                 out = self.agent.process_query(
-                    "What's the weather like in Tulsa, OK right now?")
+                    "What's the weather like in Denver, CO right now?")
         self.assertIn("offline", out.lower())
         self.assertNotIn("72.5", out)
         self.assertNotIn("°F,", out)  # no invented temperature
 
     def test_detection(self):
         self.assertTrue(self.agent._is_weather_query(
-            "What's the weather like in Tulsa, OK right now?"))
-        self.assertTrue(self.agent._is_weather_query("Open up Tulsa's weather."))
-        self.assertTrue(self.agent._is_weather_query("Is it raining in Tulsa?"))
+            "What's the weather like in Denver, CO right now?"))
+        self.assertTrue(self.agent._is_weather_query("Open up Denver's weather."))
+        self.assertTrue(self.agent._is_weather_query("Is it raining in Denver?"))
         self.assertTrue(self.agent._is_weather_query(
             "What's the temperature outside today?"))
         # Statements and hardware temperatures are not weather questions.
@@ -280,11 +300,11 @@ class TestWeatherRouting(unittest.TestCase):
     def test_place_extraction(self):
         self.assertEqual(
             self.agent._extract_weather_place(
-                "What's the weather like in Tulsa, OK right now?"),
-            "Tulsa, OK")
+                "What's the weather like in Denver, CO right now?"),
+            "Denver, CO")
         self.assertEqual(
-            self.agent._extract_weather_place("Open up Tulsa's weather."),
-            "Tulsa")
+            self.agent._extract_weather_place("Open up Denver's weather."),
+            "Denver")
         self.assertEqual(
             self.agent._extract_weather_place("What's the weather like?"),
             "")
@@ -323,7 +343,7 @@ class TestWeatherRequestIsValid(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=_capture):
             res = conn.call_tool(
                 "get_current_weather",
-                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+                {"latitude": 39.74, "longitude": -104.99, "place": "Denver"})
         self.assertTrue(res.get("success"))
         query = urllib.parse.parse_qs(
             urllib.parse.urlparse(captured["url"]).query)
@@ -359,7 +379,7 @@ class TestWeatherRequestIsValid(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=_capture):
             res = conn.call_tool(
                 "get_current_weather",
-                {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa"})
+                {"latitude": 39.74, "longitude": -104.99, "place": "Denver"})
         self.assertTrue(res.get("success"))
         self.assertIn("41.6", res["message"])
         self.assertIn("32.6", res["message"])  # feels-like from the real key

@@ -2,7 +2,7 @@
 Regression tests for casual-chat reply quality, fast routing, research
 grounding, and honest offline behavior (Dec 15, 2026).
 
-Caleb asked "did you have a good day" on Windows and dolphin3 answered with a
+Alex asked "did you have a good day" on Windows and dolphin3 answered with a
 long third-person meta answer — it talked ABOUT the conversation and listed
 three hypothetical responses it might give, instead of just answering.
 A third Windows test showed "how was your day" doing the same thing, because
@@ -77,7 +77,7 @@ class TestCasualChatReplies(unittest.TestCase):
     def setUp(self):
         self.agent = LuminAgent()
         self.router = IntentRouter(agent=self.agent)
-        # Models as on Caleb's machine, plus the fast 3B starter model.
+        # Models as on Alex's machine, plus the fast 3B starter model.
         self.installed = [
             "llama3.2:3b",
             "llama3.1:8b",
@@ -278,7 +278,7 @@ class TestCasualChatReplies(unittest.TestCase):
         self.assertIn("cannot verify", SYSTEM_PROMPT)
 
     def test_custom_prompt_does_not_replace_base_prompt(self):
-        # The root-cause question from the Windows log: Caleb's 532-char
+        # The root-cause question from the Windows log: Alex's 532-char
         # custom prompt must be PREPENDED, never replace the base prompt,
         # so the hard rules always reach the model.
         assembled = assemble_effective_system_prompt(
@@ -326,10 +326,10 @@ class TestCasualChatReplies(unittest.TestCase):
             "who wrote Hamlet",
             "when did World War II end",
             "where is the Eiffel Tower",
-            "how many people live in Tulsa",
+            "how many people live in Denver",
             "tell me about black holes",
             "what's the latest news",
-            "what is the weather in Tulsa",
+            "what is the weather in Denver",
         ):
             with self.subTest(query=q):
                 self.assertTrue(self.agent._needs_factual_search(q, "other"), q)
@@ -349,7 +349,7 @@ class TestCasualChatReplies(unittest.TestCase):
     def test_needs_live_info_only_for_current_info(self):
         for q in (
             "what's the latest news",
-            "what is the weather in Tulsa today",
+            "what is the weather in Denver today",
             "what are flight prices to Tokyo",
         ):
             with self.subTest(query=q):
@@ -411,7 +411,7 @@ class TestCasualChatReplies(unittest.TestCase):
         with patch("urllib.request.urlopen",
                    side_effect=Exception("no route to host")):
             out = self.agent._handle_grounded_research_query(
-                "what's the weather in Tulsa today", "llama3.2:3b")
+                "what's the weather in Denver today", "llama3.2:3b")
         self.assertIn("can't verify this offline", out.lower())
         self.assertIn("go online", out.lower())
         # Must not invent a temperature, a forecast, or a source link.
@@ -425,13 +425,13 @@ class TestCasualChatReplies(unittest.TestCase):
         ))
         self.agent._check_internet_available = lambda timeout=3.0: True
         out = self.agent._handle_grounded_research_query(
-            "what's the latest on the Tulsa mayoral race", "llama3.2:3b")
+            "what's the latest on the Denver mayoral race", "llama3.2:3b")
         self.assertIn("found nothing", out.lower())
         self.assertIn("not going to guess", out.lower())
         self.assertIn("duckduckgo.com", out)
 
     def test_city_to_city_route_is_a_flight_query(self):
-        # "Tulsa to Tokyo" has no flight keywords, but a bare city-to-city
+        # "Denver to Tokyo" has no flight keywords, but a bare city-to-city
         # route IS a flight search — it must get the flight failure message
         # with the aggregator links, not the general one.
         self._stub_search(ToolResult(
@@ -440,7 +440,7 @@ class TestCasualChatReplies(unittest.TestCase):
             error="No results returned",
         ))
         self.agent._check_internet_available = lambda timeout=3.0: True
-        out = self.agent._handle_grounded_research_query("Tulsa to Tokyo", "llama3.2:3b")
+        out = self.agent._handle_grounded_research_query("Denver to Tokyo", "llama3.2:3b")
         self.assertIn("Factual Search Notice", out)
         self.assertIn("Google Flights", out)
 
@@ -484,7 +484,7 @@ class TestCasualChatReplies(unittest.TestCase):
 class TestCasualChatCodeLeak(unittest.TestCase):
     """Regression tests for the casual-chat code-analysis bug (Dec 16, 2026).
 
-    Caleb's Windows log (new zip with cloud brain + WebSocket fix):
+    Alex's Windows log (new zip with cloud brain + WebSocket fix):
     weather PASSED, free will PASSED, background research PASSED — but
     "hey" got a meta code-analysis reply ("Based on the provided code
     snippet, I'll attempt to analyze and generate a response for the
@@ -536,7 +536,7 @@ class TestCasualChatCodeLeak(unittest.TestCase):
         "like reset system prompt and forget. The function checks keywords and "
         "dispatches to handlers."
     )
-    CATS_FACT = "User has three cats: Monty, Simba and Ralph."
+    CATS_FACT = "User has three cats: Whiskers, Milo and Luna."
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -638,7 +638,7 @@ class TestCasualChatCodeLeak(unittest.TestCase):
             "how are my cats",
             "how was your day",
             "what do you think about free will",
-            "what's the weather like in Tulsa right now?",
+            "what's the weather like in Denver right now?",
             "tell me something new",
         ):
             with self.subTest(query=q):
@@ -760,7 +760,7 @@ class TestCasualChatPromptEcho(unittest.TestCase):
     """Regression tests for the casual-chat prompt-echo failures
     (Dec 16, 2026).
 
-    Caleb's Windows log (the casual-chat-fix zip): weather PASSED and
+    Alex's Windows log (the casual-chat-fix zip): weather PASSED and
     free will PASSED, but casual chat was STILL broken in a new way —
     the code-analysis bug was gone, but now:
     - "hey" got "I don't know." — the honesty rule misfiring on a
@@ -770,7 +770,7 @@ class TestCasualChatPromptEcho(unittest.TestCase):
       engineering partner...") instead of answering the question.
     - "tell me a fact about dogs" got the prompt rules echoed verbatim
       ("[CONVERSATIONAL REPLY RULE] ... HONESTY RULE: ... [RESPONSE]
-      ...") and then a wrong answer about Tulsa weather — the question
+      ...") and then a wrong answer about Denver weather — the question
       before it — instead of a dog fact.
 
     Root cause: the weak 3B model was handed the full system prompt
@@ -880,7 +880,7 @@ class TestCasualChatPromptEcho(unittest.TestCase):
         "plainly — do not make up an answer. Keep it clear what you know, what you looked "
         "up, and what you cannot verify.\n\n"
         "[RESPONSE]\n"
-        "I don't know what the current weather conditions are in Tulsa, Oklahoma."
+        "I don't know what the current weather conditions are in Denver, Colorado."
     )
 
     def test_clean_response_strips_echoed_rules(self):
@@ -891,7 +891,7 @@ class TestCasualChatPromptEcho(unittest.TestCase):
         # The answer itself survives the strip (even though it is the
         # wrong answer here — the prompt + routing fix is what makes the
         # model answer about dogs; the strip only removes the echo).
-        self.assertIn("Tulsa", cleaned)
+        self.assertIn("Denver", cleaned)
 
     def test_clean_response_strips_bare_rule_labels(self):
         # A partial echo — just the label lines, no [RESPONSE] marker.

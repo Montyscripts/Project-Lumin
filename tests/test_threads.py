@@ -1,7 +1,7 @@
 """
 Tests for persistent conversation threads (Dec 15, 2026).
 
-Caleb wants long intellectual conversations stored on disk — not a
+The user wants long intellectual conversations stored on disk — not a
 temp file (lost on restart), the full thread, not just semantic
 snippets. Text is tiny: a lifetime of conversations is a few GB at
 most, so his 2TB drive is more than enough. The real limit is the
@@ -291,7 +291,7 @@ class TestThreadChatCommands(unittest.TestCase):
         self.assertEqual(self.agent.memory_manager.active_thread_id, first)
 
     def test_combined_commands_execute_for_real(self):
-        # Dec 16, 2026: Caleb typed exactly "list threads, keep message 1,
+        # Dec 16, 2026: the user typed exactly "list threads, keep message 1,
         # delete message 2" and the router sent it to the LLM, which
         # narrated a FAKE thread list. The combined command must be
         # intercepted and executed for real — list the real threads,
@@ -341,7 +341,7 @@ class TestThreadChatCommands(unittest.TestCase):
 
 
 class TestThreadCommandPreviews(unittest.TestCase):
-    """Dec 16, 2026 (evening): Caleb ran 'list threads, keep message 1,
+    """Dec 16, 2026 (evening): the user ran 'list threads, keep message 1,
     delete message 2' and got 'Kept message 1' / 'Deleted message 2'
     with no message content — he could not tell whether the right
     messages were kept or deleted. Replies must show a preview of the

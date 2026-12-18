@@ -30,17 +30,17 @@ const { parseAssistantNameShift } = await import(
 test('parses a bare name-shift marker line', () => {
   assert.equal(
     parseAssistantNameShift(
-      ">>> [NAME SHIFT]: Assistant name changing to 'Monty'"),
-    'Monty');
+      ">>> [NAME SHIFT]: Assistant name changing to 'Max'"),
+    'Max');
 });
 
 test('parses a marker embedded in a larger output chunk', () => {
   const chunk = [
     '>>> [HYBRID ROUTER]: Task=\'other\' -> Platform=OLLAMA Model=dolphin3:latest',
-    ">>> [NAME SHIFT]: Assistant name changing to 'Monty'",
-    'Agent Response: Done — I\'ll go by Monty from now on.',
+    ">>> [NAME SHIFT]: Assistant name changing to 'Max'",
+    'Agent Response: Done — I\'ll go by Max from now on.',
   ].join('\n');
-  assert.equal(parseAssistantNameShift(chunk), 'Monty');
+  assert.equal(parseAssistantNameShift(chunk), 'Max');
 });
 
 test('keeps multi-word names intact', () => {

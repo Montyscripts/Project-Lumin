@@ -9,7 +9,7 @@
  * prints a marker line on its output stream whenever it applies a
  * new name:
  *
- *   >>> [NAME SHIFT]: Assistant name changing to 'Monty'
+ *   >>> [NAME SHIFT]: Assistant name changing to 'Max'
  *
  * — the same channel the [SYSTEM SHIFT] theme markers use, which
  * the host's output handler already parses live. The pure parser

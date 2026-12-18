@@ -40,7 +40,7 @@ class WeatherConnector(BaseConnector):
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "place": {"type": "string", "description": "Place name, e.g. 'Tulsa, OK'."},
+                    "place": {"type": "string", "description": "Place name, e.g. 'Denver, CO'."},
                 },
                 "required": ["place"],
             },
@@ -51,8 +51,8 @@ class WeatherConnector(BaseConnector):
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "latitude": {"type": "number", "description": "Latitude, e.g. 36.15 for Tulsa."},
-                    "longitude": {"type": "number", "description": "Longitude, e.g. -95.99 for Tulsa."},
+                    "latitude": {"type": "number", "description": "Latitude, e.g. 39.74 for Denver."},
+                    "longitude": {"type": "number", "description": "Longitude, e.g. -104.99 for Denver."},
                     "place": {"type": "string", "description": "Optional place name for display."},
                 },
                 "required": ["latitude", "longitude"],

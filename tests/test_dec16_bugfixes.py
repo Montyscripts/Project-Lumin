@@ -5,12 +5,12 @@ Regression tests for the Dec 16, 2026 live-test bug round:
    pull/install logic — it routes to the cloud brain connector only.
    The lock once flowed into the router's auto-pull, which tried to
    download a model literally named "cloud_brain:gemini" and showed
-   the user Ollama's raw manifest error.
+   The user Ollama's raw manifest error.
 2. Sandbox status must never be emitted as an agent response: the
    Settings sync command applies silently ("[META]" only, which the
    client drops entirely — not displayed, not spoken).
 3. A combined lookup ("look up current time date and weather in
-   tulsa") must answer ALL parts in one response.
+   denver") must answer ALL parts in one response.
 4. Weather-dependent questions ("Should I bring a coat to work
    tonight?") must be grounded in the weather connector's real data,
    not the model's own numbers.
@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 from core.agent import LuminAgent
 from core.model_manager import ModelManager
+from core.profile import ProfileService
 from core.router import IntentRouter
 
 
@@ -41,7 +42,7 @@ FAKE_CURRENT = {
 }
 FAKE_GEOCODE = {
     "success": True,
-    "data": {"latitude": 36.15, "longitude": -95.99, "place": "Tulsa, OK"},
+    "data": {"latitude": 39.74, "longitude": -104.99, "place": "Denver, CO"},
 }
 
 
@@ -154,12 +155,12 @@ class TestCombinedLookup(_AgentCase):
         with patch.object(self.agent, "_call_weather_tool",
                           side_effect=_fake_weather_tool):
             res = self.agent._execute_single_intent(
-                "look up current time date and weather in tulsa")
+                "look up current time date and weather in denver")
         self.assertIsNotNone(res)
         self.assertIn("current time is", res)
         self.assertIn("Today's date is", res)
         self.assertIn("52", res)  # the connector's real temperature
-        self.assertIn("Tulsa", res)
+        self.assertIn("Denver", res)
 
     def test_time_only_still_short_circuits(self):
         res = self.agent._execute_single_intent("what time is it")
@@ -168,6 +169,19 @@ class TestCombinedLookup(_AgentCase):
 
 
 class TestWeatherDependentQuestions(_AgentCase):
+    def setUp(self):
+        super().setUp()
+        # Place-less dependent questions ("Should I bring a coat…?")
+        # take their place from the user's profile; state one here.
+        ctx_dir = os.path.join(self.temp_dir, "lumin_context")
+        os.makedirs(ctx_dir, exist_ok=True)
+        with open(os.path.join(ctx_dir, "USER.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# USER.md\n\n## Identity\n"
+                    "- **Name**: Alex Rivera, 34, Denver, Colorado\n")
+        self.agent.profile_service = ProfileService(
+            lambda: ctx_dir, name_provider=lambda: "LUMIN")
+
     def test_coat_question_is_a_weather_query(self):
         self.assertTrue(self.agent._is_weather_dependent_query(
             "Should I bring a coat to work tonight?"))

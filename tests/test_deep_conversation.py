@@ -1,7 +1,7 @@
 """
 Tests for deep-conversation capability (Dec 15, 2026).
 
-Caleb: "I don't want some kind of little knockoff toy." He wants Lumin
+The user: "I don't want some kind of little knockoff toy." He wants Lumin
 to hold intellectual conversations as good as his talks with a frontier
 assistant — philosophy, ideas, back-and-forth thinking, not just quick
 answers. The 8B model (dolphin3 / llama3.1:8b) is the thinking partner
@@ -61,14 +61,14 @@ DEEP_QUESTIONS = [
 NOT_DEEP = [
     "how was your day",
     "hey",
-    "what's the weather in Tulsa",
+    "what's the weather in Denver",
     "what is the capital of France",
     "how do I fix my bike",
     "who won the World Series",
     "what time is it",
     "how to install python",
     "what's the latest news",
-    "how many people live in Tulsa",
+    "how many people live in Denver",
     "why is the sky blue",
     "what is photosynthesis",
 ]
@@ -98,7 +98,7 @@ class TestDeepConversationRouting(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp()
         self.agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         self.router = IntentRouter(agent=self.agent)
-        # Caleb's machine: fast 3B + 8B models installed, 3B resident.
+        # The user's machine: fast 3B + 8B models installed, 3B resident.
         self.installed = [
             "llama3.2:3b",
             "llama3.1:8b",

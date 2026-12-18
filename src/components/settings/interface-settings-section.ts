@@ -118,7 +118,7 @@ export function applyVisualizerPreset(host: any, presetKey: string) {
   soundFX.playClick();
 
   // 1. Shared Clean Cinematic Baseline (matches Default Quality Bar).
-  // Particles are OFF in every built-in signature preset (Caleb's
+  // Particles are OFF in every built-in signature preset (the user's
   // call, Dec 16, 2026 — this baseline is shared by all of them, so
   // no built-in preset turns the particle layer on).
   host.showMainVisualizer = true;

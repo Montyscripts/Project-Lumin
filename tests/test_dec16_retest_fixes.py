@@ -1,10 +1,10 @@
 """Retest fixes (Dec 16, 2026, second live terminal session).
 
-Caleb's retest of the terminal voice path showed the story routing
+The user's retest of the terminal voice path showed the story routing
 and the Australia search fix working live, but three echo leaks in
 one session, plus a dead ChatGPT default:
 
-  (a) A long story's own line, blended with Caleb's spoken "skip
+  (a) A long story's own line, blended with the user's spoken "skip
       this question", was submitted as a planning task — the skip
       got blended into a turn instead of stopping playback, because
       the spoken-text record did not cover the whole reply and no
@@ -24,7 +24,7 @@ one session, plus a dead ChatGPT default:
       IDs per the providers' official docs are `gpt-6.2-sol` and
       `claude-sonnet-5-5`.
 
-Later the same day Caleb superseded the spoken-skip design
+Later the same day the user superseded the spoken-skip design
 entirely: click-only stop, no listening of any kind during
 playback. The blend check added for (a) was removed with the rest
 of the phrase machinery; (a) is now prevented structurally — no
@@ -159,7 +159,7 @@ class TestSpokenRecordAccumulates(_AgentCase):
 class TestBlendCannotBeCaptured(_AgentCase):
     """The blend incident (a) is now impossible by construction, and
     the mitigation it originally pinned — a skip-phrase check on
-    post-speech transcripts — is GONE again on Caleb's final spec:
+    post-speech transcripts — is GONE again on the user's final spec:
     click-only stop, no listening of any kind during playback. The
     blend needed an open mic while the story played (the old skip
     monitor); with no mic stream open during playback there is
@@ -282,7 +282,7 @@ class TestCloudModelDefaults(_AgentCase):
 
 class TestDeprecatedModelErrorMapping(_AgentCase):
     def test_openai_deprecated_model_maps_to_model_hint(self):
-        # Caleb's exact live error (his key was fine; the model died).
+        # The user's exact live error (his key was fine; the model died).
         # force_model is cleared explicitly: other suites exercise the
         # selector lock against the shared dev config, and this test
         # must judge the note for THIS configuration only.

@@ -242,7 +242,7 @@ Access the UI at **http://localhost:3000**.
 Once it's running, these three questions show what Lumin is about:
 
 1. **"How was your day?"** — a short, human answer in seconds, not a meta-essay about AI.
-2. **"What's the weather in Tulsa right now?"** — a real answer from the built-in weather connector, not a guess.
+2. **"What's the weather in Denver right now?"** — a real answer from the built-in weather connector, not a guess.
 3. **Turn off Wi-Fi, then ask "What's the latest news?"** — Lumin says it can't verify that offline instead of making something up.
 
 If those three land, you get the idea. If any of them doesn't, [open an issue](https://github.com/Montyscripts/Project-Lumin/issues) — that's the fastest way to make it better.
@@ -423,7 +423,7 @@ Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_
 
 Questions, feedback, or issues about Lumin?  
 
-**Email me:** [montyscriptsfeedback@gmail.com](https://mail.google.com/mail/?view=cm&fs=1&to=montyscriptsfeedback@gmail.com)
+**Email me:** [maxscriptsfeedback@gmail.com](https://mail.google.com/mail/?view=cm&fs=1&to=maxscriptsfeedback@gmail.com)
 
 
 ## 📄 License

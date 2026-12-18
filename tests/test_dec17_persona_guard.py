@@ -1,8 +1,8 @@
 """Persona guard tests (Dec 17, 2026, third round).
 
-Caleb's live retest of the story-routing build:
+The user's live retest of the story-routing build:
 
-- Tulsa crackhead: PASS — first person, in voice, real story.
+- Denver crackhead: PASS — first person, in voice, real story.
 - Morgan Freeman: PASS — cosmic measured narration. Third
   person, but that IS Freeman's narrator persona, and the text
   never refers to Freeman himself.
@@ -28,7 +28,7 @@ Two fixes pinned here:
    <persona>" correction. The two story guards share ONE
    regeneration budget per turn. The detector is conservative:
    Freeman-shaped narration (never names Freeman) and
-   Tulsa-shaped first-person answers can never trip it.
+   Denver-shaped first-person answers can never trip it.
 
 No real network is used anywhere in this file.
 """
@@ -51,7 +51,7 @@ from core.prompts import PERSONA_VOICE_DIRECTIVE
 
 FAKE_MODELS = ["llama3.2:3b", "llama3.1:8b", "dolphin3", "qwen2.5-coder:7b", "phi4-mini"]
 
-CRACKHEAD = "Write me a story like you're a crackhead from Tulsa about the ocean."
+CRACKHEAD = "Write me a story like you're a crackhead from Denver about the ocean."
 FREEMAN = "tell me a story about the ocean like you're Morgan Freeman"
 TIGGER = "Write me a story as Tigger about the ocean."
 NO_PERSONA = "Write me a story about the ocean."
@@ -59,7 +59,7 @@ DEEP = ("Do you think free will is actually real, or is everything "
         "we do already determined?")
 CASUAL = "hey, what's up? how's your day going?"
 
-# The Tigger failure shape, modeled on Caleb's live output: a
+# The Tigger failure shape, modeled on the user's live output: a
 # storybook narrator tells a tale ABOUT Pooh; Tigger is a side
 # character, named in the third person again and again, and the
 # opening carries no first-person voice at all.
@@ -93,7 +93,7 @@ TIGGER_STORY = (
     "whole thing bounces forever and ever — and so do I!"
 )
 
-# The Freeman pass shape, from Caleb's live log: pure cosmic
+# The Freeman pass shape, from the user's live log: pure cosmic
 # narration in his style. It never names Freeman — there is no
 # third-person persona reference to displace.
 FREEMAN_SHAPED = (
@@ -108,9 +108,9 @@ FREEMAN_SHAPED = (
     "the birth and death of stars."
 )
 
-# The Tulsa pass shape (same text as the story-routing suite):
+# The Denver pass shape (same text as the story-routing suite):
 # the persona telling it himself, first person throughout.
-TULSA_STORY = (
+DENVER_STORY = (
     "Man, I ain't laid eyes on the ocean till I was twenty-six years old, "
     "and I stood there with my shoes full of sand starin' at all that "
     "water goin' nowhere and everywhere at the same time, and I swear "
@@ -169,7 +169,7 @@ class _AgentCase(unittest.TestCase):
     def _governor_off(self):
         """Governor neutralized (the established pattern in the
         Dec 17 suites): this VM's sandbox cap would filter the 8B
-        out of the candidate list; on Caleb's 32 GB machine
+        out of the candidate list; on the user's 32 GB machine
         dolphin3 is allowed, as the live tests proved."""
         return patch.object(
             self.agent.resource_governor, "is_model_allowed",
@@ -224,7 +224,7 @@ class TestPersonaDisplacementDetector(_AgentCase):
         key = self.agent._persona_name_key
         self.assertEqual(key("Tigger"), "tigger")
         self.assertEqual(key("Morgan Freeman"), "morgan")
-        self.assertEqual(key("a crackhead from Tulsa"), "crackhead")
+        self.assertEqual(key("a crackhead from Denver"), "crackhead")
         self.assertEqual(key("Santa Claus"), "santa")
         self.assertEqual(key(""), "")
 
@@ -238,11 +238,11 @@ class TestPersonaDisplacementDetector(_AgentCase):
         self.assertFalse(self.agent._looks_like_persona_displaced(
             FREEMAN_SHAPED, "Morgan Freeman"))
 
-    def test_detector_silent_on_the_tulsa_shape(self):
+    def test_detector_silent_on_the_denver_shape(self):
         # First person from the first line: the persona IS the
         # one talking.
         self.assertFalse(self.agent._looks_like_persona_displaced(
-            TULSA_STORY, "a crackhead from Tulsa"))
+            DENVER_STORY, "a crackhead from Denver"))
 
     def test_detector_silent_on_first_person_tigger(self):
         self.assertFalse(self.agent._looks_like_persona_displaced(
@@ -281,10 +281,10 @@ class TestPersonaGuard(_AgentCase):
         self.assertEqual(result, FREEMAN_SHAPED)
         self.assertEqual(len(calls), 1)
 
-    def test_tulsa_shaped_answer_is_not_regenerated(self):
+    def test_denver_shaped_answer_is_not_regenerated(self):
         result, calls = self._run_and_capture(
-            CRACKHEAD, lambda _n, _m: TULSA_STORY)
-        self.assertEqual(result, TULSA_STORY)
+            CRACKHEAD, lambda _n, _m: DENVER_STORY)
+        self.assertEqual(result, DENVER_STORY)
         self.assertEqual(len(calls), 1)
 
     def test_non_persona_writing_turn_is_not_guarded(self):
@@ -319,7 +319,7 @@ class TestPersonaGuard(_AgentCase):
 # Scoping — persona story turns ONLY, never a dolphin3 default
 # ----------------------------------------------------------------------
 class TestScoping(_AgentCase):
-    """Caleb's constraint, pinned: the embodiment directive and
+    """The user's constraint, pinned: the embodiment directive and
     the persona guard exist only where a persona was actually
     extracted from a story request. Everywhere else — plain
     stories, deep conversation, casual chat — both mechanisms

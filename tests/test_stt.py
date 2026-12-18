@@ -9,7 +9,7 @@ These tests pin the script's contract without needing a mic or a model:
 * a missing audio file -> exit 2 with the file named on stderr;
 * a real file transcribes to exactly one {"text": ...} JSON object on
   stdout — skipped here when faster-whisper is not installed (it is a
-  Windows/host dependency; the live test on Caleb's machine is the
+  Windows/host dependency; the live test on the user's machine is the
   real proof).
 """
 

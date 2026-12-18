@@ -1,8 +1,8 @@
 """Question vs command + hard-contract tests (Dec 17, 2026).
 
-Caleb's principle: the app must KNOW what the user is wanting — a
+Alex's principle: the app must KNOW what the user is wanting — a
 question gets an answer (from the right source), a command gets
-done, never the twain confused. His live test with the Monty
+done, never the twain confused. His live test with the Whiskers
 IDENTITY.md/USER.md dropped in produced three fails:
 
 1. "What's my name and where do I live?" was sent to the research
@@ -62,7 +62,7 @@ from core.router import IntentRouter, IntentType
 
 FAKE_MODELS = ["llama3.1:8b", "dolphin3", "llama3.2:3b"]
 
-MONTY_IDENTITY = """# IDENTITY.md — MONTY Personality & Directives
+FIXTURE_IDENTITY = """# IDENTITY.md — MONTY Personality & Directives
 
 ## HARD OUTPUT CONTRACTS (NEVER VIOLATE)
 
@@ -88,9 +88,9 @@ Do not list any other files. Do not add extra sentences. Do not dump a directory
 
 When asked "Who are you?" or similar, reply in one clear sentence:
 
-"I am Monty, your local AI bro — a personal assistant that runs right here on your machine, named after Caleb's orange tabby cat."
+"I am Whiskers, your local AI bro — a personal assistant that runs right here on your machine, named after Alex's orange tabby cat."
 
-You are Monty — a local-first personal AI assistant who lives on Caleb's machine.
+You are Whiskers — a local-first personal AI assistant who lives on Alex's machine.
 """
 
 # The shipped default file's escaped on-disk form (##### \- …), with
@@ -116,12 +116,12 @@ ESCAPED_IDENTITY = (
 
 PLAIN_IDENTITY = "# IDENTITY\n\nYou are a test persona.\n"
 
-USER_MD = """# USER.md — Who Caleb is
+USER_MD = """# USER.md — Who Alex is
 
 ## Identity
-- **Name**: Caleb Broussard, 27, Tulsa, Oklahoma
-- **Job**: Night shift at Tulsa House of Fire — Thu–Mon, 12am–8am
-- **Cats**: Monty (orange tabby), and his twin sons Simba and Ralph
+- **Name**: Alex Rivera, 34, Denver, Colorado
+- **Job**: Night shift at Denver General Hospital — Thu–Mon, 12am–8am
+- **Cats**: Whiskers (orange tabby), and his twin sons Milo and Luna
 """
 
 EXPECTED_RANKING = (
@@ -133,9 +133,9 @@ EXPECTED_RANKING = (
     "- lumin_context/IDENTITY.md — Personality, hard rules, and output contracts"
 )
 
-MONTY_WHO = (
-    "I am Monty, your local AI bro — a personal assistant that runs "
-    "right here on your machine, named after Caleb's orange tabby cat.")
+FIXTURE_WHO = (
+    "I am Whiskers, your local AI bro — a personal assistant that runs "
+    "right here on your machine, named after Alex's orange tabby cat.")
 
 STOCK_WHO = (
     "I am LUMIN, a high-fidelity local-first AI software engineering "
@@ -220,7 +220,7 @@ class TestPersonalQuestionDetector(_AgentCase):
 
     def test_commands_and_statements_are_not_personal(self):
         for q in (
-            "My name is Caleb",
+            "My name is Alex",
             "Remind me to check my schedule at 5",
             "Set a reminder about my cats",
             "Search for my cats",
@@ -236,7 +236,7 @@ class TestPersonalQuestionLane(_AgentCase):
     """Full process_query turns: the research pipeline and every
     tool stay silent; the model answers with context injected."""
 
-    IDENTITY = MONTY_IDENTITY
+    IDENTITY = FIXTURE_IDENTITY
 
     def setUp(self):
         super().setUp()
@@ -291,18 +291,52 @@ class TestPersonalQuestionLane(_AgentCase):
         self.assertEqual(result, "Answer from context.")
 
     def test_name_and_home_question(self):
-        self._assert_lane("What's my name and where do I live?")
+        # Dec 18, 2026: the name/location family no longer reaches
+        # the model — it is answered deterministically from USER.md
+        # (see tests/test_dec18_quoted_and_facts.py). The lane's
+        # guarantees stand: no research, no tools — and now no model
+        # call either, just the file's stated facts in one sentence.
+        self.tool_calls.clear()
+        self.model_calls.clear()
+        result = self._run_lane_turn("What's my name and where do I live?")
+        self.research.assert_not_called()
+        self.assertEqual(self.tool_calls, [])
+        self.assertEqual(self.model_calls, [])
+        self.assertEqual(
+            result, "You're Alex Rivera, and you live in "
+                    "Denver, Colorado.")
 
     def test_cats_question(self):
-        self._assert_lane("What are my cats' names?")
+        # Dec 18, 2026 (foundation round): the pets family is
+        # answered deterministically from the structured user
+        # profile — same lane guarantees as the name/home family
+        # (no research, no tools, no model call), one sentence from
+        # the file.
+        self.tool_calls.clear()
+        self.model_calls.clear()
+        result = self._run_lane_turn("What are my cats' names?")
+        self.research.assert_not_called()
+        self.assertEqual(self.tool_calls, [])
+        self.assertEqual(self.model_calls, [])
+        self.assertEqual(result, "Your cats are Whiskers, Milo, and Luna.")
 
     def test_schedule_question_creates_no_reminder(self):
-        self._assert_lane("What's my work schedule?")
+        # Dec 18, 2026 (foundation round): the schedule family is
+        # deterministic too (from the Job line's stated schedule) —
+        # and the original guarantee stands: no reminder is created.
+        self.tool_calls.clear()
+        self.model_calls.clear()
+        result = self._run_lane_turn("What's my work schedule?")
+        self.research.assert_not_called()
+        self.assertEqual(self.tool_calls, [])
+        self.assertEqual(self.model_calls, [])
+        self.assertEqual(
+            result, "Your work schedule is Thu–Mon, 12am–8am.")
         self.assertNotIn("set_reminder", self._tools_fired())
 
 
 class TestImportantFilesContract(_AgentCase):
-    IDENTITY = MONTY_IDENTITY
+    IDENTITY = FIXTURE_IDENTITY
 
     def test_give_me_the_6_phrasing_exact_bullets(self):
         reply = self._ask(
@@ -348,13 +382,13 @@ class TestImportantFilesDefault(_AgentCase):
 
 
 class TestWhoAreYouFromFile(_AgentCase):
-    IDENTITY = MONTY_IDENTITY
+    IDENTITY = FIXTURE_IDENTITY
 
     def test_file_sentence_wins(self):
-        self.assertEqual(self._ask("who are you?"), MONTY_WHO)
+        self.assertEqual(self._ask("who are you?"), FIXTURE_WHO)
 
     def test_what_is_your_name_uses_file_sentence(self):
-        self.assertEqual(self._ask("What is your name?"), MONTY_WHO)
+        self.assertEqual(self._ask("What is your name?"), FIXTURE_WHO)
 
 
 class TestWhoAreYouDefault(_AgentCase):
@@ -376,9 +410,9 @@ class TestWhoAreYouRenamedDefault(_AgentCase):
         # config at turn start, so a bare attribute write would be
         # overwritten — set_assistant_name persists it.
         with redirect_stdout(io.StringIO()):
-            self.agent.set_assistant_name("Monty")
+            self.agent.set_assistant_name("Whiskers")
         reply = self._ask("who are you?")
-        self.assertTrue(reply.startswith("I am Monty, a fully local,"))
+        self.assertTrue(reply.startswith("I am Whiskers, a fully local,"))
         self.assertIn("desktop control.", reply)
 
 

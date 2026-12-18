@@ -17,20 +17,22 @@ export interface LuminContextStore {
 }
 
 export const DEFAULT_USER_CONTEXT = `# USER.md — User Profile & Preferences
+
+<!-- YOUR PROFILE — set it up once, here, in your own words.
+LUMIN answers questions about you ("what's my name?", "what are my
+cats' names?", "what's my work schedule?") straight from the lines
+below, so keep them current. A line still holding a <placeholder>
+is ignored — LUMIN never guesses. Anything else you write in this
+file is kept and read as notes. -->
+
 ## Identity
-- **Name**: User
-- **Role**: Software Engineer & Creative Technologist
-- **Primary Languages**: TypeScript, Python, Rust, Go
-- **Environment**: Linux / Web Local-First Agent Runtime
-
-## Goals & Workflows
-- Building high-performance local AI agent workflows and creative interfaces.
-- Prefers concise, direct responses with actionable code and minimal conversational filler.
-- Appreciates proactive system health diagnostics, performance metrics, and clean architecture.
-
-## Interaction Preferences
-- Code Style: Modern TypeScript, modular functions, strict types, zero superfluous comments.
-- Tone: Professional, competent, technical, sharp.
+- **Name**: <your full name — optionally followed by your age and where you live, e.g. Jane Doe, 34, Austin, Texas>
+- **Location**: <city, state — only needed if it is not on the Name line>
+- **Job**: <what you do, e.g. Night shift nurse at St. Mary Hospital>
+- **Schedule**: <when you work, e.g. Thu–Mon, 12am–8am>
+- **Pets**: <your pets' names, e.g. Whiskers, Milo, Luna>
+- **Family**: <the family LUMIN should know about>
+- **Preferences**: <how you like your answers — short or detailed, tone, anything that matters>
 `;
 
 export const DEFAULT_IDENTITY_CONTEXT = `# IDENTITY.md — LUMIN Personality & Directives

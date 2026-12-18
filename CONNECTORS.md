@@ -48,10 +48,10 @@ Servers are stored in `external_mcp_servers.json` in the project root. Each entr
 {
   "my-files": {
     "name": "my-files",
-    "endpoint": "stdio://npx -y @modelcontextprotocol/server-filesystem /home/caleb/docs",
+    "endpoint": "stdio://npx -y @modelcontextprotocol/server-filesystem /home/user/docs",
     "transport": "stdio",
     "command": "npx",
-    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/caleb/docs"],
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/docs"],
     "enabled": true
   },
   "weather-api": {
@@ -71,7 +71,7 @@ You rarely need to edit this file by hand — use the chat commands below, or th
 ```
 List MCP connections
 Connect MCP to https://mcp.example.com/mcp
-Connect MCP stdio npx -y @modelcontextprotocol/server-filesystem /home/caleb/docs
+Connect MCP stdio npx -y @modelcontextprotocol/server-filesystem /home/user/docs
 Disconnect MCP my-files
 Use MCP to generate a video about cats on Runway
 ```
@@ -249,7 +249,7 @@ Rules:
 
 ```bash
 python -m connectors.cli list
-python -m connectors.cli call weather get_current_weather '{"latitude": 36.15, "longitude": -95.99}'
+python -m connectors.cli call weather get_current_weather '{"latitude": 39.74, "longitude": -104.99}'
 echo '{"query": "local ai"}' | python -m connectors.cli call news search_hn
 ```
 

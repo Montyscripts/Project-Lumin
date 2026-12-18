@@ -171,11 +171,11 @@ class TestWeatherConnector(unittest.TestCase):
                                "wind_speed_10m": 8.0, "weather_code": 0}}
         with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
             res = self.conn.call_tool("get_current_weather",
-                                      {"latitude": 36.15, "longitude": -95.99,
-                                       "place": "Tulsa"})
+                                      {"latitude": 39.74, "longitude": -104.99,
+                                       "place": "Denver"})
         self.assertTrue(res.get("success"))
         self.assertIn("72.5", res["message"])
-        self.assertIn("Tulsa", res["message"])
+        self.assertIn("Denver", res["message"])
 
     def test_missing_coordinates_is_an_error(self):
         res = self.conn.call_tool("get_current_weather", {})
@@ -184,7 +184,7 @@ class TestWeatherConnector(unittest.TestCase):
     def test_http_failure_is_an_error_not_a_crash(self):
         with patch("urllib.request.urlopen", side_effect=Exception("boom")):
             res = self.conn.call_tool("get_current_weather",
-                                      {"latitude": 36.15, "longitude": -95.99})
+                                      {"latitude": 39.74, "longitude": -104.99})
         self.assertTrue(res.get("error"))
 
 

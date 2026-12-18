@@ -489,7 +489,7 @@ export class GdmLiveAudio extends LitElement {
   @state() private separateCustomColors = false;
   @state() private customMainColor = '#00aaff';
   @state() private customParticleColor = '#ff2a2a';
-  // Particle layer OFF by default on every quality tier (Caleb's
+  // Particle layer OFF by default on every quality tier (the user's
   // call, Dec 16, 2026); Settings → Interface → "Visualizer
   // particles" turns it on, and the saved choice is restored here.
   @state() private showParticles = (() => {
@@ -3377,7 +3377,7 @@ export class GdmLiveAudio extends LitElement {
        attach and send buttons are easy to hit on a small screen, and
        tighter input padding so the text box keeps its width. The
        textarea keeps a 16px font size so iOS does not zoom in when
-       the user taps it. */
+       The user taps it. */
     @media (max-width: 768px) {
       .chat-input-area {
         padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) 10px;

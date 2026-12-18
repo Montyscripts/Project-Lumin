@@ -1,6 +1,6 @@
 """Tests for the Dec 15, 2026 background-multitasking fix round.
 
-Caleb wants to hold a conversation with Lumin while it does things in
+The user wants to hold a conversation with Lumin while it does things in
 the background: a long task (search, model pull, file work) starts in the
 background, the user keeps talking, and the result is delivered when it's
 ready — instead of the user waiting in silence.

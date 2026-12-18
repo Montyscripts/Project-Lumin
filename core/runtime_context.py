@@ -19,20 +19,22 @@ from core.prompts import DEFAULT_ASSISTANT_NAME, sanitize_assistant_name
 logger = get_logger("runtime_context")
 
 DEFAULT_USER_CONTEXT = """# USER.md — User Profile & Preferences
+
+<!-- YOUR PROFILE — set it up once, here, in your own words.
+LUMIN answers questions about you ("what's my name?", "what are my
+cats' names?", "what's my work schedule?") straight from the lines
+below, so keep them current. A line still holding a <placeholder>
+is ignored — LUMIN never guesses. Anything else you write in this
+file is kept and read as notes. -->
+
 ## Identity
-- **Name**: User
-- **Role**: Software Engineer & Creative Technologist
-- **Primary Languages**: TypeScript, Python, Rust, Go
-- **Environment**: Linux / Web Local-First Agent Runtime
-
-## Goals & Workflows
-- Building high-performance local AI agent workflows and creative interfaces.
-- Prefers concise, direct responses with actionable code and minimal conversational filler.
-- Appreciates proactive system health diagnostics, performance metrics, and clean architecture.
-
-## Interaction Preferences
-- Code Style: Modern TypeScript, modular functions, strict types, zero superfluous comments.
-- Tone: Professional, competent, technical, sharp.
+- **Name**: <your full name — optionally followed by your age and where you live, e.g. Jane Doe, 34, Austin, Texas>
+- **Location**: <city, state — only needed if it is not on the Name line>
+- **Job**: <what you do, e.g. Night shift nurse at St. Mary Hospital>
+- **Schedule**: <when you work, e.g. Thu–Mon, 12am–8am>
+- **Pets**: <your pets' names, e.g. Whiskers, Milo, Luna>
+- **Family**: <the family LUMIN should know about>
+- **Preferences**: <how you like your answers — short or detailed, tone, anything that matters>
 """
 
 DEFAULT_IDENTITY_CONTEXT = """# IDENTITY.md — LUMIN Personality & Directives
@@ -169,10 +171,11 @@ class RuntimeContextManager:
 
     def get_user_session_info(self) -> str:
         """Returns structured user session information."""
-        user_email = os.environ.get("USER_EMAIL", "passtheaux20@gmail.com")
+        user_email = os.environ.get("USER_EMAIL", "")
         session_id = os.environ.get("SESSION_ID", "ssn_active_session")
         workspace = os.getcwd()
-        return f"User Email: {user_email} | Session ID: {session_id} | Workspace: {workspace}"
+        email_part = user_email if user_email else "not set"
+        return f"User Email: {email_part} | Session ID: {session_id} | Workspace: {workspace}"
 
     def build_context_dict(self, active_model: Optional[str] = None) -> Dict[str, str]:
         """Builds a complete key-value dictionary of runtime context variables."""
@@ -235,19 +238,36 @@ class RuntimeContextManager:
 
         for fname, default_content in DEFAULT_CONTEXT_MAP.items():
             content = None
-            for cdir in workspace_dirs:
-                if os.path.exists(cdir) and os.path.isdir(cdir):
-                    fpath = os.path.join(cdir, fname)
-                    if os.path.exists(fpath) and os.path.isfile(fpath):
-                        try:
-                            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                                read_data = f.read().strip()
-                                if read_data:
-                                    content = read_data
-                        except Exception as e:
-                            logger.error(f"Error reading context file {fpath}: {e}")
-                        break
-            
+            # Profile core (Dec 18, 2026): the profile pair
+            # (USER.md, IDENTITY.md) is owned by the agent's
+            # ProfileService — the ONE reader of those files. When
+            # the agent has one and it has the file, the block is
+            # built from the service's text; otherwise the directory
+            # search + auto-create below stands exactly as before.
+            if fname in ("USER.md", "IDENTITY.md") and self.agent is not None:
+                svc = getattr(self.agent, "profile_service", None)
+                if svc is not None:
+                    try:
+                        text = (svc.read_user_text() if fname == "USER.md"
+                                else svc.read_identity_text())
+                    except Exception:
+                        text = None
+                    if text is not None and text.strip():
+                        content = text.strip()
+            if content is None:
+                for cdir in workspace_dirs:
+                    if os.path.exists(cdir) and os.path.isdir(cdir):
+                        fpath = os.path.join(cdir, fname)
+                        if os.path.exists(fpath) and os.path.isfile(fpath):
+                            try:
+                                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                                    read_data = f.read().strip()
+                                    if read_data:
+                                        content = read_data
+                            except Exception as e:
+                                logger.error(f"Error reading context file {fpath}: {e}")
+                            break
+
             if content is None:
                 content = default_content.strip()
                 # Create on disk to maintain disk single source of truth

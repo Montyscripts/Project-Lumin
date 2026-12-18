@@ -195,7 +195,7 @@ The active model is an uncensored/unfiltered model (e.g. dolphin, wizard-vicuna,
 
 # Persona-voice directive (Dec 17, 2026): when the user asks for a
 # story "like you're a pirate" / "like you're Santa Claus" / "like
-# you're a crackhead from Tulsa", the persona is the NARRATOR, not a
+# you're a crackhead from Denver", the persona is the NARRATOR, not a
 # character in the piece. The Dec 17 live test proved the gap: routing
 # was fixed and the story was good, but it came back as a polished
 # third-person literary story ABOUT Jake — the persona was the
@@ -203,16 +203,16 @@ The active model is an uncensored/unfiltered model (e.g. dolphin, wizard-vicuna,
 # system prompt (via the extension slot, alongside the uncensored
 # directive) ONLY on creative-writing turns where a persona was
 # actually requested; {persona} is the extracted phrase, article
-# included (e.g. "a crackhead from Tulsa"). Points 5-7 were added
+# included (e.g. "a crackhead from Denver"). Points 5-7 were added
 # the same day after the installed build's first persona test: a
 # misrouted 3B answered the story request with a meta-summary
 # document (headers, third-person notes on "the user" and "the
-# AI", no story), and Caleb's bar is that ANY persona he names —
+# AI", no story), and the user's bar is that ANY persona he names —
 # a public figure, a fictional character, an invented archetype —
 # is portrayed the way that figure actually talks, with real
 # detail, never generic slop. Persona handling stays fully
 # general: no persona is special-cased anywhere. Point 8 was
-# added the same day after the second live retest: Tulsa and
+# added the same day after the second live retest: Denver and
 # Freeman passed, but the Tigger request came back as a
 # storybook tale told by a generic narrator ABOUT Pooh, with
 # Tigger reduced to a side character described in the third

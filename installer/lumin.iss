@@ -69,8 +69,12 @@ Source: "..\metadata.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\agent_config.example.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CONNECTORS.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\connectors.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\external_mcp_servers.json"; DestDir: "{app}"; Flags: ignoreversion
+; connectors.json and external_mcp_servers.json are user state: the app
+; rewrites both at runtime (connector toggles, MCP server edits). Ship the
+; defaults only when the file does not exist yet, so an upgrade never
+; clobbers the user's copies.
+Source: "..\connectors.json"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "..\external_mcp_servers.json"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}\installer"; Flags: ignoreversion
@@ -84,7 +88,13 @@ Source: "..\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdir
 Source: "..\connectors\*"; DestDir: "{app}\connectors"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\memory\*"; DestDir: "{app}\memory"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
 Source: "..\audio\*"; DestDir: "{app}\audio"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__*,*.pyc"
-Source: "..\lumin_context\*"; DestDir: "{app}\lumin_context"; Flags: ignoreversion recursesubdirs createallsubdirs
+; ---- User Identity & Context (defaults only; never overwrite) ----
+; lumin_context holds the user's identity files (IDENTITY.md, USER.md,
+; MEMORY.md, RULES.md, SKILLS). The user edits these and the app appends
+; to them at runtime. Ship the defaults only where a file does not exist
+; yet: a fresh install gets the full set, an upgrade leaves every existing
+; file byte-untouched.
+Source: "..\lumin_context\*"; DestDir: "{app}\lumin_context"; Flags: ignoreversion onlyifdoesntexist recursesubdirs createallsubdirs
 Source: "..\public\*"; DestDir: "{app}\public"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".aistudio*"
 Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs

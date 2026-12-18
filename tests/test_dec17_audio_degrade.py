@@ -11,7 +11,7 @@ COLLECTION: 33 test files errored with the identical chain —
 The CI runner is headless: it has no sound server at all. The import
 guard in core/agent.py caught only (ImportError, OSError), and
 PortAudioError is neither, so it escaped and killed the whole module
-import. On any machine with a working audio stack (Caleb's Windows PC,
+import. On any machine with a working audio stack (the user's Windows PC,
 the dev VM) the import succeeds, which is why the local suite was
 green while CI collected only 123 items and died.
 

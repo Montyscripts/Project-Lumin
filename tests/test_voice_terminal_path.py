@@ -1,6 +1,6 @@
 """Terminal/Python voice path regression tests (Dec 16, 2026).
 
-Caleb's live terminal test (PyAudio/SpeechRecognition mic in,
+The user's live terminal test (PyAudio/SpeechRecognition mic in,
 Piper/sounddevice TTS out, room speakers) exposed three failures the
 web-UI voice-call fixes never touched:
 
@@ -223,7 +223,7 @@ class TestSelfEchoFilter(_AgentCase):
 
 
 class TestNoListeningDuringPlayback(_AgentCase):
-    """Caleb's final spec (later on Dec 16, 2026): click-only stop.
+    """The user's final spec (later on Dec 16, 2026): click-only stop.
     There is NO spoken skip and NO listening of any kind while TTS
     plays — the skip monitor thread and its phrase checks are gone,
     and playback never opens a microphone stream. The only stop is

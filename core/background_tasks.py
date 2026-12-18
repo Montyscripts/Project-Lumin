@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Background task manager — talk while Lumin works.
 
-Caleb's ask (Dec 15, 2026): hold a conversation with Lumin while it does
+The user's ask (Dec 15, 2026): hold a conversation with Lumin while it does
 things in the background, the way a background worker works — the fix round
 ran in the background while the conversation kept going, and the result
 came back when it was done. Before this, Lumin blocked the conversation

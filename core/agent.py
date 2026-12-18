@@ -52,6 +52,11 @@ from audio.local_tts import LocalTTSEngine, sanitize_text_for_tts
 from core.writing import WritingGenerator
 from core.router import IntentRouter, IntentType, is_deep_conversation
 from core.runtime_context import DEFAULT_IDENTITY_CONTEXT, RuntimeContextManager
+from core.profile import (
+    DEFAULT_IMPORTANT_FILES,
+    ProfileService,
+    unescape_context_line,
+)
 from core.model_manager import ModelManager
 
 # Silence warnings
@@ -267,6 +272,16 @@ class LuminAgent:
 
         self.router_learning_path = os.path.join(self.base_dir, "router_learning.json")
         self.config_path = os.path.join(self.base_dir, "agent_config.json")
+
+        # Profile core (Dec 18, 2026): the single reader of the
+        # lumin_context profile pair (IDENTITY.md + USER.md) — see
+        # core/profile.py. The directory resolves per call because
+        # base_dir can move; the name provider reads the configured
+        # assistant name lazily (agent_config stays its source of
+        # truth).
+        self.profile_service = ProfileService(
+            lambda: os.path.join(self.base_dir, "lumin_context"),
+            name_provider=lambda: self._assistant_name())
 
         # Modules & LLM Provider Abstraction
         self.provider: BaseModelProvider = OllamaProvider()
@@ -850,7 +865,7 @@ class LuminAgent:
 
     # Persona triggers for creative-writing turns (Dec 17, 2026). The
     # user names the storyteller: "like you're a pirate", "as Santa
-    # Claus", "in the voice of a crackhead from Tulsa", "pretend
+    # Claus", "in the voice of a crackhead from Denver", "pretend
     # you're a sea captain". The capture is the persona phrase itself,
     # article included, cut at the end of its clause.
     _PERSONA_TRIGGER_PATTERNS = (
@@ -880,7 +895,7 @@ class LuminAgent:
 
     def _extract_story_persona(self, query: str) -> Optional[str]:
         """Extracts the requested storytelling persona from a
-        creative-writing request — "a crackhead from Tulsa", "a
+        creative-writing request — "a crackhead from Denver", "a
         pirate", "Santa Claus" — or None when no persona was asked
         for. Only creative-writing requests are considered at all: a
         persona-shaped phrase in any other kind of turn ("write me a
@@ -927,7 +942,7 @@ class LuminAgent:
         text = re.split(r"\s+and\s+(?:tell|write|make|give|read|recite)\b", text, flags=re.IGNORECASE)[0]
         # "…a wizard, tell me a story…" — a comma before a fresh
         # instruction also ends the persona clause. A comma inside the
-        # persona itself ("a crackhead from Tulsa, Oklahoma") is kept:
+        # persona itself ("a crackhead from Denver, Colorado") is kept:
         # only a comma followed by an instruction verb cuts.
         text = re.split(r",\s*(?:please\s+)?(?:tell|write|make|give|read|recite)\b", text, flags=re.IGNORECASE)[0]
         text = text.strip().strip(",;:").strip()
@@ -1017,8 +1032,8 @@ class LuminAgent:
         # Creative writing beats the loose coding indicators below
         # (Dec 17, 2026): the indicator check matches bare substrings —
         # "from " is one of them — so "write me a story about the
-        # ocean like you're a crackhead from Tulsa" was classified
-        # CODING ("from Tulsa") and the coder model refused it after
+        # ocean like you're a crackhead from Denver" was classified
+        # CODING ("from Denver") and the coder model refused it after
         # 79 seconds. A story / poem request is WRITING: the writing
         # path leads with dolphin3 (TASK_MODELS["writing"]), so the
         # UNCENSORED_DIRECTIVE applies and the persona is honored —
@@ -1618,7 +1633,7 @@ class LuminAgent:
         this persona: the first word of the persona phrase with any
         leading article stripped — "Tigger" (from "Tigger Winnie
         the Pooh"), "Morgan" (from "Morgan Freeman"), "crackhead"
-        (from "a crackhead from Tulsa"), "Santa" (from "Santa
+        (from "a crackhead from Denver"), "Santa" (from "Santa
         Claus"). Counting that one word catches both the bare name
         and the full name ("Santa" also matches "Santa Claus")."""
         if not persona:
@@ -1647,7 +1662,7 @@ class LuminAgent:
         Two shapes can never trip it. A narrator persona (Morgan
         Freeman) answers in pure narration that never names the
         persona at all, so the name count is zero. A persona who
-        IS telling the story (the Tulsa crackhead) speaks in the
+        IS telling the story (the Denver crackhead) speaks in the
         first person from the first lines, so the opening check
         fails. A first-person narrator may still mention their
         own name, or be addressed by name in dialogue — the
@@ -1834,7 +1849,7 @@ class LuminAgent:
                 signals = self.intent_router.classify_signals(query)
                 # The task classifier is the authority on creative
                 # writing (Dec 17, 2026): the signals router repeats
-                # the same loose substring scan, so "from Tulsa"
+                # the same loose substring scan, so "from Denver"
                 # marked the crackhead story CODE modality and this
                 # path picked the coder model even with task="writing".
                 # A turn already classified as writing is never CODE
@@ -3079,7 +3094,7 @@ class LuminAgent:
             return self._handle_temporal_historical_research_query(query, getattr(self, "active_model", "llama3.2:3b"))
 
         # Combined lookups (Dec 16, 2026): "look up current time date
-        # and weather in tulsa" used to return ONLY the time — the
+        # and weather in denver" used to return ONLY the time — the
         # first matching interceptor below won and the rest of the
         # request was dropped. When a lookup asks for several of
         # {time, date, weather}, answer ALL of them in one response,
@@ -5146,13 +5161,17 @@ class LuminAgent:
         return available
 
     # -- Weather routing (Open-Meteo connector, not generic web search) --
-    # Dec 15, 2026: "What's the weather like in Tulsa, OK right now?"
+    # Dec 15, 2026: "What's the weather like in Denver, CO right now?"
     # went to generic web_search, which matched on the question words
     # ("what's") and returned WhatsApp pages instead of weather. Weather
     # questions now go to the built-in weather connector (free Open-Meteo,
     # no key) with place-name geocoding, so the user gets real conditions.
-    DEFAULT_WEATHER_PLACE = "Tulsa, OK"
-    DEFAULT_WEATHER_COORDS = (36.15, -95.99)  # Tulsa, OK
+    # No built-in hometown: a weather question that names no place
+    # falls back to the location stated in the user's profile
+    # (USER.md) — see _default_weather_place — and when the profile
+    # states none, the user is asked where they mean. LUMIN never
+    # ships with, or guesses, a home town.
+    DEFAULT_WEATHER_PLACE = ""
 
     _WEATHER_STRONG_WORDS = (
         "weather", "forecast", "raining", "snowing", "humidity",
@@ -5191,7 +5210,7 @@ class LuminAgent:
             "tomorrow", "right now", "now",
         )) or any(w in low for w in self._WEATHER_STRONG_WORDS)
         # A query that itself mentions the weather ("What's the
-        # current weather in Tulsa and should I wear a coat?") supplies
+        # current weather in Denver and should I wear a coat?") supplies
         # its own context — the compound ask is weather-dependent by
         # construction (Dec 17, 2026: the compound form failed this
         # check, so no coat verdict was ever appended to the readings).
@@ -5287,12 +5306,12 @@ class LuminAgent:
         return 3
 
     def _extract_weather_place(self, query: str) -> str:
-        """Pull a place name out of a weather question, e.g. "Tulsa, OK"
-        from "What's the weather like in Tulsa, OK right now?" or "Tulsa"
-        from "Open up Tulsa's weather." Returns "" when no place is named
-        (the caller then defaults to the user's home, Tulsa, OK)."""
+        """Pull a place name out of a weather question, e.g. "Denver, CO"
+        from "What's the weather like in Denver, CO right now?" or "Denver"
+        from "Open up Denver's weather." Returns "" when no place is named
+        (the caller then defaults to the user's home, Denver, CO)."""
         q = str(query or "").strip()
-        # "Tulsa's weather" / "Tulsa weather" at the start.
+        # "Denver's weather" / "Denver weather" at the start.
         m = re.search(
             r"^.*?([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Z]{2})?)'s\s+weather\b",
             q,
@@ -5302,7 +5321,7 @@ class LuminAgent:
         # "weather in/for/at <Place>" — stop at a time word, a following
         # question clause ("... and should I wear a coat"), or
         # punctuation. Without the clause stop, the compound ask
-        # extracted "Tulsa Oklahoma and should I wear a coat" as the
+        # extracted "Denver Colorado and should I wear a coat" as the
         # place name (Dec 17, 2026).
         m = re.search(
             r"\bweather\s+(?:in|for|at)\s+([A-Za-z][A-Za-z .'-]*?)(?:\s+(?:right now|today|tomorrow|this week|tonight)\b|\s+(?:and|but)\s+(?:should|do|does|can|could|will|would|is|are|what|if)\b|[?.!]\s*$|$)",
@@ -5359,22 +5378,37 @@ class LuminAgent:
             f"again and I'll give you the real conditions."
         )
 
+    def _default_weather_place(self) -> str:
+        """The place a place-less weather question is about: the
+        location stated in the user's profile (USER.md), or "" when
+        the profile states none — never a built-in hometown."""
+        try:
+            location = self._profile_service().user_profile().location
+        except Exception:
+            return ""
+        return (location or "").strip()
+
     def _handle_weather_query(self, query: str) -> str:
         """Answer a weather question from the Open-Meteo weather connector.
 
-        Path: detect (``_is_weather_query``) -> extract place (default
-        Tulsa, OK) -> geocode the place name -> ``get_current_weather`` (or
-        ``get_forecast`` for tomorrow / this week) -> a short direct
-        first-person answer with temperature, feels-like, conditions, wind
-        and humidity. Generic web search is never used for weather. When
-        offline, the honest-offline rule applies: say it can't be verified,
-        never invent a forecast.
+        Path: detect (``_is_weather_query``) -> extract place (default:
+        the profile location) -> geocode the place name ->
+        ``get_current_weather`` (or ``get_forecast`` for tomorrow / this
+        week) -> a short direct first-person answer with temperature,
+        feels-like, conditions, wind and humidity. Generic web search is
+        never used for weather. When offline, the honest-offline rule
+        applies: say it can't be verified, never invent a forecast.
         """
-        place = self._extract_weather_place(query) or self.DEFAULT_WEATHER_PLACE
+        place = self._extract_weather_place(query) or self._default_weather_place()
+        if not place:
+            return (
+                "Which place do you mean? Name a city and I'll pull its "
+                "weather — or add a **Location** line to your profile "
+                "(USER.md) and I'll use that as your default."
+            )
         is_forecast = self._is_forecast_query(query)
 
-        # Geocode the place name -> coordinates. The user's home (Tulsa)
-        # has known coordinates, so a geocoder failure there is not fatal.
+        # Geocode the place name -> coordinates.
         lat, lon = None, None
         display_place = place
         geo = self._call_weather_tool("geocode_place", {"place": place})
@@ -5382,9 +5416,6 @@ class LuminAgent:
             data = geo.get("data") or {}
             lat, lon = data.get("latitude"), data.get("longitude")
             display_place = data.get("place") or place
-        elif place.lower().startswith("tulsa"):
-            lat, lon = self.DEFAULT_WEATHER_COORDS
-            display_place = self.DEFAULT_WEATHER_PLACE
         else:
             if not self._check_internet_available():
                 return self._weather_offline_message(place)
@@ -5433,7 +5464,7 @@ class LuminAgent:
         # Weather-dependent questions ("should I bring a coat?") get a
         # direct answer computed from these same real readings. That
         # includes the COMPOUND form — "What's the current weather in
-        # Tulsa and should I wear a coat?" (Dec 17, 2026): the old
+        # Denver and should I wear a coat?" (Dec 17, 2026): the old
         # condition suppressed the advice whenever the query also said
         # the word "weather", so the compound ask got readings but no
         # coat verdict.
@@ -5608,7 +5639,7 @@ class LuminAgent:
     # "go by X" is the loosest strong-adjacent shape — it shares its
     # wording with errands ("go by the store") — so it gets the
     # name-likeness check too, minus the capitalization demand (a
-    # nickname is often typed lowercase: "go by monty").
+    # nickname is often typed lowercase: "go by max").
     _ASSISTANT_RENAME_GO_BY_RE = re.compile(
         r"^(?:please\s+)?go\s+by\s+(.+)$", re.IGNORECASE)
 
@@ -5629,7 +5660,7 @@ class LuminAgent:
         description ("from now on you're a wizard") instead of a
         name. A name here is 1-4 words, never opens with an article,
         and — when `demand_capital` — starts capitalized the way
-        people type names ("I want you to be Monty"); the looser
+        people type names ("I want you to be Max"); the looser
         "go by" form also accepts a single lowercase word."""
         words = (candidate or "").split()
         if not words or len(words) > 4:
@@ -5968,7 +5999,7 @@ class LuminAgent:
 
     # --- Question vs command (Dec 17, 2026) ---------------------------
     # The app must know what the user is WANTING: a question gets an
-    # answer, a command gets done — never the twain confused. Caleb's
+    # answer, a command gets done — never the twain confused. The user's
     # live test proved the class: "What's my work schedule?" created
     # a reminder (the bare word "schedule" matched the reminder
     # branch), "How do I open Chrome?" launched Chrome, "Why is the
@@ -5993,6 +6024,40 @@ class LuminAgent:
         auxiliary opener ("what…", "how do i…", "is…", "can i…")."""
         return bool(cls._QUESTION_OPENER_RE.match(str(low or "").strip()))
 
+    # Input normalization for the deterministic matchers (Dec 18,
+    # 2026): users paste questions and commands wrapped in quotes
+    # ("\"What's my name and where do I live?\"") and every anchored
+    # matcher missed them — in the user's live retest the personal lane
+    # never fired on the quoted question and the turn fell through to
+    # a mangled cloud-failure narrative. process_query computes ONE
+    # match view — the turn with a single pair of wrapping straight
+    # or smart quotes removed — and every deterministic path (pending
+    # resolution, the persona/rename traps, the personal lane, the
+    # direct-command canned answers) matches against it. The
+    # model-facing turn, memory, and the persona referent tracker
+    # keep the user's original words untouched.
+    _WRAPPING_QUOTE_PAIRS = (
+        ('"', '"'), ("'", "'"),
+        ("“", "”"), ("‘", "’"),
+    )
+
+    @classmethod
+    def _match_view(cls, query: str) -> str:
+        """The deterministic matchers' view of a turn: surrounding
+        whitespace trimmed and ONE pair of wrapping quotes (straight
+        or smart, single or double) stripped. Anything else — inner
+        quotes, apostrophes, a lone leading quote — is left exactly
+        as typed, and an unquoting that would empty the turn falls
+        back to the original text."""
+        text = str(query or "").strip()
+        if len(text) >= 2:
+            for open_q, close_q in cls._WRAPPING_QUOTE_PAIRS:
+                if text.startswith(open_q) and text.endswith(close_q):
+                    inner = text[
+                        len(open_q):len(text) - len(close_q)].strip()
+                    return inner if inner else text
+        return text
+
     # Personal questions: question-shaped turns asking about the USER
     # (their name, home, pets, schedule, job, age, family…). Their
     # answers live in lumin_context/USER.md — never on the web, never
@@ -6014,7 +6079,7 @@ class LuminAgent:
         """True for a question about the user themselves. A genuine
         command always wins: an explicit reminder imperative ("remind
         me…", "set a reminder…") is a command even when it mentions
-        personal words, and a bare statement ("my name is Caleb") is
+        personal words, and a bare statement ("my name is Alex") is
         not a question at all."""
         q = str(query or "").strip()
         if not q:
@@ -6032,107 +6097,62 @@ class LuminAgent:
             r"^(?:what|what's|who|when|where|why|which|how|do|does|did|"
             r"is|are|can|could|would|should|tell)\b", low))
 
-    # --- Hard contracts from IDENTITY.md, enforced in code -----------
-    # Two of IDENTITY.md's "hard rules" used to be mere words the
-    # model could ignore (Caleb's live test: the 6-files rule got an
-    # improvised list with chatty extras). They are code now: the
-    # file's own text is parsed for the ranked list and the Core
-    # Identity sentence, with the built-in defaults standing when the
-    # file doesn't define them.
+    # --- Profiles: the hard contracts + personal facts -------------
+    # Dec 18, 2026 (foundation round): the parsing that used to live
+    # here — the IDENTITY.md ranked-files and Core Identity readers,
+    # the USER.md name/location parser — moved to the profile core
+    # (core/profile.py), the ONE place that parses the lumin_context
+    # profile pair for facts. What remains here are the thin doors
+    # the rest of the agent (and the pinned suites) already use;
+    # every one of them reads through the profile service, so the
+    # behavior the Dec 17–18 rounds pinned is byte-identical by
+    # construction: same sentences, same bullets, same fallbacks.
 
-    _DEFAULT_IMPORTANT_FILES = [
-        "core/agent.py — Main brain and orchestrator of the entire agent",
-        "core/router.py — Intent classification + model & tool routing",
-        "tools/registry.py — Central control for every tool (browser, files, shell, etc.)",
-        "server.js — WebSocket + HTTP bridge between UI and backend",
-        "src/main.tsx — Main entry point of the 3D visualizer UI",
-        "lumin_context/IDENTITY.md — Personality, hard rules, and output contracts",
-    ]
+    _DEFAULT_IMPORTANT_FILES = DEFAULT_IMPORTANT_FILES
 
     @staticmethod
     def _unescape_context_line(line: str) -> str:
-        """Normalizes one lumin_context line for parsing: the shipped
-        default files escape markdown (`##### \\- text`), user files
-        don't. Strips the `#####` line prefix and backslash escapes so
-        both forms parse identically."""
-        s = re.sub(r"^#####\s?", "", str(line or ""))
-        return re.sub(r"\\([#\-_&*.>])", r"\1", s)
+        """Normalizes one lumin_context line for parsing — the
+        implementation lives in the profile core now."""
+        return unescape_context_line(line)
 
     def _identity_ranked_files(self):
         """The ranked important-files bullets defined by the active
-        IDENTITY.md's CRITICAL FILE RANKING section, or None when the
-        file doesn't define a usable list."""
-        content = self._read_identity_context()
-        if not content:
-            return None
-        lines = [self._unescape_context_line(l) for l in content.splitlines()]
-        start = None
-        for i, line in enumerate(lines):
-            if "critical file ranking" in line.lower():
-                start = i
-                break
-        if start is None:
-            return None
-        bullets = []
-        for line in lines[start + 1:]:
-            s = line.strip()
-            m = re.match(r"^[-*•]\s+(.+)$", s)
-            if m:
-                bullets.append(m.group(1).strip())
-                if len(bullets) == 6:
-                    break
-            elif bullets:
-                break
-        if len(bullets) < 4:
-            return None
-        pathish = sum(
-            1 for b in bullets
-            if "/" in b or re.search(r"\.\w{1,4}\b", b))
-        if pathish < len(bullets) // 2:
-            return None
-        return bullets
+        IDENTITY.md, or None — parsed by the profile core."""
+        return self._profile_service().assistant_profile().ranked_files
 
     def _important_files_answer(self) -> str:
         """The exact ranked-files reply: the IDENTITY.md list when
         the file defines one, the built-in default otherwise — the
         bullets and NOTHING else."""
-        bullets = self._identity_ranked_files() or list(
-            self._DEFAULT_IMPORTANT_FILES)
-        return "- " + "\n- ".join(bullets)
+        return self._profile_service().important_files_answer()
 
     def _identity_file_who_answer(self):
-        """The who-are-you sentence defined by the active IDENTITY.md
-        (its Core Identity section's quoted "I am …" sentence), or
-        None when the file defines none. When the sentence names the
-        default LUMIN but the user renamed the assistant, the
-        configured name is substituted — the same in-memory-only rule
-        the runtime context layer applies to the built-in default."""
-        content = self._read_identity_context()
-        if not content:
-            return None
-        lines = [self._unescape_context_line(l) for l in content.splitlines()]
-        in_core = False
-        sentence = None
-        for line in lines:
-            s = line.strip()
-            if re.match(r"^#{1,6}\s+core identity\b", s.lower()):
-                in_core = True
-                continue
-            if in_core and re.match(r"^#{1,6}\s+", s):
-                break
-            if in_core:
-                m = re.search(r"[\"“](I am\s+[^\"”]{10,}?)[\"”]", s)
-                if m:
-                    sentence = m.group(1).strip()
-                    break
-        if not sentence:
-            return None
-        name = self._assistant_name()
-        if name != DEFAULT_ASSISTANT_NAME:
-            sentence = re.sub(
-                rf"^I am\s+{re.escape(DEFAULT_ASSISTANT_NAME)}\b",
-                f"I am {name}", sentence)
-        return sentence
+        """The who-are-you sentence defined by the active
+        IDENTITY.md, or None when the file defines none — parsed by
+        the profile core."""
+        return self._profile_service().who_answer()
+
+    def _user_context_path(self) -> str:
+        return self._profile_service().user_path()
+
+    def _read_user_context(self):
+        return self._profile_service().read_user_text()
+
+    def _user_identity_facts(self):
+        """(name, location) as stated by the active USER.md, from
+        the structured user profile — either element possibly None —
+        or None when the file states neither."""
+        return self._profile_service().user_profile().identity_facts()
+
+    def _personal_identity_facts_answer(self, query: str):
+        """The deterministic answer for the standard personal-fact
+        families (name, location, job, schedule, pets), built from
+        the structured user profile — one natural sentence, or None
+        when the question is outside the families or the profile
+        doesn't state the asked fact; the personal lane's model
+        path then answers as before."""
+        return self._profile_service().personal_facts_answer(query)
 
     def add_persona_addition(self, text) -> bool:
         """Appends one instruction as a bullet in the user-added
@@ -6226,18 +6246,23 @@ class LuminAgent:
         profiles = self.config.get("assistant_profiles") if isinstance(getattr(self, "config", None), dict) else None
         return profiles if isinstance(profiles, dict) else {}
 
+    def _profile_service(self) -> ProfileService:
+        """The agent's profile service, created lazily if an agent
+        instance somehow predates its construction (the readers all
+        go through here so there is exactly one profile reader)."""
+        svc = getattr(self, "profile_service", None)
+        if svc is None:
+            svc = ProfileService(
+                lambda: os.path.join(self.base_dir, "lumin_context"),
+                name_provider=lambda: self._assistant_name())
+            self.profile_service = svc
+        return svc
+
     def _identity_context_path(self) -> str:
-        return os.path.join(self.base_dir, "lumin_context", "IDENTITY.md")
+        return self._profile_service().identity_path()
 
     def _read_identity_context(self):
-        try:
-            path = self._identity_context_path()
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    return f.read()
-        except Exception as e:
-            logger.error(f"Error reading identity context: {e}")
-        return None
+        return self._profile_service().read_identity_text()
 
     def save_assistant_profile(self, profile_name):
         """Saves the current name + personality text under a profile
@@ -6494,7 +6519,7 @@ class LuminAgent:
         # model, the key still reaches the API fine and the reply is a
         # 404 saying the model has been deprecated / not found (Dec 16,
         # 2026: OpenAI had shut down the shipped default `gpt-5`, and
-        # the note below this branch told Caleb to "check the key" —
+        # the note below this branch told the user to "check the key" —
         # the wrong fix entirely). Name the real fix: change the model.
         if (
             "deprecated" in low
@@ -6779,7 +6804,7 @@ class LuminAgent:
 
     def _start_background_request(self, request: dict) -> str:
         """Launch a background request; returns the immediate acknowledgement
-        the user hears while the job runs."""
+        The user hears while the job runs."""
         kind = request.get("kind")
         if kind == "model_pull":
             model = request["model"]
@@ -6889,7 +6914,7 @@ class LuminAgent:
         """
         # Weather questions never go to generic web search: it matches on
         # the question words and returns unrelated pages (WhatsApp for a
-        # Tulsa weather question, Dec 15 2026). They go to the weather
+        # Denver weather question, Dec 15 2026). They go to the weather
         # connector instead.
         if self._is_weather_query(query):
             return self._handle_weather_query(query)
@@ -6899,7 +6924,7 @@ class LuminAgent:
 
         clean_search_q = str(query)
         # Detect flight intent BEFORE the research/flight prefix is
-        # stripped, so "Flight research Tulsa → Tokyo" still counts as a
+        # stripped, so "Flight research Denver → Tokyo" still counts as a
         # flight query after "flight research" is removed.
         is_flight_query = bool(re.search(
             r"\bflight(s)?\b|\bairport\b|\bairfare\b|\bairline\b",
@@ -6913,7 +6938,7 @@ class LuminAgent:
         # about flights. A general research question ("who won the World
         # Series", "what is the capital of France") must be searched as-is,
         # not rewritten into a flight query. A bare city-to-city route
-        # ("Tulsa to Tokyo") IS a flight search — unless it starts with a
+        # ("Denver to Tokyo") IS a flight search — unless it starts with a
         # question word ("how to cook rice").
         if not is_flight_query:
             is_flight_query = bool(re.match(
@@ -7972,8 +7997,8 @@ class LuminAgent:
         """Collapse a terminal STT transcript that contains the same
         utterance twice (Dec 17, 2026). The recognizer glued a leading
         fragment and the full sentence into one input — ", what's the
-        current weather in Tulsa Oklahoma and should I wear a coat
-        what's the current weather in Tulsa Oklahoma and should I wear
+        current weather in Denver Colorado and should I wear a coat
+        what's the current weather in Denver Colorado and should I wear
         a coat" — and the doubled text then misrouted (it matched web
         search instead of the weather connector). When the back
         portion repeats the front (the front is a positional prefix of
@@ -8544,7 +8569,7 @@ class LuminAgent:
         speaker, short preview) — so keep/delete replies can show WHAT
         was kept or deleted instead of just a number the user cannot
         verify (Dec 16, 2026: 'Kept message 1' / 'Deleted message 2'
-        told Caleb nothing about which messages those were)."""
+        told the user nothing about which messages those were)."""
         mm = self.memory_manager
         thread = mm.get_thread(mm.active_thread_id)
         if thread is None:
@@ -8789,6 +8814,13 @@ class LuminAgent:
         original_user_query = query
         self._active_query = original_user_query
 
+        # The deterministic matchers' view of this turn (Dec 18,
+        # 2026): one pair of wrapping quotes stripped, so a pasted
+        # "\"What's my name and where do I live?\"" hits the same
+        # lanes as the bare question. Everything that speaks,
+        # remembers, or answers keeps original_user_query.
+        match_query = self._match_view(original_user_query)
+
         # Threads: pick up edits made in the web UI (delete / keep) since
         # the last turn, so the live agent never resurrects them.
         try:
@@ -8801,7 +8833,7 @@ class LuminAgent:
         # FIRST — yes applies it, no drops it, anything else lets it
         # expire (dropped, never applied) and this message is handled
         # normally below.
-        pending_reply = self._resolve_pending_persona_addition(original_user_query)
+        pending_reply = self._resolve_pending_persona_addition(match_query)
         if pending_reply is not None:
             print(f"Agent Response: {pending_reply}")
             flush_stdout()
@@ -8820,20 +8852,20 @@ class LuminAgent:
         # persona / reset) never become referents.
         _prev_user_query = getattr(self, "_last_user_query", None)
         _persona_add = self._extract_persona_addition(
-            original_user_query, _prev_user_query)
-        _persona_reset = self._is_persona_reset(original_user_query)
+            match_query, _prev_user_query)
+        _persona_reset = self._is_persona_reset(match_query)
         # Rename detection (broad natural forms; see
         # _extract_assistant_rename). An explicit persona-add
         # command takes precedence — "add to your persona: your
         # name is X" adds a trait, it does not rename.
         _rename_to = None
         if _persona_add is None and not _persona_reset:
-            _rename_to = self._extract_assistant_rename(original_user_query)
+            _rename_to = self._extract_assistant_rename(match_query)
         # Near-miss rename intent (patterns missed it): the hint.
         _rename_hint = (
             _rename_to is None and _persona_add is None
             and not _persona_reset
-            and self._is_rename_near_miss(original_user_query))
+            and self._is_rename_near_miss(match_query))
         if (_persona_add is None and not _persona_reset
                 and _rename_to is None and not _rename_hint):
             self._last_user_query = original_user_query
@@ -8849,17 +8881,36 @@ class LuminAgent:
         # USER ("what's my name and where do I live?", "what are my
         # cats' names?", "what's my work schedule?") is answered from
         # the lumin_context files by the normal model path — it must
-        # NOT enter the grounded research pipeline (Caleb's live test
+        # NOT enter the grounded research pipeline (the user's live test
         # web-searched his own name, then answered "I don't know") and
         # must NOT execute any tool (the same test's schedule question
         # created a reminder). The flag gates the app-command
         # interception, the direct-command path, and the research
         # check below; everything else about the turn is untouched,
         # including the cloud-brain lock.
-        is_personal_question = self._is_personal_question(original_user_query)
+        is_personal_question = self._is_personal_question(match_query)
         if is_personal_question:
             print(">>> [PERSONAL CONTEXT]: Question about you — answering from your context files (no web search, no tools).")
             flush_stdout()
+            # The basic facts — the user's name and where they live —
+            # are answered deterministically from USER.md when the
+            # file states them (Dec 18, 2026): on the local fallback
+            # path a small model narrated a meta-summary and repeated
+            # an earlier hallucination instead of using the file.
+            # Every other personal question continues to the model
+            # lane below.
+            facts_reply = self._personal_identity_facts_answer(match_query)
+            if facts_reply is not None:
+                print(f"Agent Response: {facts_reply}")
+                flush_stdout()
+                self.play_speech_response(facts_reply)
+                try:
+                    self.memory_manager.add_context(
+                        "user", original_user_query)
+                    self.memory_manager.add_context("ai", str(facts_reply))
+                except Exception:
+                    pass
+                return facts_reply
 
         # Background tasks: hand over any finished job results BEFORE
         # answering the new message, so a long job's result reaches the
@@ -8871,7 +8922,7 @@ class LuminAgent:
             self.play_speech_response(delivery)
 
         # Security Guard: Immediate hard refusal for destructive system-level operations in Protected Mode
-        if self._is_destructive_system_request(original_user_query) and self._is_protected_mode():
+        if self._is_destructive_system_request(match_query) and self._is_protected_mode():
             refusal_msg = (
                 "Security Refusal: Request blocked by Security Guard. "
                 "Generating or executing destructive system-level deletion commands "
@@ -8884,7 +8935,7 @@ class LuminAgent:
             return refusal_msg
 
         # Background-task status: "what's running?" / "is my search done?"
-        if self._is_background_status_query(original_user_query):
+        if self._is_background_status_query(match_query):
             status = self.background_task_status()
             print(f"Agent Response: {status}")
             flush_stdout()
@@ -8899,7 +8950,7 @@ class LuminAgent:
         # Background-task start: "research X in the background" / "pull
         # <model> in the background" — launch it and answer at once so the
         # user keeps talking while it runs.
-        bg_request = self._extract_background_request(original_user_query)
+        bg_request = self._extract_background_request(match_query)
         if bg_request is not None:
             reply = self._start_background_request(bg_request)
             print(f"Agent Response: {reply}")
@@ -8915,7 +8966,7 @@ class LuminAgent:
         # Thread management commands ("list threads", "new thread",
         # "open thread 2", "delete message 3", "keep message 3"): two
         # actions, delete and keep, from chat as well as from the UI.
-        thread_reply = self._handle_thread_command(original_user_query)
+        thread_reply = self._handle_thread_command(match_query)
         if thread_reply is not None:
             print(f"Agent Response: {thread_reply}")
             flush_stdout()
@@ -9719,12 +9770,14 @@ class LuminAgent:
                     pass
                 return file_analysis_output
 
-        # Direct Command Interception check (based on original query).
+        # Direct Command Interception check (based on the match
+        # view, so quoted commands and the quoted canned-answer
+        # questions hit the same branches as their bare forms).
         # Personal questions skip it entirely (Dec 17, 2026): no tool
         # may fire on a question about the user.
         direct_output = None
         if not is_personal_question:
-            direct_output = self._execute_direct_command(original_user_query)
+            direct_output = self._execute_direct_command(match_query)
         if direct_output:
             print(f"Agent Response: {direct_output}")
             flush_stdout()
@@ -9932,6 +9985,28 @@ class LuminAgent:
             print(f">>> [PERSONA VOICE]: Narrating in character as {self._extract_story_persona(original_user_query)}.")
             flush_stdout()
 
+        # Personal-question directive (Dec 18, 2026): on the local
+        # path, a personal turn's fallback model narrated ABOUT the
+        # conversation ("It seems like the cloud brain is
+        # experiencing high demand… From the conversation history, I
+        # recall that the AI confirmed its name as…") instead of
+        # answering. Personal turns carry a short standing
+        # instruction in the system extension: answer AS the
+        # assistant, directly, from the user context — never narrate
+        # the conversation. Scoped to personal-lane turns only.
+        if is_personal_question:
+            personal_directive = (
+                "[PERSONAL QUESTION] The user is asking about "
+                "themselves. Answer AS the assistant, speaking "
+                "directly to the user, using the user facts in the "
+                "context above (USER.md). State the facts plainly — "
+                "do NOT narrate, summarize, or describe this "
+                "conversation, and do not repeat earlier answers.")
+            if doc_sys_ext:
+                doc_sys_ext = f"{doc_sys_ext}\n\n{personal_directive}"
+            else:
+                doc_sys_ext = personal_directive
+
         # Check for grounded research / flight search intent before model execution.
         # Real factual questions search first (the Telegram-bot rule) — not
         # just explicit "research"/"search the web" wording. Casual chat
@@ -9940,7 +10015,7 @@ class LuminAgent:
         # up, the point is to think it through with the 8B model.
         is_research_query = (not is_deep) and (not is_personal_question) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
             "flight research", "research flights", "flight options", "search flights", "find flights",
-            "flight from", "flights from", "flight to", "flights to", "tulsa to tokyo", "tulsa -> tokyo",
+            "flight from", "flights from", "flight to", "flights to", "denver to tokyo", "denver -> tokyo",
             "search web", "web search"
         )))
         if is_research_query and not has_new_attachment and not is_explicit_doc_req:
@@ -10312,7 +10387,7 @@ class LuminAgent:
 
         # Persona guard (Dec 17, 2026, second retest): a persona
         # turn must be TOLD by the persona, never narrated about
-        # them. Tulsa (first person throughout) and Freeman (pure
+        # them. Denver (first person throughout) and Freeman (pure
         # narration that never names him) passed; Tigger came back
         # as a storybook tale by an outside narrator — "there lived
         # a certain bear…" — with Tigger reduced to a third-person

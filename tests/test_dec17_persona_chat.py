@@ -97,18 +97,18 @@ class TestNameShiftMarker(_PersonaCase):
         # fires so an open page flips its title/labels live.
         out = io.StringIO()
         with redirect_stdout(out):
-            reply = self.agent.process_query("call yourself Monty")
+            reply = self.agent.process_query("call yourself Max")
         self.assertEqual(
-            reply, "Want me to go by Monty from now on? "
+            reply, "Want me to go by Max from now on? "
             "Say yes and it sticks.")
         self.assertNotIn("[NAME SHIFT]", out.getvalue())
         self.assertEqual(self.agent.assistant_name, "LUMIN")
         out = io.StringIO()
         with redirect_stdout(out):
             reply = self.agent.process_query("yes")
-        self.assertEqual(reply, "Done — I'll go by Monty from now on.")
+        self.assertEqual(reply, "Done — I'll go by Max from now on.")
         self.assertIn(
-            ">>> [NAME SHIFT]: Assistant name changing to 'Monty'",
+            ">>> [NAME SHIFT]: Assistant name changing to 'Max'",
             out.getvalue())
 
     def test_marker_uses_sanitized_name(self):
@@ -173,7 +173,7 @@ class TestPersonaDetection(_PersonaCase):
             "what is your persona",
             "add this to your persona?",
             "who are you",
-            "call yourself Monty",
+            "call yourself Max",
             "reset your persona",
             "from now on, what time is it?",
             "hello",
@@ -334,22 +334,22 @@ class TestRenameDetection(_PersonaCase):
             "name yourself Arnold": "Arnold",
             "Name yourself Arnold.": "Arnold",
             "name yourself arnold": "Arnold",
-            "call yourself Monty": "Monty",
+            "call yourself Max": "Max",
             "rename yourself Rex": "Rex",
             "rename yourself to Rex": "Rex",
             "change your name to Nova": "Nova",
-            "your name is Monty": "Monty",
+            "your name is Max": "Max",
             "your new name is Nova": "Nova",
             "go by Max": "Max",
-            "go by monty": "Monty",
+            "go by max": "Max",
             "be called Rex": "Rex",
             "I want you to be called Rex": "Rex",
             "I want your name to be Nova": "Nova",
-            "I want you to be Monty": "Monty",
-            "I want you to be Monty the Great": "Monty the Great",
-            "from now on you're Monty": "Monty",
+            "I want you to be Max": "Max",
+            "I want you to be Max the Great": "Max the Great",
+            "from now on you're Max": "Max",
             "from now on your name is Nova": "Nova",
-            "call yourself Monty the Great": "Monty the Great",
+            "call yourself Max the Great": "Max the Great",
             "name yourself billy bob": "Billy Bob",
             "please name yourself Arnold": "Arnold",
         }
@@ -393,18 +393,18 @@ class TestRenameConfirmFlow(_PersonaCase):
 
     PHRASINGS = (
         "name yourself Arnold",
-        "call yourself Monty",
+        "call yourself Max",
         "rename yourself Rex",
         "rename yourself to Rex",
         "change your name to Nova",
-        "your name is Monty",
+        "your name is Max",
         "your new name is Nova",
         "go by Max",
         "be called Rex",
         "I want you to be called Rex",
         "I want your name to be Nova",
-        "I want you to be Monty",
-        "from now on you're Monty",
+        "I want you to be Max",
+        "from now on you're Max",
         "from now on your name is Nova",
     )
 
@@ -440,14 +440,14 @@ class TestRenameConfirmFlow(_PersonaCase):
             "using Ollama.")
 
     def test_no_drops_it(self):
-        self._ask("call yourself Monty")
+        self._ask("call yourself Max")
         reply = self._ask("no")
         self.assertEqual(reply, "Okay — dropped it. No name change.")
         self.assertEqual(self.agent.assistant_name, "LUMIN")
         self.assertIsNone(self.agent._pending_assistant_rename)
 
     def test_unrelated_reply_expires_it(self):
-        self._ask("call yourself Monty")
+        self._ask("call yourself Max")
         self.assertIsNone(
             self.agent._resolve_pending_persona_addition(
                 "what is the weather"))
@@ -488,19 +488,19 @@ class TestRenameConfirmFlow(_PersonaCase):
         # "add to your persona: your name is X" adds a trait.
         self.assertEqual(
             self.agent._extract_persona_addition(
-                "add to your persona: your name is Monty"),
-            "your name is Monty")
-        reply = self._ask("add to your persona: your name is Monty")
+                "add to your persona: your name is Max"),
+            "your name is Max")
+        reply = self._ask("add to your persona: your name is Max")
         self.assertEqual(
             reply, "Want me to add this to my persona: "
-            "'your name is Monty'? Say yes and it sticks.")
+            "'your name is Max'? Say yes and it sticks.")
         self.assertIsNone(self.agent._pending_assistant_rename)
 
     def test_from_now_on_name_forms_are_renames_not_persona(self):
         self.assertIsNone(self.agent._extract_persona_addition(
-            "from now on your name is Monty"))
+            "from now on your name is Max"))
         self.assertIsNone(self.agent._extract_persona_addition(
-            "from now on you're Monty"))
+            "from now on you're Max"))
         # ...while the trait forms stay persona, untouched.
         self.assertEqual(
             self.agent._extract_persona_addition(
@@ -543,9 +543,9 @@ class TestRenameNearMissHint(_PersonaCase):
 
     def test_own_name_questions_stories_and_chat_get_no_hint(self):
         for text in (
-            "my name is Caleb",
-            "call me Caleb",
-            "I go by Caleb",
+            "my name is Alex",
+            "call me Alex",
+            "I go by Alex",
             "what's your name",
             "what is your name",
             "who are you",
@@ -566,12 +566,12 @@ class TestNameStyling(_PersonaCase):
 
     def test_plain_lowercase_is_capitalized(self):
         self.assertEqual(sanitize_assistant_name("arnold"), "Arnold")
-        self.assertEqual(sanitize_assistant_name("monty"), "Monty")
+        self.assertEqual(sanitize_assistant_name("max"), "Max")
         self.assertEqual(sanitize_assistant_name("billy bob"), "Billy Bob")
 
     def test_user_styling_is_kept_byte_for_byte(self):
         for styled in (
-            "MAX", "Mønty", "xXRexXx", "Monty", "Sir Reginald", "R2-D2",
+            "MAX", "Mønty", "xXRexXx", "Max", "Sir Reginald", "R2-D2",
         ):
             self.assertEqual(sanitize_assistant_name(styled), styled, styled)
 
@@ -605,7 +605,7 @@ class TestIdentityDetails(_PersonaCase):
             "I want your middle name to be James": "Middle name: James",
             "give yourself a last name: Smith": "Last name: Smith",
             "your last name is Smith": "Last name: Smith",
-            "your first name is Monty": "First name: Monty",
+            "your first name is Max": "First name: Max",
             "please give yourself a middle name: Lee":
                 "Middle name: Lee",
         }

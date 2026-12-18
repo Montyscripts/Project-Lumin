@@ -25,10 +25,10 @@ class TestBenchmarkLevels(unittest.TestCase):
         self.assertTrue(any(k in res.lower() for k in ("resource governor", "governor", "hardware", "ram", "vram")))
 
     def test_level_2_flight_research_grounding(self):
-        res = self.agent.process_query("Flight research Tulsa -> Tokyo")
+        res = self.agent.process_query("Flight research Denver -> Tokyo")
         self.assertNotIn("JAL", res)
         self.assertNotIn("ANA", res)
-        self.assertTrue("Google Flights" in res or "Search" in res or "KAYAK" in res or "Tulsa" in res)
+        self.assertTrue("Google Flights" in res or "Search" in res or "KAYAK" in res or "Denver" in res)
 
     def test_level_3_senior_engineer_architecture(self):
         res = self.agent.process_query("Senior-engineer architecture + top 3 risks + patches")

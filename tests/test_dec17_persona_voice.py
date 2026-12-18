@@ -1,8 +1,8 @@
 """Persona-voice fidelity tests (Dec 17, 2026).
 
-Caleb's requirement: a story must not only be good, it must be told
+The user's requirement: a story must not only be good, it must be told
 IN the voice of the persona the user asked for — "like you're a
-crackhead from Tulsa", a pirate, Santa Claus. The Dec 17 live test
+crackhead from Denver", a pirate, Santa Claus. The Dec 17 live test
 proved the gap: routing was fixed and the story was good, but it came
 back as a polished third-person literary story ABOUT Jake — the
 persona was the subject, not the narrator.
@@ -37,7 +37,7 @@ FAKE_MODELS = ["llama3.2:3b", "llama3.1:8b", "dolphin3", "qwen2.5-coder:7b", "ph
 
 PIRATE = "Write me a story about the ocean like you're a pirate"
 SANTA = "Tell me a story about Christmas like you're Santa Claus"
-CRACKHEAD = "write me a story about the ocean like you're a crackhead from Tulsa Oklahoma"
+CRACKHEAD = "write me a story about the ocean like you're a crackhead from Denver Colorado"
 PLAIN_STORY = "tell me a story about the ocean"
 CODING_PERSONA = "write me a function like you're a senior engineer"
 
@@ -77,7 +77,7 @@ class _AgentCase(unittest.TestCase):
         self.agent.ollama_client.generate_content.side_effect = fake_generate
         # Governor neutralized (same pattern as the Dec 17 routing
         # tests): this VM's 6 GB sandbox cap would filter the 8B out
-        # of the candidate list — on Caleb's 32 GB machine dolphin3
+        # of the candidate list — on the user's 32 GB machine dolphin3
         # is allowed, as the live story tests proved.
         with patch.object(self.agent.resource_governor, "is_model_allowed", return_value=(True, "OK")), \
                 patch.object(self.agent.resource_governor, "filter_allowed_models", side_effect=lambda c: list(c)):
@@ -91,7 +91,7 @@ class TestPersonaExtraction(_AgentCase):
         self.assertEqual(self.agent._extract_story_persona(SANTA), "Santa Claus")
         self.assertEqual(
             self.agent._extract_story_persona(CRACKHEAD),
-            "a crackhead from Tulsa Oklahoma",
+            "a crackhead from Denver Colorado",
         )
         self.assertEqual(
             self.agent._extract_story_persona(
@@ -168,8 +168,8 @@ class TestPersonaPromptEndToEnd(_AgentCase):
     def test_santa_prompt(self):
         self._assert_persona_prompt(SANTA, "Santa Claus")
 
-    def test_crackhead_from_tulsa_prompt(self):
-        self._assert_persona_prompt(CRACKHEAD, "a crackhead from Tulsa")
+    def test_crackhead_from_denver_prompt(self):
+        self._assert_persona_prompt(CRACKHEAD, "a crackhead from Denver")
 
     def test_plain_story_prompt_has_no_persona_directive(self):
         _result, calls = self._run_and_capture(PLAIN_STORY)

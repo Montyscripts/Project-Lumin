@@ -5,7 +5,7 @@
 // the wiring that only shows up live (the Voice-tab call, the
 // half-duplex closed-mic gate + click-only Skip, the agent-voice-only
 // visualizer, the adaptive quality tiers, and the error-surfacing
-// rules Caleb set: no raw errors, no failed-pull output, no sandbox
+// rules the user set: no raw errors, no failed-pull output, no sandbox
 // chatter, cloud locks never reach a pull). The behavior tests at
 // the bottom import the pure VoiceCallMachine and exercise its
 // turn-taking rules directly.
@@ -234,7 +234,7 @@ function speakingMachine() {
 
 test('machine: mic input during speech never accumulates a turn', () => {
   const m = speakingMachine();
-  m.hearFinal('the history of tulsa oklahoma', 100);
+  m.hearFinal('the history of denver colorado', 100);
   m.hearInterim('the history of', 150);
   assert.equal(m.turnText, '', 'nothing heard during speech becomes a turn');
   assert.equal(m.state, 'speaking');

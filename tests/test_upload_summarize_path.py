@@ -33,7 +33,7 @@ class TestUploadSummarizePath(unittest.TestCase):
 
     def test_windows_path_regex_safety(self):
         r"""Ensures Windows file paths with \U (e.g. C:\Users\...) never trigger regex bad escape errors."""
-        win_path = r"C:\Users\Monty\Music\remix-project---lumin\core\agent.py"
+        win_path = r"C:\Users\Alex\Music\remix-project---lumin\core\agent.py"
 
         # 1. RuntimeContextManager
         rcm = RuntimeContextManager()

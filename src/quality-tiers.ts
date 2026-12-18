@@ -2,7 +2,7 @@
  * Adaptive visualizer quality — pure logic, no three.js and no DOM, so
  * the tier math can be unit-tested outside the browser.
  *
- * The rule Caleb set (Dec 16, 2026): on hardware that can handle it the
+ * The rule the user set (Dec 16, 2026): on hardware that can handle it the
  * visualizer stays EXACTLY the current experience — same orb, same
  * rings, same colors, same motion. The 'high' tier below therefore
  * reproduces the pre-adaptive parameters value for value (the old
@@ -11,7 +11,7 @@
  * same scene cheaper to render; the visual identity (geometry,
  * shaders, colors, motion) never changes.
  *
- * The particle layer is OFF BY DEFAULT on every tier (Caleb's call,
+ * The particle layer is OFF BY DEFAULT on every tier (the user's call,
  * Dec 16, 2026 — the orb and rings look better without it): a fresh
  * install shows no particles in Auto, High, Medium or Low. The
  * Settings → Interface "Visualizer particles" toggle turns the layer

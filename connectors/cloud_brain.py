@@ -58,7 +58,7 @@ retires it, and the user just gets a 404):
 - Anthropic: ``claude-sonnet-4-5`` (Sonnet 4.5) was RETIRED on
   Nov 30, 2026 (Anthropic's model deprecations); the current Sonnet
   in Anthropic's models overview is ``claude-sonnet-5-5``, which is
-  the default here. Caleb cannot live-test Claude (paid key), so
+  the default here. The user cannot live-test Claude (paid key), so
   this default has to be right blind — it is the ID Anthropic's own
   docs list as current, with no retirement announced.
 
@@ -191,7 +191,7 @@ def build_gemini_request(
         "x-goog-api-key": api_key,
         # Same User-Agent as the weather connector: urllib's default
         # "Python-urllib/3.x" is the one request in the app that carried
-        # it, and on Dec 16, 2026 the Gemini call failed on Caleb's
+        # it, and on Dec 16, 2026 the Gemini call failed on the user's
         # Windows machine while Bing (Mozilla/5.0) and Open-Meteo
         # (LUMIN-Connector/1.0) worked in the same session — a
         # middlebox or AV web shield that filters script user-agents
@@ -415,7 +415,7 @@ def _classify_network_error(exc: BaseException, provider: str = "gemini") -> str
     """Turn a urllib/socket failure into a plain message naming the
     cause and what to do about it.
 
-    The note Caleb saw on Dec 16, 2026 — "I couldn't reach Gemini.
+    The note the user saw on Dec 16, 2026 — "I couldn't reach Gemini.
     Check your internet connection" — hid the real cause: the
     connector wrapped every failure into one generic "Could not
     reach". Bing and Open-Meteo worked on the same machine in the

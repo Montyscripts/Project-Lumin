@@ -1,15 +1,15 @@
 """Story routing + persona-output tests (Dec 17, 2026, second round).
 
-Caleb's live test of the installed v1.1.0 build, terminal:
+The user's live test of the installed v1.1.0 build, terminal:
 
-    User Input: Write me a story like you're a crackhead from Tulsa
+    User Input: Write me a story like you're a crackhead from Denver
     about the ocean.
     >>> [LLM ROUTER]: Selected model 'llama3.2:3b' (general
     reasoning → llama3.2:3b (resident in VRAM))
     >>> [HYBRID ROUTER]: Task='writing' -> Platform=OLLAMA
     Model=llama3.2:3b
     >>> [PERSONA VOICE]: Narrating in character as a crackhead
-    from Tulsa about the ocean.
+    from Denver about the ocean.
     Agent Response: **CONVERSATIONAL UPDATE** ... **STORY
     SUMMARY** ... **OPEN QUESTIONS** ... **CURRENT STATE** ...
 
@@ -31,7 +31,7 @@ Two failures, both pinned here:
 
 Persona handling stays fully general: a public figure (Morgan
 Freeman), a fictional character (Tigger), and an invented
-archetype (the Tulsa crackhead) all flow through the same
+archetype (the Denver crackhead) all flow through the same
 extraction + directive + dolphin3 path, and the directive demands
 an ACCURATE portrayal of how that specific figure talks.
 
@@ -56,22 +56,22 @@ from core.prompts import PERSONA_VOICE_DIRECTIVE
 
 FAKE_MODELS = ["llama3.2:3b", "llama3.1:8b", "dolphin3", "qwen2.5-coder:7b", "phi4-mini"]
 
-# Caleb's exact live-test prompt.
-CRACKHEAD = "Write me a story like you're a crackhead from Tulsa about the ocean."
+# The user's exact live-test prompt.
+CRACKHEAD = "Write me a story like you're a crackhead from Denver about the ocean."
 FREEMAN = "tell me a story about the ocean like you're Morgan Freeman"
 TIGGER = "Write me a story about a bouncing contest as Tigger"
 
-# The failure shape, copied from Caleb's live log: a report ABOUT
+# The failure shape, copied from the user's live log: a report ABOUT
 # a story, in the third person, discussing "the user" and "the AI".
 META_SUMMARY = (
     "**CONVERSATIONAL UPDATE**\n\n"
     "The conversation has taken a turn into the realm of creative writing. "
     "The user has asked the AI to write a story from the perspective of a "
-    "crackhead from Tulsa. The AI has responded with a generated story, "
+    "crackhead from Denver. The AI has responded with a generated story, "
     "which I'll summarize below.\n\n"
     "**STORY SUMMARY**\n\n"
     "The story is a rambling, incoherent narrative that attempts to capture "
-    "the disjointed thoughts and feelings of a crackhead from Tulsa.\n\n"
+    "the disjointed thoughts and feelings of a crackhead from Denver.\n\n"
     "**CONVERSATIONAL NEXT STEPS**\n\n"
     "The conversation is ongoing, with the user seemingly satisfied with "
     "the AI's generated story.\n\n"
@@ -116,7 +116,7 @@ class _AgentCase(unittest.TestCase):
     def _governor_off(self):
         """Governor neutralized (the established pattern in the
         Dec 17 suites): this VM's sandbox cap would filter the 8B
-        out of the candidate list; on Caleb's 32 GB machine
+        out of the candidate list; on the user's 32 GB machine
         dolphin3 is allowed, as the live tests proved."""
         return patch.object(
             self.agent.resource_governor, "is_model_allowed",
@@ -152,7 +152,7 @@ class _AgentCase(unittest.TestCase):
 class TestWritingBeatsResidency(_AgentCase):
     def _with_resident_3b(self):
         """Flag llama3.2:3b as the resident/loaded model — the exact
-        condition from Caleb's live log."""
+        condition from the user's live log."""
         return patch.object(
             self.agent.intent_router, "get_loaded_models",
             return_value=["llama3.2:3b"])
@@ -238,7 +238,7 @@ class TestMetaSummaryGuard(_AgentCase):
 class TestDirectiveContent(unittest.TestCase):
     def setUp(self):
         self.directive = PERSONA_VOICE_DIRECTIVE.format(
-            persona="a crackhead from Tulsa")
+            persona="a crackhead from Denver")
         self.low = self.directive.lower()
 
     def test_anti_summary_rules_present(self):
@@ -279,7 +279,7 @@ class TestPersonaGenerality(_AgentCase):
     def test_archetype_persona_extracted(self):
         persona = self.agent._extract_story_persona(CRACKHEAD)
         self.assertIsNotNone(persona)
-        self.assertTrue(persona.startswith("a crackhead from Tulsa"), persona)
+        self.assertTrue(persona.startswith("a crackhead from Denver"), persona)
 
     def test_all_persona_types_take_the_dolphin3_writing_route(self):
         for query in (FREEMAN, TIGGER, CRACKHEAD):

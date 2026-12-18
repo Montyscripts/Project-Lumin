@@ -1,6 +1,6 @@
 // Tab-switch keep-alive wiring tests (Dec 16, 2026).
 //
-// Caleb: switching between tab 1 (Voice), tab 2 (Agent Workspace),
+// The user: switching between tab 1 (Voice), tab 2 (Agent Workspace),
 // and tab 3 (Settings) must have NO visual glitching — no flicker,
 // no white flash, no layout jump — and the 3D visualizer must not
 // reset/remount/reinitialize when leaving the Voice tab and coming

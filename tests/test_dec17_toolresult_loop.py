@@ -1,6 +1,6 @@
 """ToolResult-through-speech regression tests (Dec 17, 2026).
 
-Caleb's live terminal log, Dec 17: every successful tool call printed
+The user's live terminal log, Dec 17: every successful tool call printed
 its formatted response and then immediately crashed the turn —
 
     User Input: open youtube
@@ -29,7 +29,7 @@ error is gone.
 
 These tests drive the real process_query direct-command path with the
 registry stubbed to return a genuine ToolResult — the same object the
-real open_url returns — for all three inputs from Caleb's log.
+real open_url returns — for all three inputs from the user's log.
 """
 
 import io
@@ -87,7 +87,7 @@ class _ToolResultAgentCase(unittest.TestCase):
 
 
 class TestToolResultDirectCommands(_ToolResultAgentCase):
-    """The three inputs from Caleb's Dec 17 log."""
+    """The three inputs from the user's Dec 17 log."""
 
     def test_open_youtube_no_system_error(self):
         result, out = self.run_query("open youtube")

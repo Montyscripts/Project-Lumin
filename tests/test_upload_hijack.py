@@ -1,14 +1,14 @@
 """
 Tests for the upload-hijack fix (Dec 16, 2026).
 
-Caleb asked "what do you think about free will" with a code file sitting
+The user asked "what do you think about free will" with a code file sitting
 in the upload workspace from an earlier turn. The agent answered with a
 code review of the file instead of answering about free will. Two
 separate failures combined:
 
 1. DEEP DETECTION was NOT the problem: the working copy classifies
    "what do you think about free will" as deep and routes to the 8B.
-   Caleb's log (Task='other' -> llama3.2:3b, "fast response") matches
+   The user's log (Task='other' -> llama3.2:3b, "fast response") matches
    the pre-deep-fix build exactly — he was running the old build, not
    the Dec 15 ~20:08 HUB zip. The end-to-end test below pins the
    correct behavior so a regression is caught here, not on his machine.
@@ -75,7 +75,7 @@ class TestUploadHijack(unittest.TestCase):
         self.agent.local_models = ["dolphin3:latest", "llama3.1:8b", "llama3.2:3b"]
         # This VM has little RAM, so the resource governor's RAM-based
         # cap filters the 8B models out and the deep path would fall
-        # back to the 3B. Caleb's machine (32 GB) allows them, so the
+        # back to the 3B. The user's machine (32 GB) allows them, so the
         # tests must too — otherwise they cannot prove the 8B is
         # actually selected on a deep turn.
         if getattr(self.agent, "resource_governor", None) is not None:
@@ -112,7 +112,7 @@ class TestUploadHijack(unittest.TestCase):
         return self.agent.ollama_client.generate_content.call_args.kwargs["model"]
 
     def test_stale_file_does_not_hijack_deep_question(self):
-        """Caleb's exact failure: a stale file in the workspace must not
+        """The user's exact failure: a stale file in the workspace must not
         override an unrelated deep question, and the question must still
         route to the 8B thinking partner (not the fast 3B)."""
         self._seed_stale_file()
@@ -229,7 +229,7 @@ class TestUploadHijack(unittest.TestCase):
             "how was your day",
             "what is the capital of France",
             "summarize the French Revolution",
-            "what is the weather in Tulsa",
+            "what is the weather in Denver",
             "what did they say",
             "who won the World Series",
             "how do I fix my bike",

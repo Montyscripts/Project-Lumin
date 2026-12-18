@@ -184,7 +184,7 @@ class LocalTTSEngine:
 
         CRITICAL RULES (Dec 16, 2026: the system-default robot voice must
         NEVER be the silent fallback — speaking in a voice the user never
-        picked is exactly what happened to Caleb before, and it must never
+        picked is exactly what happened to the user before, and it must never
         happen for chat replies):
         1. Default resolution order when tts_engine is "auto" or unset:
            - edge_tts (if internet available AND edge_tts installed)

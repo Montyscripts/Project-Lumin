@@ -55,7 +55,7 @@ FILE_WHO_DEFAULT = (
     "partner that runs on your machine via Ollama, with tools for code, "
     "documents, browser automation, and desktop control."
 )
-FILE_WHO_MONTY = FILE_WHO_DEFAULT.replace("I am LUMIN,", "I am Monty,", 1)
+FILE_WHO_MONTY = FILE_WHO_DEFAULT.replace("I am LUMIN,", "I am Max,", 1)
 GREETING_PREFIX_DEFAULT = (
     "Hello! I am LUMIN, your local AI desktop assistant. "
     "How can I assist you today? ("
@@ -95,9 +95,9 @@ class TestSanitizeAssistantName(unittest.TestCase):
             self.assertEqual(sanitize_assistant_name(bad), "LUMIN")
 
     def test_trim_and_collapse(self):
-        self.assertEqual(sanitize_assistant_name("  Monty  "), "Monty")
+        self.assertEqual(sanitize_assistant_name("  Max  "), "Max")
         self.assertEqual(
-            sanitize_assistant_name("  Monty\nThe\tGreat  "), "Monty The Great")
+            sanitize_assistant_name("  Max\nThe\tGreat  "), "Max The Great")
 
     def test_length_cap(self):
         # The cap holds at 40 chars. The all-lowercase input is a
@@ -128,7 +128,7 @@ class TestCannedAnswers(_AgentCase):
             FILE_WHO_DEFAULT)
 
     def test_custom_name_changes_canned_and_greeting(self):
-        self.agent.set_assistant_name("Monty")
+        self.agent.set_assistant_name("Max")
         # The file's sentence wins, with the configured name
         # substituted for the default name it names (Dec 17,
         # question-vs-command round).
@@ -138,15 +138,15 @@ class TestCannedAnswers(_AgentCase):
         greeting = self.agent._handle_general_action_fallback("hello")
         self.assertTrue(
             greeting.startswith(
-                "Hello! I am Monty, your local AI desktop assistant. "
+                "Hello! I am Max, your local AI desktop assistant. "
                 "How can I assist you today? ("),
             greeting)
 
     def test_set_assistant_name_persists_to_config(self):
-        applied = self.agent.set_assistant_name("  Monty  ")
-        self.assertEqual(applied, "Monty")
-        self.assertEqual(self.agent.assistant_name, "Monty")
-        self.assertEqual(self._disk_config().get("assistant_name"), "Monty")
+        applied = self.agent.set_assistant_name("  Max  ")
+        self.assertEqual(applied, "Max")
+        self.assertEqual(self.agent.assistant_name, "Max")
+        self.assertEqual(self._disk_config().get("assistant_name"), "Max")
 
     def test_refresh_picks_up_settings_side_save(self):
         # A Settings UI save writes agent_config.json directly; the
@@ -160,12 +160,12 @@ class TestCannedAnswers(_AgentCase):
 class TestRenameMatcher(_AgentCase):
     def test_command_forms_match(self):
         cases = {
-            "call yourself Monty": "Monty",
-            "change your name to Monty": "Monty",
-            "rename yourself to Monty": "Monty",
-            "your name is Monty": "Monty",
-            "please call yourself Monty": "Monty",
-            "call yourself Monty.": "Monty",
+            "call yourself Max": "Max",
+            "change your name to Max": "Max",
+            "rename yourself to Max": "Max",
+            "your name is Max": "Max",
+            "please call yourself Max": "Max",
+            "call yourself Max.": "Max",
             "Call Yourself Sir Reginald": "Sir Reginald",
         }
         for text, expected in cases.items():
@@ -177,7 +177,7 @@ class TestRenameMatcher(_AgentCase):
             "what is your name",
             "who are you",
             "what is your name?",
-            "call yourself Monty?",
+            "call yourself Max?",
             "your name is what?",
             "your name is",
             "call yourself",
@@ -197,9 +197,9 @@ class TestChatRenameCommand(_AgentCase):
         # The command itself only ASKS — nothing is renamed yet.
         out = io.StringIO()
         with redirect_stdout(out):
-            reply = self.agent.process_query("call yourself Monty")
+            reply = self.agent.process_query("call yourself Max")
         self.assertEqual(
-            reply, "Want me to go by Monty from now on? "
+            reply, "Want me to go by Max from now on? "
             "Say yes and it sticks.")
         self.assertEqual(self.agent.assistant_name, "LUMIN")
         self.assertNotIn("assistant_name", self._disk_config())
@@ -208,9 +208,9 @@ class TestChatRenameCommand(_AgentCase):
         out = io.StringIO()
         with redirect_stdout(out):
             reply = self.agent.process_query("yes")
-        self.assertEqual(reply, "Done — I'll go by Monty from now on.")
-        self.assertEqual(self.agent.assistant_name, "Monty")
-        self.assertEqual(self._disk_config().get("assistant_name"), "Monty")
+        self.assertEqual(reply, "Done — I'll go by Max from now on.")
+        self.assertEqual(self.agent.assistant_name, "Max")
+        self.assertEqual(self._disk_config().get("assistant_name"), "Max")
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
             FILE_WHO_MONTY)
@@ -225,16 +225,16 @@ class TestPrompts(unittest.TestCase):
 
     def test_casual_prompt_custom_name(self):
         prompt = assemble_effective_system_prompt(
-            casual=True, assistant_name="Monty")
-        self.assertIn("You are Monty, a friendly local AI assistant.", prompt)
+            casual=True, assistant_name="Max")
+        self.assertIn("You are Max, a friendly local AI assistant.", prompt)
         self.assertNotIn("You are LUMIN,", prompt)
 
     def test_full_prompt_custom_name_rewrites_identity_assertion(self):
         prompt = assemble_effective_system_prompt(
             user_system_prompt="You are LUMIN — a partner.",
-            assistant_name="Monty",
+            assistant_name="Max",
             runtime_context_manager=None)
-        self.assertIn("You are Monty — a partner.", prompt)
+        self.assertIn("You are Max — a partner.", prompt)
 
     def test_full_prompt_default_keeps_identity_assertion(self):
         prompt = assemble_effective_system_prompt(
@@ -248,9 +248,9 @@ class TestAgentPromptWiring(_AgentCase):
         self.assertEqual(
             self.agent._get_effective_system_prompt(casual=True),
             CASUAL_SYSTEM_PROMPT)
-        self.agent.set_assistant_name("Monty")
+        self.agent.set_assistant_name("Max")
         prompt = self.agent._get_effective_system_prompt(casual=True)
-        self.assertIn("You are Monty, a friendly local AI assistant.", prompt)
+        self.assertIn("You are Max, a friendly local AI assistant.", prompt)
 
 
 class _StubAgent:
@@ -261,8 +261,8 @@ class _StubAgent:
 class TestRuntimeContextIdentity(unittest.TestCase):
     def test_get_assistant_name_follows_agent_attribute(self):
         self.assertEqual(
-            RuntimeContextManager(agent=_StubAgent("Monty")).get_assistant_name(),
-            "Monty")
+            RuntimeContextManager(agent=_StubAgent("Max")).get_assistant_name(),
+            "Max")
         self.assertEqual(
             RuntimeContextManager(agent=_StubAgent(None)).get_assistant_name(),
             "LUMIN")
@@ -282,9 +282,9 @@ class TestRuntimeContextIdentity(unittest.TestCase):
         original_cwd = os.getcwd()
         os.chdir(tmp)
         self.addCleanup(os.chdir, original_cwd)
-        rcm = RuntimeContextManager(agent=_StubAgent("Monty"))
+        rcm = RuntimeContextManager(agent=_StubAgent("Max"))
         content = rcm.get_lumin_context_files()["IDENTITY.md"]
-        self.assertIn("You are **Monty**", content)
+        self.assertIn("You are **Max**", content)
         # The file on disk is NOT migrated.
         with open(os.path.join(ctx_dir, "IDENTITY.md"), encoding="utf-8") as f:
             self.assertEqual(f.read(), DEFAULT_IDENTITY_CONTEXT)
@@ -327,10 +327,10 @@ class TestAssistantProfiles(_AgentCase):
         self.assertNotIn("assistant_profiles", self.agent.config)
 
     def test_save_change_apply_restores_name_and_personality(self):
-        self.agent.set_assistant_name("Monty")
+        self.agent.set_assistant_name("Max")
         self.assertEqual(self.agent.save_assistant_profile("Bro"), "Bro")
         on_disk = self._disk_config().get("assistant_profiles", {})
-        self.assertEqual(on_disk["Bro"]["assistant_name"], "Monty")
+        self.assertEqual(on_disk["Bro"]["assistant_name"], "Max")
         self.assertEqual(on_disk["Bro"]["identity"], "PERSONA-A")
 
         # Change both name and personality, then apply the profile.
@@ -338,7 +338,7 @@ class TestAssistantProfiles(_AgentCase):
         with open(self.identity_path, "w", encoding="utf-8") as f:
             f.write("PERSONA-B")
         self.assertEqual(self.agent.apply_assistant_profile("Bro"), "Bro")
-        self.assertEqual(self.agent.assistant_name, "Monty")
+        self.assertEqual(self.agent.assistant_name, "Max")
         self.assertEqual(self._identity_on_disk(), "PERSONA-A")
         # The outgoing personality was backed up, not destroyed.
         with open(self.identity_path + ".bak", encoding="utf-8") as f:
