@@ -51,7 +51,7 @@ from core.resource_governor import ResourceGovernor
 from audio.local_tts import LocalTTSEngine, sanitize_text_for_tts
 from core.writing import WritingGenerator
 from core.router import IntentRouter, IntentType, is_deep_conversation
-from core.runtime_context import RuntimeContextManager
+from core.runtime_context import DEFAULT_IDENTITY_CONTEXT, RuntimeContextManager
 from core.model_manager import ModelManager
 
 # Silence warnings
@@ -316,6 +316,13 @@ class LuminAgent:
         self.enable_mcp = self.config.get("enable_mcp", False)
         self.user_system_prompt = self.config.get("user_system_prompt", "")
         self.assistant_name = sanitize_assistant_name(self.config.get("assistant_name"))
+        # Persistent persona additions (Dec 17, 2026): a detected
+        # persona instruction waits here for exactly one turn while
+        # the user confirms it (detect -> confirm -> apply), and the
+        # previous plain user message is kept as the referent for a
+        # bare "add this to your persona".
+        self._pending_persona_addition = None
+        self._last_user_query = None
         self.mcp_server = None
         self.last_analyzed_file = None
         self.last_analyzed_content = None
@@ -5490,6 +5497,16 @@ class LuminAgent:
             self.config["assistant_name"] = applied
         self._save_config()
         logger.info(f"Assistant name updated and persisted: {applied!r}.")
+        # Live UI sync (Dec 17, 2026): the web UI parses the agent's
+        # output stream for marker lines (the same channel as
+        # [SYSTEM SHIFT] theme changes) — this line is how an
+        # already-open page learns a chat rename happened and updates
+        # its title / speaker labels without a reload.
+        try:
+            print(f">>> [NAME SHIFT]: Assistant name changing to '{applied}'")
+            flush_stdout()
+        except Exception:
+            pass
         return applied
 
     def _refresh_assistant_name_from_config(self):
@@ -5540,6 +5557,206 @@ class LuminAgent:
         confirmation, spoken in the new name's first turn."""
         applied = self.set_assistant_name(new_name)
         return f"Done — I'll go by {applied} from now on."
+
+    # --- Persistent persona additions (Dec 17, 2026) -----------------
+    # The user can teach the assistant a lasting trait in plain chat
+    # ("add this to your persona: …", "from now on talk like …",
+    # "remember this about yourself"). DETECT -> CONFIRM -> APPLY:
+    # detection only stashes a one-turn pending addition and asks;
+    # nothing is written until the user says yes. A yes writes the
+    # instruction as a bullet in the "## User-added persona" section
+    # of lumin_context/IDENTITY.md (backing the file up to
+    # IDENTITY.md.bak first, the profile pattern); a no — or any
+    # other next message — drops it unwritten. The context layer
+    # re-reads IDENTITY.md on every prompt assembly, so an applied
+    # addition shapes the very next turn with no cache to refresh.
+    # "reset your persona" / "remove your persona additions" removes
+    # ONLY that section, directly, no confirmation. Story requests
+    # ("tell me a story as a pirate") never match: they belong to the
+    # per-story persona system, and questions never match either.
+
+    _PERSONA_SECTION_HEADING = "## User-added persona"
+
+    _PERSONA_ADD_PREFIX_RE = re.compile(
+        r"^(?:please\s+)?(?:"
+        r"(?:add|put)(?:\s+this|\s+that)?\s+(?:to|in|into|on)\s+your\s+(?:persona|profile)"
+        r"|add\s+(?:this|that)\s+to\s+who\s+you\s+are"
+        r"|update\s+your\s+(?:persona|profile)"
+        r"|remember\s+(?:this|that)\s+about\s+yourself"
+        r"|make\s+(?:this|that)\s+part\s+of\s+your\s+(?:personality|persona|profile)"
+        r"|make\s+your\s+(?:persona|profile)"
+        r"|from\s+now\s+on"
+        r")\s*[:,;.\-]?\s*(.*)$",
+        re.IGNORECASE)
+
+    _PERSONA_ADD_SUFFIX_RE = re.compile(
+        r"^(?P<content>.+?)[,;]?\s+(?:add|put)\s+(?:this|that)\s+"
+        r"(?:to|in|into)\s+your\s+(?:persona|profile)\.?$",
+        re.IGNORECASE)
+
+    _PERSONA_ADD_BARE = frozenset({
+        "add to your persona", "add this to your persona",
+        "add that to your persona", "add this to your profile",
+        "add that to your profile", "add this to who you are",
+        "put this in your persona", "put this in your profile",
+        "update your persona", "update your profile",
+        "remember this about yourself", "remember that about yourself",
+        "make this part of your personality",
+        "make this part of your persona",
+    })
+
+    _PERSONA_RESET_RE = re.compile(
+        r"^(?:please\s+)?(?:reset\s+your\s+persona"
+        r"|remove\s+your\s+persona\s+additions?"
+        r"|clear\s+your\s+persona\s+additions?"
+        r"|delete\s+your\s+persona\s+additions?)\.?$",
+        re.IGNORECASE)
+
+    _PERSONA_YES = frozenset({
+        "yes", "yeah", "yep", "yup", "do it", "go ahead", "sure",
+        "ok", "okay", "yes please", "confirm", "yes do it",
+    })
+    _PERSONA_NO = frozenset({
+        "no", "nah", "nope", "cancel", "never mind", "nevermind",
+        "no thanks", "don't", "do not", "stop",
+    })
+
+    def _extract_persona_addition(self, query: str, referent: str = None):
+        """The persona instruction a message asks to make permanent,
+        or None. `referent` (the user's previous plain message) is
+        the content for a bare "add this to your persona" with no
+        inline text. Questions and story requests never match."""
+        text = (query or "").strip()
+        if not text or text.endswith("?"):
+            return None
+        low = text.lower()
+        if low.startswith((
+                "tell me a story", "tell a story", "write a story",
+                "write me a story", "tell me the story")):
+            return None
+        content = None
+        m = self._PERSONA_ADD_PREFIX_RE.match(text)
+        if m and m.group(1).strip():
+            content = m.group(1).strip()
+        if content is None:
+            m2 = self._PERSONA_ADD_SUFFIX_RE.match(text)
+            if m2:
+                content = m2.group("content").strip()
+            elif " ".join(low.rstrip(".!").split()) in self._PERSONA_ADD_BARE:
+                content = (referent or "").strip()
+        if content is None:
+            return None
+        content = " ".join(content.split()).rstrip(".").strip()
+        if len(content) < 2:
+            return None
+        return content[:300]
+
+    def _is_persona_reset(self, query: str) -> bool:
+        """True for "reset your persona" / "remove your persona
+        additions" — the direct undo for the user-added section."""
+        text = (query or "").strip()
+        if not text or text.endswith("?"):
+            return False
+        return bool(self._PERSONA_RESET_RE.match(text))
+
+    def _ask_persona_addition(self, content: str) -> str:
+        """Stashes the detected addition as a one-turn pending state
+        and returns the confirmation ask. Nothing is written yet."""
+        self._pending_persona_addition = content
+        return (
+            f"Want me to add this to my persona: '{content}'? "
+            "Say yes and it sticks.")
+
+    def _resolve_pending_persona_addition(self, query: str):
+        """Resolves a pending persona addition against the user's
+        next message. Returns the one-line reply for a yes/no, or
+        None when there was nothing pending or the message is
+        something else entirely (the pending addition then expires,
+        dropped silently and never applied)."""
+        pending = getattr(self, "_pending_persona_addition", None)
+        if not pending:
+            return None
+        self._pending_persona_addition = None
+        norm = " ".join((query or "").strip().lower().rstrip(".!").split())
+        if norm in self._PERSONA_YES:
+            if self.add_persona_addition(pending):
+                return f"Done — added to my persona: '{pending}'."
+            return "That didn't save — my persona file couldn't be written."
+        if norm in self._PERSONA_NO:
+            return "Okay — dropped it. Nothing added to my persona."
+        return None
+
+    def add_persona_addition(self, text) -> bool:
+        """Appends one instruction as a bullet in the user-added
+        section of lumin_context/IDENTITY.md, creating the section
+        (and, from the built-in default, the file) when absent. The
+        pre-edit file is copied to IDENTITY.md.bak first; everything
+        outside the section is preserved byte for byte."""
+        addition = " ".join(str(text or "").split()).strip()
+        if not addition:
+            return False
+        try:
+            path = self._identity_context_path()
+            current = self._read_identity_context()
+            if current is None:
+                current = DEFAULT_IDENTITY_CONTEXT
+            else:
+                with open(path + ".bak", "w", encoding="utf-8") as f:
+                    f.write(current)
+            bullet = f"- {addition}"
+            m = re.search(
+                r"(?m)^## User-added persona[ \t]*$", current)
+            if m:
+                next_h = re.search(r"(?m)^## ", current[m.end():])
+                insert_at = m.end() + next_h.start() if next_h else len(current)
+                before = current[:insert_at]
+                if not before.endswith("\n"):
+                    before += "\n"
+                updated = before + bullet + "\n" + current[insert_at:]
+            else:
+                base = current if current.endswith("\n") else current + "\n"
+                updated = (
+                    base + "\n## User-added persona\n\n" + bullet + "\n")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            logger.info(f"Persona addition saved: {addition!r}.")
+            return True
+        except Exception as e:
+            logger.error(f"Error saving persona addition: {e}")
+            return False
+
+    def reset_persona_additions(self) -> bool:
+        """Removes ONLY the user-added persona section from
+        IDENTITY.md (backing the file up to IDENTITY.md.bak first);
+        the rest of the file is preserved byte for byte. Returns
+        False when there was nothing to remove."""
+        try:
+            path = self._identity_context_path()
+            current = self._read_identity_context()
+            if current is None:
+                return False
+            m = re.search(r"(?m)^## User-added persona[ \t]*$", current)
+            if not m:
+                return False
+            next_h = re.search(r"(?m)^## ", current[m.end():])
+            end = m.end() + next_h.start() if next_h else len(current)
+            start = m.start()
+            # Swallow the blank-line separator the section was
+            # appended with, so a created-then-reset file returns to
+            # its exact original bytes.
+            if start > 0 and current[start - 1] == "\n":
+                start -= 1
+            updated = current[:start] + current[end:]
+            with open(path + ".bak", "w", encoding="utf-8") as f:
+                f.write(current)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            logger.info("Persona additions removed.")
+            return True
+        except Exception as e:
+            logger.error(f"Error resetting persona additions: {e}")
+            return False
 
     # --- Assistant profiles (Dec 17, 2026) ----------------------------
     # A profile is a saved assistant setup the user can switch back
@@ -8124,6 +8341,35 @@ class LuminAgent:
         except Exception:
             pass
 
+        # Persistent persona additions (Dec 17, 2026): a pending
+        # addition from the previous turn is resolved FIRST — yes
+        # applies it, no drops it, anything else lets it expire
+        # (dropped, never applied) and this message is handled
+        # normally below.
+        pending_reply = self._resolve_pending_persona_addition(original_user_query)
+        if pending_reply is not None:
+            print(f"Agent Response: {pending_reply}")
+            flush_stdout()
+            self.play_speech_response(pending_reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(pending_reply))
+            except Exception:
+                pass
+            return pending_reply
+
+        # Detection for THIS turn (the traps further down act on it),
+        # plus the referent tracker: a bare "add this to your
+        # persona" points at the user's previous plain message, so
+        # remember plain messages here — command turns (rename /
+        # persona / reset) never become referents.
+        _prev_user_query = getattr(self, "_last_user_query", None)
+        _persona_add = self._extract_persona_addition(
+            original_user_query, _prev_user_query)
+        _persona_reset = self._is_persona_reset(original_user_query)
+        if _persona_add is None and not _persona_reset:
+            self._last_user_query = original_user_query
+
         # Deep conversation? Decided once, up front: it changes the
         # memory retrieval below (more context), the routing (8B), the
         # prompt (thinking-partner reminder), and it keeps the turn out
@@ -8207,6 +8453,41 @@ class LuminAgent:
         rename_to = self._extract_assistant_rename(original_user_query)
         if rename_to is not None:
             reply = self._handle_assistant_rename(rename_to)
+            print(f"Agent Response: {reply}")
+            flush_stdout()
+            self.play_speech_response(reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(reply))
+            except Exception:
+                pass
+            return reply
+
+        # Persistent persona reset ("reset your persona", "remove
+        # your persona additions"): removes ONLY the user-added
+        # section of IDENTITY.md, directly — no confirmation, since
+        # it can only ever remove what chat added.
+        if _persona_reset:
+            if self.reset_persona_additions():
+                reply = "Done — removed my persona additions."
+            else:
+                reply = "Nothing to remove — I don't have any persona additions saved."
+            print(f"Agent Response: {reply}")
+            flush_stdout()
+            self.play_speech_response(reply)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(reply))
+            except Exception:
+                pass
+            return reply
+
+        # Persistent persona addition (detect -> confirm -> apply):
+        # detection only ASKS — the addition is stashed as a one-turn
+        # pending state and lands in IDENTITY.md solely if the user
+        # says yes on the next turn.
+        if _persona_add is not None:
+            reply = self._ask_persona_addition(_persona_add)
             print(f"Agent Response: {reply}")
             flush_stdout()
             self.play_speech_response(reply)

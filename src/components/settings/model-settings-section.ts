@@ -14,6 +14,15 @@ export function renderModelSettingsSection(host: any): TemplateResult {
   const isCurrentAuto = !host.activeModelName || host.activeModelName === 'auto' || host.activeModelName === 'Auto-Router' || host.activeModelName === 'router' || host.activeModelName === 'Smart Router';
   const activeModelId = isCurrentAuto ? 'Auto-Router (Dynamic)' : (host.activeModelName || host.ollamaModel || 'llama3.2:3b');
 
+  // Assistant identity (Dec 17, 2026): the "Assistant / System Name"
+  // field below edits the ONE assistant name (agent_config.json ->
+  // assistant_name) — the same state and save flow as the name field
+  // in Settings -> Cloud Brain. Make sure the config-backed name is
+  // loaded before the field renders its value.
+  if (!host.assistantSettingsLoaded && !host.assistantSettingsLoading && typeof host.loadAssistantSettings === 'function') {
+    host.loadAssistantSettings();
+  }
+
   return html`
     <!-- Header Banner -->
     <div class="settings-tab-banner" id="model-settings-banner">
@@ -345,15 +354,18 @@ export function renderModelSettingsSection(host: any): TemplateResult {
       <div class="form-grid-2">
         <div class="form-field">
           <label for="system-name-input">Assistant / System Name</label>
-          <span class="setting-desc">Display title for the AI Agent in headers, notification toasts, and transcripts.</span>
+          <span class="setting-desc">Display title for the AI Agent in headers, notification toasts, and transcripts. This is the one assistant name — the same name as in Settings → Cloud Brain, saved to the agent; renaming in chat updates it here too.</span>
           <input
             id="system-name-input"
             type="text"
+            maxlength="40"
             placeholder="LUMIN"
-            .value=${host.systemName || 'LUMIN'}
+            .value=${host.assistantName || ''}
             @input=${(e: Event) => {
-              host.systemName = (e.target as HTMLInputElement).value;
-              localStorage.setItem('project_lumin_system_name', host.systemName);
+              if (typeof host.previewAssistantName === 'function') host.previewAssistantName((e.target as HTMLInputElement).value);
+            }}
+            @change=${(e: Event) => {
+              if (typeof host.saveAssistantName === 'function') host.saveAssistantName((e.target as HTMLInputElement).value);
             }} />
         </div>
 

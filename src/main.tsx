@@ -58,6 +58,7 @@ import {
   dictationShouldAutoSend,
   type DictationFinishAction,
 } from './services/dictation-bar';
+import { parseAssistantNameShift } from './services/assistant-name-sync';
 import { PARTICLES_ON_BY_DEFAULT, type VisualizerQualityMode } from './quality-tiers';
 import { renderThreadsSettingsSection } from './components/settings/threads-settings-section';
 import {
@@ -309,12 +310,37 @@ export class GdmLiveAudio extends LitElement {
     }
   }
   @state() private userName = localStorage.getItem('project_lumin_user_name') || 'You';
+  // Legacy mirror of the assistant's name (localStorage only). It is
+  // WRITTEN by syncAssistantNameChrome so older readers of the key
+  // stay in step — it is no longer a name source of its own.
   @state() private systemName = localStorage.getItem('project_lumin_system_name') || 'LUMIN';
-  // The one name the UI shows for the assistant: the configured
-  // assistant_name when set, else the legacy systemName, else the
-  // project name.
+  // The name a pre-rename-feature install typed into the legacy
+  // "Assistant / System Name" field (localStorage only, never saved
+  // to the agent). Read-compat: surfaced — and adopted into
+  // assistant_name on first load (see loadAssistantSettings) — so an
+  // existing user's custom name is never snapped back to LUMIN. The
+  // stored default 'LUMIN' (or nothing) counts as "no legacy name".
+  private get legacySystemName(): string {
+    try {
+      const v = this.sanitizeAssistantName(
+        localStorage.getItem('project_lumin_system_name') || '');
+      return v === 'LUMIN' ? '' : v;
+    } catch (e) {
+      return '';
+    }
+  }
+  // The ONE name the UI shows for the assistant, everywhere (title,
+  // chat speaker labels, headers, tab title): the synced
+  // assistant_name. The legacy localStorage name only shows through
+  // before the config has loaded (first paint for pre-feature
+  // installs); after load, assistant_name alone decides, with the
+  // project name as the default.
   private get assistantDisplayName(): string {
-    return this.assistantName || this.systemName || 'LUMIN';
+    return (
+      this.assistantName ||
+      (!this.assistantSettingsLoaded ? this.legacySystemName : '') ||
+      'LUMIN'
+    );
   }
   @state() private userAvatar = localStorage.getItem('project_lumin_user_avatar') || 'U';
   @state() private systemAvatar = localStorage.getItem('project_lumin_system_avatar') || 'S';
@@ -372,10 +398,12 @@ export class GdmLiveAudio extends LitElement {
   // is the user's choice, stored in agent_config.json as
   // `assistant_name` (GET/POST /api/config) with saved setups in
   // `assistant_profiles`. assistantName is '' while unset — the
-  // display name then falls back to the legacy systemName, then to
-  // the project name. The top-left title and the chat speaker labels
+  // display name then falls back to the project name (a legacy
+  // localStorage name only shows through before first load; see
+  // legacySystemName). The top-left title and the chat speaker labels
   // both render assistantDisplayName, so a rename shows up everywhere
-  // at once.
+  // at once — including chat renames, which arrive over the agent's
+  // output stream as [NAME SHIFT] markers.
   @state() private assistantName = '';
   @state() private assistantProfiles: Record<string, any> = {};
   @state() private assistantSettingsLoading = false;
@@ -6085,6 +6113,20 @@ export class GdmLiveAudio extends LitElement {
         const data = await res.json();
         const cfg = (data && data.config) || {};
         this.assistantName = this.sanitizeAssistantName(cfg.assistant_name);
+        if (!this.assistantName && this.legacySystemName) {
+          // Read-compat migration: a name stored by the pre-feature
+          // legacy field (localStorage only) becomes the real
+          // assistant_name — surfaced, not snapped back to LUMIN —
+          // and persisted once so the agent side agrees from now on.
+          this.assistantName = this.legacySystemName;
+          try {
+            await fetch('/api/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ assistant_name: this.assistantName }),
+            });
+          } catch (e) {}
+        }
         this.assistantProfiles =
           cfg.assistant_profiles && typeof cfg.assistant_profiles === 'object'
             ? cfg.assistant_profiles
@@ -6096,6 +6138,16 @@ export class GdmLiveAudio extends LitElement {
       // Offline / unreachable: the section shows its own fallback text.
     }
     this.assistantSettingsLoading = false;
+    this.requestUpdate();
+  }
+
+  public previewAssistantName(rawName: string) {
+    // Live preview while typing in a name field (either Settings
+    // field — both edit the one name): state and chrome follow at
+    // once, but nothing is persisted until the field commits
+    // (change -> saveAssistantName).
+    this.assistantName = this.sanitizeAssistantName(rawName);
+    this.syncAssistantNameChrome();
     this.requestUpdate();
   }
 
@@ -7427,6 +7479,18 @@ export class GdmLiveAudio extends LitElement {
               this.activeTheme = theme;
               this.requestUpdate();
             }
+          }
+
+          // Parse assistant name shifts: a chat rename ("call
+          // yourself …") changes the name on the agent side; this
+          // marker is how the already-open page learns about it with
+          // no reload — the title, the chat speaker labels, and the
+          // tab title all re-render from the one synced name state.
+          const nameShift = parseAssistantNameShift(cleanData);
+          if (nameShift && nameShift !== this.assistantName) {
+            this.assistantName = this.sanitizeAssistantName(nameShift);
+            this.syncAssistantNameChrome();
+            this.requestUpdate();
           }
 
           const geometryAlterMatch = cleanData.match(/>>> \[GEOMETRY ALTER\]:\s*Morphing core vertex array into a '([^'\r\n]+)'/i);
