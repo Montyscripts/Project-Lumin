@@ -15,8 +15,8 @@ class OllamaClient(OllamaProvider):
     Provides robust local intelligence execution and fallback matching.
     Inherits from OllamaProvider to preserve full backward compatibility across all call sites.
     """
-    def __init__(self, base_url: str = "http://localhost:11434", resource_governor: Any = None):
-        super().__init__(base_url=base_url, resource_governor=resource_governor)
+    def __init__(self, base_url: str = "http://localhost:11434", resource_governor: Any = None, keep_alive: Any = None):
+        super().__init__(base_url=base_url, resource_governor=resource_governor, keep_alive=keep_alive)
 
 
 __all__ = [

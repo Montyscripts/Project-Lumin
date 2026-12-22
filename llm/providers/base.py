@@ -97,6 +97,22 @@ class BaseModelProvider(ABC):
         """Optional hook to unload/stop a model from memory/VRAM."""
         return False
 
+    def generate_stream(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        model: str = "llama3.2:3b",
+        image_path: Optional[str] = None,
+        **kwargs
+    ):
+        """Optional streaming generation: yields text chunks as they
+        are produced. The default implementation degrades to a single
+        chunk (the full generate() result) so providers without a
+        native token stream keep working unchanged."""
+        text = self.generate(prompt, system_instruction=system_instruction, model=model, image_path=image_path, **kwargs)
+        if text:
+            yield text
+
     # Compatibility aliases
     def generate_content(
         self,

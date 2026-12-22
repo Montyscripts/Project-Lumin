@@ -178,6 +178,44 @@ const server = createServer(app);
 // Create WebSocket server for terminal streaming
 const wss = new WebSocketServer({ noServer: true });
 
+// Ollama keep_alive for model preload/generate requests (Dec 22,
+// 2026): -1 keeps the model resident indefinitely so a conversation
+// never pays the cold model-load cost mid-chat. Override with the
+// LUMIN_OLLAMA_KEEP_ALIVE env var (seconds, 0, or a duration like
+// "30m"). The Python provider resolves the same setting its own way.
+const OLLAMA_KEEP_ALIVE = (() => {
+  const raw = (process.env.LUMIN_OLLAMA_KEEP_ALIVE || '').trim();
+  if (!raw) return -1;
+  const asNumber = Number(raw);
+  return Number.isNaN(asNumber) ? raw : asNumber;
+})();
+
+// Fire-and-forget model warm-up: preload the likely chat model when
+// the backend starts so the first user message is answered by an
+// already-resident model. The agent warms its own pick on startup
+// too; both are the same idempotent Ollama preload. Silent on
+// failure — Ollama may simply not be running yet.
+function warmUpOllamaModel() {
+  try {
+    const ollamaHost = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
+    let model = 'llama3.2:3b';
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'agent_config.json'), 'utf8'));
+      const forced = typeof cfg?.force_model === 'string' ? cfg.force_model.trim() : '';
+      // A Cloud Brain lock ("cloud_brain" / "cloud_brain:<provider>",
+      // mirroring core/agent.py) needs no local preload.
+      if (forced && forced !== 'cloud_brain' && !forced.startsWith('cloud_brain:')) {
+        model = forced;
+      }
+    } catch (e) { /* no config yet — the starter model is the pick */ }
+    fetch(`${ollamaHost}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, prompt: '', keep_alive: OLLAMA_KEEP_ALIVE }),
+    }).catch(() => {});
+  } catch (e) { /* warm-up is best effort only */ }
+}
+
 // Global state for Python agent process
 let agentProcess = null;
 // No-client shutdown lifecycle: a page refresh looks exactly like a tab
@@ -345,6 +383,10 @@ function startAgent() {
   }
 
   agentProcess = proc;
+
+  // Preload the chat model while the agent boots (see
+  // warmUpOllamaModel): the first message should meet a warm model.
+  warmUpOllamaModel();
 
   proc.on('error', (err) => {
     console.error('[Server] Child process error:', err);
@@ -1769,7 +1811,7 @@ app.post('/api/models/load', async (req, res) => {
         body: JSON.stringify({
           model: cleanModel,
           prompt: '',
-          keep_alive: '5m'
+          keep_alive: OLLAMA_KEEP_ALIVE
         }),
       });
       if (response.ok) {

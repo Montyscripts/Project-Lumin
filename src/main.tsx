@@ -232,6 +232,10 @@ export class GdmLiveAudio extends LitElement {
   private callSrErrorCount = 0;
   private callSttFailCount = 0;
   private callSpokeEntryIndex = -1;
+  // Speech streaming (Dec 22, 2026): true when the current call
+  // turn's reply is being / was spoken from [SPEECH] sentence
+  // events, so the monitor never replays the finished entry whole.
+  private callStreamSpokeTurn = false;
   private callStatusTimer: any = null;
   private callDiscardRecording = false;
   /**
@@ -914,6 +918,29 @@ export class GdmLiveAudio extends LitElement {
   @state() private ttsPlaybackState: 'playing' | 'paused' | 'stopped' = 'stopped';
   private currentTTSSource: AudioBufferSourceNode | null = null;
   private currentTTSBuffer: AudioBuffer | null = null;
+
+  // Speech streaming (Dec 22, 2026): the agent emits [SPEECH]
+  // sentence events while a reply is generated; the sentences are
+  // synthesized and played IN ORDER as they arrive, so a voice
+  // conversation starts talking after the first sentence instead of
+  // after the whole reply plus one whole-reply TTS request. The
+  // stream has its own small player (below) but reports through
+  // ttsPlaybackState, so the voice-call turn-taking sees exactly the
+  // same "speaking / fully stopped" signals as whole-reply playback:
+  // the mic stays closed for the whole answer, only the Skip click
+  // (via stopTTS) cuts it, and the mic reopens only after the queue
+  // has fully drained and playback has stopped.
+  private speechLineBuffer = '';
+  private speechQueue: string[] = [];
+  private speechItems: Array<{ kind: 'buffer'; buffer: AudioBuffer } | { kind: 'utterance'; text: string }> = [];
+  private speechSource: AudioBufferSourceNode | null = null;
+  private speechFetchActive = false;
+  private speechSounding = false;
+  private speechUtteranceActive = false;
+  private speechActive = false;
+  private speechDone = false;
+  private speechGeneration = 0;
+  private speechHandledThisTurn = false;
   private ttsStartedAt: number = 0;
   private ttsPausedAt: number = 0;
   @state() private ttsCurrentTime = 0;
@@ -7567,6 +7594,34 @@ export class GdmLiveAudio extends LitElement {
           // Strip ANSI escape codes first to get clean text
           const cleanData = msg.data.replace(/\u001b\[[0-9;]*m/g, '');
 
+          // Speech streaming (Dec 22, 2026): extract [SPEECH] JSON
+          // lines from the agent's output. Stdout chunks do not
+          // respect line boundaries, so lines are reassembled in a
+          // rolling buffer and only complete lines are parsed.
+          this.speechLineBuffer += cleanData;
+          {
+            let nl = this.speechLineBuffer.indexOf('\n');
+            while (nl >= 0) {
+              const line = this.speechLineBuffer.slice(0, nl).trim();
+              this.speechLineBuffer = this.speechLineBuffer.slice(nl + 1);
+              if (line.startsWith('[SPEECH] ')) {
+                try {
+                  const ev = JSON.parse(line.slice('[SPEECH] '.length));
+                  if (ev && ev.type === 'sentence' && typeof ev.text === 'string') {
+                    this.enqueueSpeechSentence(ev.text);
+                  } else if (ev && ev.type === 'done') {
+                    this.markSpeechStreamDone();
+                  }
+                } catch (e) { /* a malformed speech line is ignored */ }
+              }
+              nl = this.speechLineBuffer.indexOf('\n');
+            }
+            // Never let a partial line grow without bound.
+            if (this.speechLineBuffer.length > 8192 && !this.speechLineBuffer.includes('[SPEECH]')) {
+              this.speechLineBuffer = '';
+            }
+          }
+
           // Parse dynamic platform and model from routing engine logs only when in Auto mode
           const routerMatch = cleanData.match(/>>> \[HYBRID ROUTER\]:\s*Task='.*?'\s*->\s*Platform=(\S+)\s*Model=(\S+)/i);
           if (routerMatch && routerMatch[1] && routerMatch[2]) {
@@ -7941,11 +7996,19 @@ export class GdmLiveAudio extends LitElement {
                   soundFX.playMessageReceived();
                   
                   // Play TTS for the response only if auto-play is enabled, it is NOT a meta command, and ttsMode is not 'off'!
-                  if (!isMetaCommand && this.autoPlayTTS && this.ttsMode !== 'off') {
+                  // Speech streaming (Dec 22, 2026): when this turn's
+                  // reply already arrived as [SPEECH] sentences, it
+                  // has been spoken (or is speaking) sentence by
+                  // sentence — never replay it whole.
+                  if (!isMetaCommand && this.autoPlayTTS && this.ttsMode !== 'off' && !this.speechHandledThisTurn) {
                     this.playTTS(displayResponseText, this.transcriptionHistory.length - 1, this.piperVoice);
                   } else if (this.isContinuousActive) {
                     soundFX.playComputerReady();
                   }
+                  // The streamed-speech marker belongs to this one
+                  // reply; the next "Agent Response:" (e.g. a
+                  // background delivery) starts clean.
+                  this.speechHandledThisTurn = false;
                 }
               }
             }
@@ -10032,7 +10095,15 @@ export class GdmLiveAudio extends LitElement {
       if (idx >= 0 && idx !== this.callSpokeEntryIndex && !this.isGeneratingResponse) {
         this.callSpokeEntryIndex = idx;
         const entry = this.transcriptionHistory[idx];
-        if (this.ttsMode === 'off') {
+        if (this.callStreamSpokeTurn) {
+          // Speech streaming (Dec 22, 2026): this turn's reply was
+          // already spoken sentence by sentence (possibly so fast
+          // the machine never left 'thinking'). Never speak it
+          // again whole — just hand the turn back.
+          this.callStreamSpokeTurn = false;
+          m.finishSpeech();
+          this.syncCallUi();
+        } else if (this.ttsMode === 'off') {
           this.flashCallStatus('Voice replies are muted in Settings — the reply is in the chat.');
           m.finishSpeech();
           this.syncCallUi();
@@ -10103,6 +10174,7 @@ export class GdmLiveAudio extends LitElement {
     this.callHistoryIndexAtSend = this.transcriptionHistory.length;
     this.callThinkingSince = Date.now();
     this.callSpokeEntryIndex = -1;
+    this.callStreamSpokeTurn = false;
     this.syncCallUi();
     this.chatInputText = text;
     void this.handleSendMessage();
@@ -11313,6 +11385,192 @@ export class GdmLiveAudio extends LitElement {
     }
   }
 
+  /**
+   * Speech streaming (Dec 22, 2026): one agent sentence arrives.
+   * Speak decisions mirror playTTS exactly — nothing is spoken when
+   * TTS is off, when neither a voice call nor chat auto-play wants
+   * speech, or when the text is never-speak meta chatter.
+   */
+  private enqueueSpeechSentence(text: string) {
+    const clean = (text || '').trim();
+    if (!clean) return;
+    if (this.ttsMode === 'off') return;
+    if (this.voiceCallState === 'off' && !this.autoPlayTTS) return;
+    const lowClean = clean.toLowerCase();
+    if (
+      clean.includes('[META]') ||
+      lowClean.includes('lumin meta') ||
+      lowClean.includes('command manager') ||
+      lowClean.includes('command manger') ||
+      lowClean.includes('help / ?') ||
+      lowClean.includes('active locked model') ||
+      lowClean.includes('model target locked to') ||
+      lowClean.includes('model locked to cloud brain') ||
+      lowClean.includes('supported voices')
+    ) {
+      return;
+    }
+    this.speechHandledThisTurn = true;
+    if (this.voiceCallState !== 'off') this.callStreamSpokeTurn = true;
+    this.speechActive = true;
+    this.speechDone = false;
+    this.speechQueue.push(clean);
+    // Report "speaking" from the first sentence on: the voice-call
+    // monitor closes the mic on this signal, and it stays closed
+    // until the stream fully drains (finishSpeechStream → stopTTS).
+    this.ttsPlaybackState = 'playing';
+    void this.pumpSpeechFetch();
+  }
+
+  private markSpeechStreamDone() {
+    this.speechDone = true;
+    this.checkSpeechStreamEnd();
+  }
+
+  /** Synthesizes queued sentences in order, one request per
+   *  sentence, so the first sentence can sound while later ones are
+   *  still being written by the model / synthesized here. */
+  private async pumpSpeechFetch() {
+    if (this.speechFetchActive) return;
+    this.speechFetchActive = true;
+    const gen = this.speechGeneration;
+    try {
+      while (this.speechQueue.length > 0 && gen === this.speechGeneration) {
+        const sentence = this.speechQueue.shift()!;
+        const item = await this.fetchSpeechItem(sentence, gen);
+        if (gen !== this.speechGeneration) return;
+        if (item) {
+          this.speechItems.push(item);
+          this.playNextSpeechItem();
+        }
+      }
+    } finally {
+      if (gen === this.speechGeneration) {
+        this.speechFetchActive = false;
+        this.checkSpeechStreamEnd();
+      }
+    }
+  }
+
+  private async fetchSpeechItem(
+    sentence: string,
+    gen: number
+  ): Promise<{ kind: 'buffer'; buffer: AudioBuffer } | { kind: 'utterance'; text: string } | null> {
+    const cleanText = sanitizeTextForTTS(sentence);
+    if (!cleanText) return null;
+    if (this.offlineMode) {
+      return { kind: 'utterance', text: cleanText };
+    }
+    try {
+      let selectedVoice = (this.piperVoice || 'en-US-JennyNeural').trim();
+      if (selectedVoice.toLowerCase().startsWith('set ')) selectedVoice = selectedVoice.substring(4).trim();
+      if (selectedVoice.toLowerCase().startsWith('to ')) selectedVoice = selectedVoice.substring(3).trim();
+      if (!selectedVoice || selectedVoice.toLowerCase() === 'set') selectedVoice = 'en-US-JennyNeural';
+      const ttsRes = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: cleanText, voice: selectedVoice })
+      });
+      if (!ttsRes.ok) throw new Error(await ttsRes.text());
+      const arrayBuffer = await ttsRes.arrayBuffer();
+      if (gen !== this.speechGeneration) return null;
+      const buffer = await this.outputAudioContext.decodeAudioData(arrayBuffer);
+      return { kind: 'buffer', buffer };
+    } catch (err) {
+      // Same fallback as playTTS: native browser speech, kept in
+      // queue order so the reply is still heard whole and in order.
+      console.warn('Streamed TTS failed for one sentence, using native speech for it:', err);
+      return { kind: 'utterance', text: cleanText };
+    }
+  }
+
+  private playNextSpeechItem() {
+    if (this.speechSounding) return;
+    const item = this.speechItems.shift();
+    if (!item) {
+      this.checkSpeechStreamEnd();
+      return;
+    }
+    this.speechSounding = true;
+    if (item.kind === 'utterance') {
+      this.speechUtteranceActive = true;
+      try {
+        const utterance = new SpeechSynthesisUtterance(item.text);
+        const advance = () => {
+          this.speechUtteranceActive = false;
+          this.speechSounding = false;
+          this.playNextSpeechItem();
+        };
+        utterance.onend = advance;
+        utterance.onerror = advance;
+        window.speechSynthesis.speak(utterance);
+      } catch (e) {
+        this.speechUtteranceActive = false;
+        this.speechSounding = false;
+        this.playNextSpeechItem();
+      }
+      return;
+    }
+    try {
+      if (this.outputAudioContext.state === 'suspended') {
+        this.outputAudioContext.resume().catch(() => {});
+      }
+      const source = this.outputAudioContext.createBufferSource();
+      source.buffer = item.buffer;
+      source.connect(this.outputNode);
+      this.speechSource = source;
+      source.onended = () => {
+        if (this.speechSource === source) this.speechSource = null;
+        this.speechSounding = false;
+        this.playNextSpeechItem();
+      };
+      source.start(0);
+    } catch (e) {
+      this.speechSounding = false;
+      this.playNextSpeechItem();
+    }
+  }
+
+  /** The stream is over when the agent said so (done event), every
+   *  queued sentence has been synthesized, and the last one has
+   *  finished sounding. Only then is speech "fully stopped" — the
+   *  handoff runs through stopTTS(false), the same natural-end path
+   *  as whole-reply playback, so the call's settle-then-listen and
+   *  the continuous-mode mic reopen behave identically. */
+  private checkSpeechStreamEnd() {
+    if (!this.speechActive) return;
+    if (!this.speechDone) return;
+    if (this.speechFetchActive || this.speechSounding) return;
+    if (this.speechQueue.length > 0 || this.speechItems.length > 0) return;
+    this.speechActive = false;
+    this.stopTTS(false);
+  }
+
+  /** Kills the speech stream completely — queued sentences and
+   *  not-yet-played audio are discarded, the sounding source is
+   *  stopped. Called from stopTTS, so the Skip click (and every
+   *  other speech stop) cuts a streamed answer exactly like a
+   *  whole-reply one. */
+  private cancelSpeechStream() {
+    this.speechGeneration++;
+    this.speechQueue = [];
+    this.speechItems = [];
+    this.speechFetchActive = false;
+    this.speechDone = false;
+    this.speechActive = false;
+    if (this.speechSource) {
+      this.speechSource.onended = null;
+      try { this.speechSource.stop(); } catch (e) {}
+      try { this.speechSource.disconnect(); } catch (e) {}
+      this.speechSource = null;
+    }
+    if (this.speechUtteranceActive) {
+      try { window.speechSynthesis?.cancel(); } catch (e) {}
+      this.speechUtteranceActive = false;
+    }
+    this.speechSounding = false;
+  }
+
   private async playTTS(text: string, index: number, voiceName?: string) {
     if (this.playingTTSIndex === index) {
       if (this.ttsPlaybackState === 'playing') {
@@ -11500,6 +11758,9 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private stopTTS(clearAll: boolean = false) {
+    // A stop is a stop: a streamed answer in flight dies with the
+    // whole-reply one (queued sentences discarded, source stopped).
+    this.cancelSpeechStream();
     this.lastTTSFinishedTime = Date.now();
     if (this.offlineMode) {
       window.speechSynthesis.cancel();
@@ -11961,6 +12222,8 @@ export class GdmLiveAudio extends LitElement {
     this.chatInputText = '';
     this.attachedFiles = [];
     this.isGeneratingResponse = true;
+    // A new turn starts with a clean streamed-speech marker.
+    this.speechHandledThisTurn = false;
     soundFX.playComputerProcessing();
     this.taskProgress = {
       taskName: 'Generating Response',

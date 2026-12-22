@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.1] - 2026-12-22
+
+### ⚡ Voice latency: conversations answer at speaking speed
+
+- **Model stays loaded**: every Ollama generate/load request now carries
+  `keep_alive` (default `-1` — resident indefinitely), and the backend warms
+  the chat model up at startup, so the first message of a session and every
+  message after a pause skip the cold model-load cost entirely. Override
+  with the `LUMIN_OLLAMA_KEEP_ALIVE` environment variable (seconds, `0`, or
+  a duration like `30m`).
+- **Streaming speech**: local replies stream token-by-token and are spoken
+  sentence-by-sentence as they are written — Lumin starts talking after
+  the first sentence instead of after the full reply plus a whole-reply
+  TTS synthesis. Voice rules are unchanged: the microphone stays closed
+  for the whole answer, only the Skip button cuts an answer (and discards
+  every queued sentence), and the mic reopens only after speech has fully
+  stopped. Turns whose text a post-generation guard can still replace
+  (creative writing / persona stories, media answers) speak from the
+  finished, guard-approved text — still sentence-by-sentence.
+- **Context cap**: local chat requests now use `num_ctx` 4096 by default
+  (smaller KV cache, faster prefill on consumer GPUs) unless a larger
+  context is explicitly configured per call or via `LUMIN_NUM_CTX`.
+
 ## [1.0.0] - 2026-07-24
 
 ### 🚀 Production Release Candidate

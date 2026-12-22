@@ -52,6 +52,13 @@ from audio.local_tts import LocalTTSEngine, sanitize_text_for_tts
 from core.writing import WritingGenerator
 from core.router import IntentRouter, IntentType, is_deep_conversation
 from core.runtime_context import DEFAULT_IDENTITY_CONTEXT, RuntimeContextManager
+from core.speech_stream import (
+    SentenceSplitter,
+    clean_for_speech,
+    emit_speech_done,
+    emit_speech_sentence,
+    split_sentences,
+)
 from core.profile import (
     DEFAULT_IMPORTANT_FILES,
     ProfileService,
@@ -8276,6 +8283,269 @@ class LuminAgent:
 
     # Lock/status chatter is meta: shown on screen, never spoken. The
     # same never-speak list the web UI's playTTS guard uses — every
+    # ── Speech streaming (Dec 22, 2026) ─────────────────────────────
+    # The web UI used to wait for the full reply, then synthesize the
+    # whole thing in one TTS request — most of the dead air in a voice
+    # conversation. Now the agent emits [SPEECH] sentence events on
+    # stdout while a reply is generated (or from the finished reply),
+    # and the UI synthesizes/plays them in order, so Lumin starts
+    # talking after the first sentence. The printed "Agent Response:"
+    # line is untouched and still carries the final, guard-approved
+    # text. Voice rules are unchanged: the UI keeps the mic closed
+    # for the whole spoken answer, only the Skip click cuts it, and
+    # the mic reopens only after speech fully stops.
+
+    # Same refusal markers as the Phase 5.5 visual-refusal check in
+    # process_query: refusal-shaped text can be replaced by a stored
+    # media description after generation, so it is never streamed.
+    _SPEECH_REFUSAL_MARKERS = (
+        "cannot provide a description", "cannot provide descriptions",
+        "cannot describe visual", "unable to describe visual",
+        "cannot provide visual", "as per our guidelines",
+        "as per guidelines", "as an ai, i cannot",
+        "as an ai model, i cannot", "as an ai,",
+        "i cannot provide a description", "i am unable to provide a description",
+        "cannot describe any visual", "unable to describe any visual",
+        "cannot provide any visual description", "i cannot analyze visual",
+        "unable to analyze visual", "cannot describe visual content",
+        "cannot describe this video", "cannot describe this image",
+        "i cannot describe images", "i cannot describe videos",
+    )
+
+    # Video-analysis phrasings (mirrors the Phase 5.5 query check):
+    # those turns can be answered from extracted keyframes instead of
+    # the model text, so they never live-stream.
+    _SPEECH_VIDEO_QUERY_MARKERS = (
+        "describe this video", "describe the video", "what is in this video",
+        "what is in the video", "what's in this video", "what's in the video",
+        "explain this video", "explain the video", "analyze this video",
+        "analyze the video", "tell me about the video", "tell me about this video",
+        "video breakdown", "keyframe breakdown", "keyframes in this video",
+        "describe video", "video summary", "summarize the video",
+        "summarize this video",
+    )
+
+    def _speech_events_enabled(self) -> bool:
+        """[SPEECH] lines exist for the web UI (server.js sets
+        LUMIN_WEB_UI=1 when it spawns the agent); in terminal mode
+        they would be noise on the console."""
+        return os.environ.get("LUMIN_WEB_UI") == "1"
+
+    def _emit_speech_for_text(self, text) -> None:
+        """Emits a finished reply's sentences as [SPEECH] events so
+        the web UI can synthesize them one at a time. Applies the
+        same never-speak-meta gating as play_speech_response; the UI
+        makes the final speak/no-speak decision (auto-play, TTS mode)
+        exactly as it does for whole-reply playback today. Silent on
+        failure — speech is an early preview of the printed answer,
+        never a requirement."""
+        try:
+            if not self._speech_events_enabled():
+                return
+            if not isinstance(text, str):
+                text = _tool_result_to_display(text)
+            text = self._strip_tts_meta(text)
+            cleaned = sanitize_text_for_tts(text)
+            if not cleaned:
+                return
+            if self._is_never_speak_meta(text, cleaned):
+                return
+            spoken_any = False
+            for sentence in split_sentences(cleaned):
+                sentence = clean_for_speech(sentence)
+                if sentence:
+                    emit_speech_sentence(sentence)
+                    spoken_any = True
+            if spoken_any:
+                emit_speech_done()
+        except Exception as e:
+            logger.debug(f"Speech sentence emission failed: {e}")
+
+    def _could_still_be_identity_blurb(self, partial: str) -> bool:
+        """True while a partial streamed response could still turn
+        out to be the identity blurb the post-generation guard would
+        replace (_looks_like_identity_blurb requires the exact
+        "I am <name>" opening and a total length under 600 chars).
+        Streamed sentences stay buffered until this is provably
+        False, so speech never starts on text a guard may swap."""
+        if not partial:
+            return True
+        clean = " ".join(str(partial).split())
+        if len(clean) > 600:
+            return False
+        low = clean.lower()
+        prefix = f"i am {self._assistant_name().lower()}"
+        return low.startswith(prefix) or prefix.startswith(low)
+
+    def _speech_stream_permitted(self, task, query, image_path,
+                                 is_explicit_audio_request=False) -> bool:
+        """Live sentence streaming is only for plain conversational
+        turns whose text no post-generation step can replace:
+        creative-writing turns are excluded (the meta-summary and
+        persona guards regenerate them), media turns are excluded
+        (audio/video/image overrides answer from extracted content),
+        and refusal-shaped text stops the stream mid-flight (checked
+        per chunk in the feeder)."""
+        if not self._speech_events_enabled():
+            return False
+        if task in ("writing", "uncensored_writing"):
+            return False
+        if image_path:
+            return False
+        if is_explicit_audio_request:
+            return False
+        low_q = (query or "").lower()
+        if any(kw in low_q for kw in self._SPEECH_VIDEO_QUERY_MARKERS):
+            return False
+        return True
+
+    def _generate_with_speech_stream(self, prompt, system_instruction,
+                                     model, image_path=None,
+                                     stream_ok=True) -> str:
+        """Streams a main-lane generation, emitting [SPEECH] sentences
+        as they complete, and returns the full response text with
+        placeholder resolution applied — the same contract as
+        generate_content(). If the stream fails before any speech
+        went out, the exception propagates to the caller's existing
+        fallback path; if speech already went out, the accumulated
+        text is the answer (switching brains mid-answer would speak
+        one reply and print another)."""
+        splitter = SentenceSplitter()
+        pending = []
+        accumulated = ""
+        fed = 0
+        emitted = False
+        suppressed = False
+
+        def speakable_prefix(raw: str):
+            # Mirror the reply cleaning that matters for speech:
+            # drop finished <think> spans, hold an unfinished one,
+            # and honor the [RESPONSE] leak rule (only the text after
+            # the last marker is the real answer).
+            text = re.sub(r"<think>.*?</think>", "", raw,
+                          flags=re.DOTALL | re.IGNORECASE)
+            idx = text.lower().rfind("<think>")
+            if idx >= 0:
+                text = text[:idx]
+            if "[RESPONSE]" in text:
+                text = text.rsplit("[RESPONSE]", 1)[-1]
+            elif "[CONVERSATIONAL REPLY RULE]" in text or "HONESTY RULE:" in text:
+                return None
+            return text
+
+        def drain_pending(force: bool = False):
+            nonlocal emitted
+            if suppressed:
+                return
+            if not force and self._could_still_be_identity_blurb(accumulated):
+                return
+            while pending:
+                sentence = clean_for_speech(pending.pop(0))
+                if sentence:
+                    emit_speech_sentence(sentence)
+                    emitted = True
+
+        try:
+            for chunk in self.ollama_client.generate_stream(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                model=model,
+                image_path=image_path,
+            ):
+                if not chunk:
+                    continue
+                accumulated += chunk
+                if not stream_ok or suppressed:
+                    continue
+                if any(m in accumulated.lower()
+                       for m in self._SPEECH_REFUSAL_MARKERS):
+                    suppressed = True
+                    pending = []
+                    continue
+                speakable = speakable_prefix(accumulated)
+                if speakable is None:
+                    continue
+                if len(speakable) < fed:
+                    # The speakable view shrank (a [RESPONSE] marker
+                    # rewrote the prefix). Restart the splitter when
+                    # nothing was spoken yet; otherwise stop speaking
+                    # for this turn rather than risk a mismatch.
+                    if emitted:
+                        suppressed = True
+                        continue
+                    splitter = SentenceSplitter()
+                    fed = 0
+                new_text = speakable[fed:]
+                fed = len(speakable)
+                if new_text:
+                    pending.extend(splitter.feed(new_text))
+                drain_pending()
+        except Exception:
+            if not emitted:
+                raise
+            logger.warning(
+                "Streaming generation failed after speech started; "
+                "keeping the accumulated text as the response.")
+
+        if stream_ok and not suppressed:
+            pending.extend(splitter.flush())
+            # The tail is only spoken when the identity-blurb guard
+            # provably cannot fire on the finished text; otherwise the
+            # sentences wait and the tail path speaks the final,
+            # guard-approved text instead.
+            if not self._could_still_be_identity_blurb(accumulated):
+                drain_pending(force=True)
+            else:
+                pending = []
+
+        if emitted:
+            self._turn_speech_streamed = True
+
+        full = accumulated.strip()
+        try:
+            rcm = RuntimeContextManager()
+            full = rcm.resolve_placeholders(full, active_model=model)
+        except Exception:
+            pass
+        return full
+
+    def _start_model_warmup(self):
+        """Warms the likely chat model into memory at startup
+        (Dec 22, 2026): generate requests carry keep_alive, so the
+        model then stays resident and the first real message never
+        pays the cold-load cost. Best effort and silent — a failed
+        warm-up changes nothing."""
+        if getattr(self, "_warmup_started", False):
+            return
+        self._warmup_started = True
+
+        def _warm():
+            try:
+                if self.force_model and _is_cloud_lock_value(self.force_model):
+                    return
+                models = self.local_models or self._fetch_local_models()
+                if not models:
+                    return
+                target = None
+                if self.force_model and not _is_cloud_lock_value(self.force_model):
+                    target = self.force_model
+                if not target:
+                    for pref in ("dolphin3", "llama3.1:8b", "llama3.2:3b"):
+                        for m in models:
+                            if m == pref or m.startswith(pref):
+                                target = m
+                                break
+                        if target:
+                            break
+                if not target:
+                    target = models[0]
+                if hasattr(self.provider, "load_model"):
+                    self.provider.load_model(target)
+            except Exception as e:
+                logger.debug(f"Model warm-up skipped: {e}")
+
+        threading.Thread(target=_warm, daemon=True).start()
+
     # terminal speech goes through play_speech_response, so the guard
     # lives here.
     _NEVER_SPEAK_MARKERS = (
@@ -8813,6 +9083,8 @@ class LuminAgent:
         query = query.strip()
         original_user_query = query
         self._active_query = original_user_query
+        # Speech streaming state is per-turn (Dec 22, 2026).
+        self._turn_speech_streamed = False
 
         # The deterministic matchers' view of this turn (Dec 18,
         # 2026): one pair of wrapping quotes stripped, so a pasted
@@ -10045,6 +10317,7 @@ class LuminAgent:
             if cloud_reply is not None:
                 print(f"Agent Response: {cloud_reply}")
                 flush_stdout()
+                self._emit_speech_for_text(cloud_reply)
                 self.play_speech_response(
                     re.sub(r"\*[^*]*\*", "", cloud_reply)
                 )
@@ -10076,6 +10349,7 @@ class LuminAgent:
             if cloud_reply is not None:
                 print(f"Agent Response: {cloud_reply}")
                 flush_stdout()
+                self._emit_speech_for_text(cloud_reply)
                 self.play_speech_response(
                     re.sub(r"\*[^*]*\*", "", cloud_reply)
                 )
@@ -10163,13 +10437,30 @@ class LuminAgent:
         else:
             full_prompt = f"{memories_context}{history_context}User Input Query: {query}\nGenerate response:"
             effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=doc_sys_ext, deep_conversation=is_deep, casual=is_casual)
+            # Speech streaming (Dec 22, 2026): plain conversational
+            # turns stream token-by-token and speak sentence-by-
+            # sentence; guarded/media turns keep the single-shot call
+            # and speak from the finished text at the tail instead.
+            stream_ok = self._speech_stream_permitted(
+                task, original_user_query, image_path,
+                is_explicit_audio_request=is_explicit_audio_request,
+            ) and hasattr(self.ollama_client, "generate_stream")
             try:
-                response_text = self.ollama_client.generate_content(
-                    prompt=full_prompt,
-                    system_instruction=effective_system,
-                    model=active_model,
-                    image_path=image_path
-                )
+                if stream_ok:
+                    response_text = self._generate_with_speech_stream(
+                        prompt=full_prompt,
+                        system_instruction=effective_system,
+                        model=active_model,
+                        image_path=image_path,
+                        stream_ok=True
+                    )
+                else:
+                    response_text = self.ollama_client.generate_content(
+                        prompt=full_prompt,
+                        system_instruction=effective_system,
+                        model=active_model,
+                        image_path=image_path
+                    )
                 agent_result = AgentResult(status="success", completed=["Generated content"], output=response_text)
             except Exception as e:
                 logger.error(f"Generation with model '{active_model}' failed: {e}")
@@ -10449,6 +10740,19 @@ class LuminAgent:
         # Phase 9: Print clean vocal output & Speech audio playback
         print(f"Agent Response: {display_response}")
         flush_stdout()
+        # Speech streaming (Dec 22, 2026): when the reply was already
+        # spoken sentence-by-sentence during generation, just close
+        # the speech stream; otherwise hand the finished text to the
+        # UI as sentence events so it can start speaking after the
+        # first sentence instead of after whole-reply synthesis.
+        if getattr(self, "_turn_speech_streamed", False):
+            if self._speech_events_enabled():
+                try:
+                    emit_speech_done()
+                except Exception:
+                    pass
+        else:
+            self._emit_speech_for_text(cleaned_response)
         self.play_speech_response(cleaned_response)
         return agent_result
 
@@ -10518,6 +10822,9 @@ class LuminAgent:
     def run_stdin_loop(self):
         """Reads prompts line by line from stdin, capturing inputs and pipeline interrupts."""
         self.initialize_presentation()
+        # Warm the chat model into memory now so the first message of
+        # the session never pays the cold-load cost (Dec 22, 2026).
+        self._start_model_warmup()
         
         try:
             while self.is_active:

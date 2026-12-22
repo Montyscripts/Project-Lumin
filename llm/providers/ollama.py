@@ -20,6 +20,67 @@ from core.diagnostics import get_logger
 
 logger = get_logger("llm.ollama")
 
+# Local chat context cap (Dec 22, 2026): a large num_ctx makes Ollama
+# allocate a big KV cache and slows prefill on consumer GPUs, which is
+# a real chunk of the "30 seconds before it answers" feel. Chat turns
+# are capped at 4096 tokens unless a larger context is explicitly
+# configured (per-call num_ctx kwarg or the LUMIN_NUM_CTX env var).
+DEFAULT_NUM_CTX = 4096
+
+
+def resolve_keep_alive_setting(explicit=None):
+    """Resolves the Ollama keep_alive value for generate requests.
+
+    Priority: explicit constructor value > LUMIN_OLLAMA_KEEP_ALIVE env
+    var > -1 (keep the model loaded indefinitely, so a conversation
+    never pays the cold model-load cost mid-chat). The env var accepts
+    an integer (seconds, 0 = unload now, -1 = never unload) or an
+    Ollama duration string such as "30m".
+    """
+    raw = explicit
+    if raw is None:
+        raw = os.environ.get("LUMIN_OLLAMA_KEEP_ALIVE", "")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return -1
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    text = str(raw).strip()
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def resolve_num_ctx_setting(kwargs=None, governor=None):
+    """Resolves num_ctx for a local generation request.
+
+    An explicit per-call num_ctx or the LUMIN_NUM_CTX env var wins
+    (that is a deliberate configuration). Otherwise the value is
+    capped at DEFAULT_NUM_CTX — including the resource governor's
+    hardware allowance, which is a ceiling for capability reporting,
+    not a request to prefill a giant context on every chat turn.
+    """
+    kwargs = kwargs or {}
+    explicit = kwargs.get("num_ctx")
+    if explicit is None:
+        env_val = os.environ.get("LUMIN_NUM_CTX", "").strip()
+        if env_val:
+            try:
+                explicit = int(env_val)
+            except ValueError:
+                explicit = None
+    if explicit is not None:
+        try:
+            return max(256, int(explicit))
+        except (TypeError, ValueError):
+            pass
+    if governor is not None:
+        try:
+            return max(256, min(int(governor.get_max_context_length()), DEFAULT_NUM_CTX))
+        except Exception:
+            pass
+    return DEFAULT_NUM_CTX
+
 
 def retry_api_call(max_retries=3, initial_backoff=1.0):
     """Decorator to retry an API call with exponential backoff."""
@@ -56,9 +117,13 @@ class OllamaProvider(BaseModelProvider):
 
     name: str = "ollama"
 
-    def __init__(self, base_url: str = "http://localhost:11434", resource_governor: Any = None):
+    def __init__(self, base_url: str = "http://localhost:11434", resource_governor: Any = None, keep_alive: Any = None):
         self.base_url = base_url.rstrip("/")
         self.resource_governor = resource_governor
+        # Keep the model resident between messages (see
+        # resolve_keep_alive_setting): an unloaded model costs the
+        # user a full cold load on the next turn.
+        self.keep_alive = resolve_keep_alive_setting(keep_alive)
 
     @retry_api_call(max_retries=3, initial_backoff=1.0)
     def generate(
@@ -81,11 +146,10 @@ class OllamaProvider(BaseModelProvider):
         except Exception as rcm_err:
             logger.debug(f"Runtime context injection in provider failed: {rcm_err}")
 
-        num_ctx = kwargs.get("num_ctx")
-        if num_ctx is None and hasattr(self, "resource_governor") and self.resource_governor:
-            num_ctx = self.resource_governor.get_max_context_length()
-        if num_ctx is None:
-            num_ctx = 16384
+        num_ctx = resolve_num_ctx_setting(
+            kwargs,
+            self.resource_governor if hasattr(self, "resource_governor") else None,
+        )
 
         temperature = kwargs.get("temperature", 0.3)
         num_predict = kwargs.get("num_predict", 8192)
@@ -94,6 +158,7 @@ class OllamaProvider(BaseModelProvider):
             "model": model,
             "prompt": prompt,
             "stream": False,
+            "keep_alive": self.keep_alive,
             "options": {
                 "temperature": temperature,
                 "num_ctx": num_ctx,
@@ -133,6 +198,93 @@ class OllamaProvider(BaseModelProvider):
                 return resp_text
         except Exception as e:
             logger.error(f"Ollama local generation REST failure: {e}")
+            raise e
+
+    def generate_stream(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        model: str = "llama3.2:3b",
+        image_path: Optional[str] = None,
+        **kwargs
+    ):
+        """Streams content locally using Ollama, yielding text chunks
+        as the model produces them (NDJSON token stream).
+
+        Same payload contract as generate() — runtime context
+        injection, keep_alive so the model stays resident, and the
+        capped num_ctx — with "stream": true. Callers accumulate the
+        chunks into the full response; placeholder resolution is the
+        caller's job on the accumulated text (generate() resolves on
+        its single-shot result the same way). No retry decorator: a
+        stream that already yielded tokens cannot be replayed.
+        """
+        url = f"{self.base_url}/api/generate"
+
+        try:
+            from core.runtime_context import RuntimeContextManager
+            rcm = RuntimeContextManager()
+            sys_inst = system_instruction or ""
+            system_instruction, prompt = rcm.inject_context(sys_inst, prompt, active_model=model)
+        except Exception as rcm_err:
+            logger.debug(f"Runtime context injection in provider failed: {rcm_err}")
+
+        num_ctx = resolve_num_ctx_setting(
+            kwargs,
+            self.resource_governor if hasattr(self, "resource_governor") else None,
+        )
+
+        temperature = kwargs.get("temperature", 0.3)
+        num_predict = kwargs.get("num_predict", 8192)
+
+        payload = {
+            "model": model,
+            "prompt": prompt,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": temperature,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict
+            }
+        }
+        if system_instruction:
+            payload["system"] = system_instruction
+
+        if image_path and os.path.exists(image_path):
+            try:
+                import base64
+                with open(image_path, "rb") as img_file:
+                    img_data = base64.b64encode(img_file.read()).decode("utf-8")
+                    payload["images"] = [img_data]
+                logger.info(f"Loaded image into Ollama payload: {image_path}")
+            except Exception as e:
+                logger.error(f"Failed to load image for Ollama: {e}")
+
+        headers = {"Content-Type": "application/json"}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as response:
+                for raw_line in response:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        res_data = json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    chunk = res_data.get("response", "")
+                    if chunk:
+                        yield chunk
+                    if res_data.get("done"):
+                        break
+        except Exception as e:
+            logger.error(f"Ollama local streaming generation REST failure: {e}")
             raise e
 
     @retry_api_call(max_retries=3, initial_backoff=0.5)
@@ -254,7 +406,7 @@ class OllamaProvider(BaseModelProvider):
             supports_vision=is_vision,
             supports_code=is_code,
             supports_embeddings=is_embedding or target.startswith("nomic-embed"),
-            supports_streaming=False,
+            supports_streaming=True,
             max_context_length=ctx_len,
             estimated_vram_gb=estimated_vram,
             raw_details={"model": target, "provider": self.name}
@@ -292,7 +444,7 @@ class OllamaProvider(BaseModelProvider):
         payload = {
             "model": model_name,
             "prompt": "",
-            "keep_alive": "5m"
+            "keep_alive": self.keep_alive
         }
         headers = {"Content-Type": "application/json"}
         try:
