@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.4] - 2026-12-22
+
+### 🎛️ Visualizer quality is yours — and the orb belongs to the voice while it speaks
+
+- **Starts on Low, stays where you put it**: the visualizer now starts
+  on the Low quality tier on every machine and only changes when you
+  change it in Settings. The automatic quality switching is removed
+  entirely — no more mid-session tier transitions, no blank-flash
+  glitch, and no lag from the app switching quality behind your back.
+  If an older install had "Auto" saved, it now loads as Low.
+- **Hands off while it's talking**: while the assistant is speaking,
+  the visualizer can't be dragged or zoomed — it stays fully
+  voice-reactive and belongs to the voice until the speech ends, then
+  control hands straight back to you.
+
+## [1.1.3] - 2026-12-22
+
+### 🗣️ Smooth while speaking: no more fighting the visualizer mid-sentence
+
+- **No more 60×/second re-renders during speech**: the speech progress
+  timer used to re-render the whole app on every animation frame for
+  the entire time the assistant was talking. It now only updates when
+  the displayed time has actually moved (a tenth of a second) — the
+  progress readout looks identical, and the frames are freed up for
+  the visualizer and your input.
+- **The visualizer yields to your hand**: while you drag or scroll the
+  orb, the voice-reactive layer damps out within a few frames so the
+  drag never fights the audio animation for the frame budget — even
+  mid-speech. Let go and voice-reactivity blends back in over ~300ms,
+  resuming with no snap or jump. Speech detection always uses the raw
+  audio; only the visual drive is scaled.
+- **Quality changes no longer flash blank**: switching quality tiers
+  (including Auto stepping down under load) used to present a blank or
+  black frame while the graphics pipeline rebuilt. Tier transitions
+  are now seamless — shader recompiles are forced before the buffer is
+  touched, the buffer only resizes when its size really changes, and
+  a frame with the new configuration is rendered before the switch
+  completes.
+
+## [1.1.2] - 2026-12-22
+
+### 🌀 Visualizer smoothness: the 3D orb and audio response glide
+
+- **Particles rest while they're off**: the particle layer is off by
+  default, but its 3,000-particle simulation kept running every frame
+  anyway. It now only simulates while visible — same formations when you
+  turn it on, zero cost when you don't.
+- **Allocation-free render loop**: the frame loop no longer creates
+  throwaway vectors, colors, and objects every frame (it was generating
+  over a million short-lived objects per second), so the garbage
+  collector stops hitching the animation.
+- **Dragging stays light**: moving the camera used to re-render the
+  entire app on every pointer move. Camera updates are now coalesced to
+  once per animation frame, so playing with the visualizer feels direct
+  instead of laggy.
+- **Frame-rate-independent motion and audio**: drag rotation, zoom,
+  camera easing, and the audio envelope followers (bass/mid/treble
+  response) now advance by elapsed time instead of per-frame steps —
+  motion and the equalizer response feel the same at 60fps and at the
+  lower adaptive quality tiers.
+- **Faster adaptive-quality step-down**: the FPS sampling window shrank
+  from ~2.5s to ~1s, so Auto quality reacts within about a second of
+  sustained sag instead of several seconds later.
+- **No rendering into the hidden stage**: when the visualizer is hidden
+  (Agent mode), the loop now skips the full composer pass instead of
+  drawing into a 0×0 stage every frame.
+
 ## [1.1.1] - 2026-12-22
 
 ### ⚡ Voice latency: conversations answer at speaking speed

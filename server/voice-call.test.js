@@ -4,7 +4,7 @@
 // No server, no network: the wiring tests read the sources and pin
 // the wiring that only shows up live (the Voice-tab call, the
 // half-duplex closed-mic gate + click-only Skip, the agent-voice-only
-// visualizer, the adaptive quality tiers, and the error-surfacing
+// visualizer, the manual quality tiers, and the error-surfacing
 // rules the user set: no raw errors, no failed-pull output, no sandbox
 // chatter, cloud locks never reach a pull). The behavior tests at
 // the bottom import the pure VoiceCallMachine and exercise its
@@ -103,7 +103,7 @@ test('chat-input dictation is untouched by the call work', () => {
     'the chat panel mic still uses the dictation handler');
 });
 
-// --- Visualizer: agent voice only + adaptive quality -----------------
+// --- Visualizer: agent voice only + manual quality ------------------
 
 test('visualizer animation reads only the output (agent voice) analyser', () => {
   const anim = visualTsx.slice(visualTsx.indexOf('private animation()'));
@@ -114,14 +114,41 @@ test('visualizer animation reads only the output (agent voice) analyser', () => 
   assert.ok(anim.includes('this.outputAnalyser'));
 });
 
-test('visualizer has adaptive quality tiers with a settings override', () => {
-  assert.ok(visualTsx.includes('detectCapabilityTier'));
-  assert.ok(visualTsx.includes('FpsQualityGovernor'));
+test('visualizer quality is manual: starts on low, never switches itself', () => {
+  // Dec 22, 2026 (the user's call): the adaptive Auto system — FPS
+  // governor + hardware-detection start tier — is gone. The
+  // visualizer starts on the lowest tier and the tier changes only
+  // when the user picks one in Settings.
+  assert.ok(!visualTsx.includes('FpsQualityGovernor'));
+  assert.ok(!visualTsx.includes('detectCapabilityTier'));
+  assert.ok(!qualityTs.includes('FpsQualityGovernor'));
+  assert.ok(!qualityTs.includes('detectCapabilityTier'));
   assert.ok(visualTsx.includes('qualityMode'));
+  assert.ok(visualTsx.includes("qualityMode: VisualizerQualityMode = 'low'"));
   assert.ok(mainTsx.includes('.qualityMode=${this.visualizerQuality}'));
   assert.ok(mainTsx.includes('setVisualizerQuality'));
+  // A stored 'auto' from older versions (or anything unrecognized)
+  // lands on the lowest tier; a stored manual tier is kept.
+  assert.ok(mainTsx.includes("saved === 'high' || saved === 'medium' || saved === 'low' ? saved : 'low'"));
   assert.ok(interfaceSettingsTs.includes('vis-quality-select'));
-  assert.ok(interfaceSettingsTs.includes('Auto (recommended)'));
+  assert.ok(!interfaceSettingsTs.includes('Auto (recommended)'));
+  assert.ok(!interfaceSettingsTs.includes('value="auto"'));
+});
+
+test('visualizer input is locked while the agent is speaking', () => {
+  // Dec 22, 2026 (the user's rule): while TTS is active the user
+  // cannot play with the visualizer — it belongs to the voice. The
+  // animation loop mirrors its speech detection into a gate field
+  // and releases any in-flight drag; the handlers consult the gate.
+  assert.ok(visualTsx.includes('private speechActive = false'));
+  assert.ok(visualTsx.includes('this.speechActive = isTTSActive'));
+  assert.ok(visualTsx.includes('if (isTTSActive && this.isPointerDown)'));
+  const dragStart = visualTsx.slice(visualTsx.indexOf("addEventListener('pointerdown'"));
+  assert.ok(dragStart.slice(0, 900).includes('if (this.speechActive) return;'),
+    'pointerdown must refuse to start a drag during speech');
+  const wheel = visualTsx.slice(visualTsx.indexOf("addEventListener('wheel'"));
+  assert.ok(wheel.slice(0, 400).includes('if (this.speechActive) return;'),
+    'wheel must not zoom during speech');
 });
 
 test('high tier reproduces the pre-adaptive parameters exactly', () => {

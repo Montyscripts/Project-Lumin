@@ -1572,14 +1572,13 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="vis-quality-select">Visualizer Rendering Quality</label>
-            <span class="setting-desc">Auto matches the graphics to your computer and adjusts live if things slow down. Full quality is kept on machines that can handle it.</span>
+            <span class="setting-desc">Starts on Low so the visualizer stays smooth on any computer. Raise it if your machine has power to spare — it only ever changes when you change it.</span>
             <select
               id="vis-quality-select"
               .value=${host.visualizerQuality}
               @change=${(e: Event) => {
                 host.setVisualizerQuality((e.target as HTMLSelectElement).value);
               }}>
-              <option value="auto">Auto (recommended)</option>
               <option value="high">High — always full quality</option>
               <option value="medium">Medium</option>
               <option value="low">Low — smoothest on old hardware</option>

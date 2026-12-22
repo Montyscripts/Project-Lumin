@@ -455,19 +455,21 @@ export class GdmLiveAudio extends LitElement {
   @state() private particleSpeed = 1.0;
   @state() private particleShape = 'saturn';
   @state() private visualizerShape = 'sphere';
-  // Adaptive visualizer quality (Dec 16, 2026): 'auto' detects the
-  // hardware and follows live FPS; high/medium/low are manual
-  // overrides from Settings. Default is auto — most users never touch
-  // it. On capable hardware auto IS the full-quality experience.
+  // Visualizer quality (Dec 22, 2026): manual tiers only. The
+  // visualizer starts on Low on every machine so it is always
+  // smooth; the user can raise it in Settings → Interface and the
+  // choice persists. Nothing ever switches it automatically. A
+  // saved 'auto' from older versions (or anything unrecognized)
+  // lands on Low.
   @state() private visualizerQuality: VisualizerQualityMode = (() => {
     const saved = localStorage.getItem('project_lumin_visualizer_quality');
-    return saved === 'high' || saved === 'medium' || saved === 'low' ? saved : 'auto';
+    return saved === 'high' || saved === 'medium' || saved === 'low' ? saved : 'low';
   })();
 
-  /** Settings → Interface: rendering quality override for the visualizer. */
+  /** Settings → Interface: rendering quality for the visualizer. */
   public setVisualizerQuality(mode: string) {
     const valid: VisualizerQualityMode =
-      mode === 'high' || mode === 'medium' || mode === 'low' ? mode : 'auto';
+      mode === 'high' || mode === 'medium' || mode === 'low' ? mode : 'low';
     this.visualizerQuality = valid;
     try {
       localStorage.setItem('project_lumin_visualizer_quality', valid);
@@ -11311,7 +11313,17 @@ export class GdmLiveAudio extends LitElement {
           this.stopProgressTimer();
           this.requestUpdate();
           return;
-        } else {
+        }
+        // The end-of-playback check above still runs every frame,
+        // but the state write + full-app re-render only happen when
+        // the displayed time has actually moved by a tenth of a
+        // second. This loop used to requestUpdate() on EVERY frame
+        // for the whole duration of speech — a full re-render of the
+        // root component at 60fps competing with the visualizer's
+        // render loop and with drag handling, which is a direct
+        // cause of interaction lag while the agent is speaking. The
+        // progress UI reads m:ss / a bar, so 10Hz is indistinguishable.
+        if (Math.abs(elapsed - this.ttsCurrentTime) >= 0.1) {
           this.ttsCurrentTime = elapsed;
           this.requestUpdate();
         }

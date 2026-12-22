@@ -24,9 +24,7 @@ import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js'
 import {fs as backdropFS, vs as backdropVS} from './backdrop-shader';
 import {vs as sphereVS} from './sphere-shader';
 import {
-  FpsQualityGovernor,
   PARTICLES_ON_BY_DEFAULT,
-  detectCapabilityTier,
   tierParams,
   type VisualizerQualityMode,
   type VisualizerQualityTier,
@@ -536,19 +534,17 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   private filmPass!: FilmPass;
   private sphere!: THREE.Mesh;
   private dPR = 1.0;
-  // Adaptive quality (Dec 16, 2026): 'auto' starts at the tier the
-  // hardware detection picks and lets the live-FPS governor step down
-  // (and back up) from there. 'high' is byte-for-byte the pre-adaptive
-  // experience; lower tiers only make the same scene cheaper to render.
-  @property({type: String}) qualityMode: VisualizerQualityMode = 'auto';
-  private qualityTier: VisualizerQualityTier = 'high';
-  private detectedTier: VisualizerQualityTier = 'high';
-  private fpsGovernor: FpsQualityGovernor | null = null;
+  // Manual quality (Dec 22, 2026): the visualizer starts on the
+  // 'low' tier on every machine and stays there until the user picks
+  // a different tier in Settings — no hardware detection, no FPS
+  // governor, no automatic switching. 'high' is byte-for-byte the
+  // pre-adaptive experience; lower tiers only make the same scene
+  // cheaper to render.
+  @property({type: String}) qualityMode: VisualizerQualityMode = 'low';
+  private qualityTier: VisualizerQualityTier = 'low';
   private currentFpsCap = 60;
   private postProcessingEnabled = true;
   private currentSphereSegments = 128;
-  private fpsFrameCount = 0;
-  private fpsWindowStart = 0;
   private resizeObserver: ResizeObserver | null = null;
   private isLoopRunning = false;
   private scene!: THREE.Scene;
@@ -586,6 +582,34 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   private isPointerDown = false;
   private pointerStartX = 0;
   private pointerStartY = 0;
+  private lastWheelAt = 0;
+  /**
+   * How strongly the agent's voice drives the visualizer right now
+   * (1 = fully reactive, 0 = voice layer suspended). While the user
+   * is dragging or scrolling the orb, the interaction owns the
+   * frame: reactivity damps out within a few frames so the drag
+   * never fights the audio-reactive layer (envelope followers,
+   * voice-driven camera spin, shader frequency data) for the frame
+   * budget. On release it blends back over ~300ms, so the voice
+   * response resumes without a snap or jump. Interaction can only
+   * happen while the agent is NOT speaking — the pointer/wheel
+   * handlers are locked during speech (see speechActive) — so this
+   * blend serves idle-time play, plus the brief blend-back when a
+   * drag that started before speech is released by the lock.
+   * Speech DETECTION (isTTSActive / silence timing) always uses
+   * the raw analyser data — only the visual drive is scaled.
+   */
+  private audioReactivity = 1;
+  /**
+   * Speech input lock (the user's rule, Dec 22, 2026): while the
+   * agent is speaking, the user cannot play with the visualizer at
+   * all — it belongs to the voice alone. The animation loop mirrors
+   * its isTTSActive computation into this field every rendered
+   * frame; the pointer/wheel handlers consult it and ignore drags
+   * and zooms while it is set. The moment speech ends it clears and
+   * interaction works exactly as before.
+   */
+  private speechActive = false;
   private targetUserRotX = 0;
   private targetUserRotY = 0;
   private userRotX = 0;
@@ -593,6 +617,47 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   private targetUserZoomMult = 1.0;
   private userZoomMult = 1.0;
   private smoothedPulseBase = 0;
+
+  // Reusable scratch objects for the render loop. The animation and
+  // particle code used to allocate fresh THREE.Color / Vector3 /
+  // Quaternion / Euler objects every frame (the particle loop alone
+  // allocated several per particle — ~3000 particles × 60fps), which
+  // kept the garbage collector busy on the main thread and made
+  // interaction feel laggy. These are written and consumed within a
+  // single frame / particle iteration, so sharing them is safe.
+  private readonly _scratchColor1 = new THREE.Color();
+  private readonly _scratchColor2 = new THREE.Color();
+  private readonly _scratchThemeColor = new THREE.Color();
+  private readonly _scratchActiveColor = new THREE.Color();
+  private readonly _scratchHsl = {h: 0, s: 0, l: 0};
+  private readonly _camEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly _camQuaternion = new THREE.Quaternion();
+  private readonly _camVector = new THREE.Vector3();
+  private readonly _pPos = new THREE.Vector3();
+  private readonly _pTarget = new THREE.Vector3();
+  private readonly _pDir = new THREE.Vector3();
+  private readonly _pCurl = new THREE.Vector3();
+  private readonly _pJitter = new THREE.Vector3();
+  private readonly _pActiveForce = new THREE.Vector3();
+  private readonly _pFinalForce = new THREE.Vector3();
+  private readonly _pColor = new THREE.Color();
+  private readonly _pMetalColor = new THREE.Color();
+  private readonly _whiteColor = new THREE.Color(0xffffff);
+
+  /**
+   * Frame-rate independent version of a per-frame lerp factor. The
+   * smoothing constants in the render loop were tuned per rendered
+   * frame at 60fps; when the frame rate drops (lower quality tiers
+   * cap at 45/30fps, or the GPU sags) the same constants made the
+   * camera, drag response and audio envelopes converge more slowly
+   * in wall-clock time — motion felt heavier exactly when the machine
+   * was struggling. Scaling the factor by dt (in 60fps units) keeps
+   * the response identical at any frame rate; at dt = 1 the result
+   * is bit-for-bit the old factor.
+   */
+  private dampFactor(base: number, dt: number): number {
+    return dt === 1 ? base : 1 - Math.pow(1 - base, dt);
+  }
 
   private _outputNode!: AudioNode;
 
@@ -721,19 +786,10 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
   protected updated(changedProperties: PropertyValues) {
     if (changedProperties.has('qualityMode') && this.renderer) {
-      // Manual override changed (or Auto re-selected): re-derive the
-      // active tier. In Auto the FPS governor restarts from the
-      // detected capability tier; a fixed mode pins the tier.
-      if (this.qualityMode === 'auto') {
-        this.fpsGovernor = new FpsQualityGovernor(this.detectedTier, this.detectedTier);
-        if (this.qualityTier !== this.detectedTier) {
-          this.applyQualityTier(this.detectedTier);
-        }
-      } else {
-        this.fpsGovernor = null;
-        if (this.qualityTier !== this.qualityMode) {
-          this.applyQualityTier(this.qualityMode);
-        }
+      // The user picked a different tier in Settings: pin the active
+      // tier to it. This is the ONLY way the tier ever changes.
+      if (this.qualityTier !== this.qualityMode) {
+        this.applyQualityTier(this.qualityMode);
       }
     }
     if (changedProperties.has('cameraRotX')) {
@@ -1480,19 +1536,11 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     });
     this.renderer = renderer;
     renderer.setSize(window.innerWidth, window.innerHeight);
-    // Adaptive quality (Dec 16, 2026): pick the starting tier from the
-    // hardware (Auto mode) or the user's fixed override, then take the
-    // pixel ratio / shadows / sphere segments from that tier. On a
-    // capable desktop the detected tier is 'high' and tierParams
-    // returns exactly the pre-adaptive values (legacy pixel-ratio
-    // rule, shadows on, 128 segments), so nothing changes there; on
-    // phones the detected tier reproduces the Dec 16 phone caps.
-    this.detectedTier = this.detectCapabilityTier();
-    this.qualityTier =
-      this.qualityMode === 'auto' ? this.detectedTier : this.qualityMode;
-    if (this.qualityMode === 'auto') {
-      this.fpsGovernor = new FpsQualityGovernor(this.qualityTier, this.detectedTier);
-    }
+    // Manual quality (Dec 22, 2026): the starting tier is whatever
+    // qualityMode says — 'low' unless the user saved a different
+    // tier in Settings — and it never changes on its own. Take the
+    // pixel ratio / shadows / sphere segments from that tier.
+    this.qualityTier = this.qualityMode;
     const initialParams = tierParams(
       this.qualityTier,
       window.innerWidth,
@@ -1735,7 +1783,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         lastResizeH = ch;
 
         // Dynamically calculate optimal pixel ratio — from the active
-        // quality tier, so a resize never undoes an FPS step-down.
+        // quality tier, so a resize never changes the user's tier.
         this.dPR = tierParams(
           this.qualityTier,
           cw,
@@ -1799,6 +1847,24 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       }));
     };
 
+    // Pointermove and wheel can fire 100+ times a second during a
+    // drag, and the host app re-renders on every 'camera-update' —
+    // dispatching per input event starved the render loop and made
+    // dragging feel laggy. Coalesce those to one dispatch per
+    // animation frame (the handler reads the CURRENT targets at
+    // flush time, so no motion is lost); discrete events (click,
+    // lock toggle, release) still dispatch immediately, and the
+    // release dispatch carries the final values as before.
+    let cameraUpdateQueued = false;
+    const queueCameraUpdate = () => {
+      if (cameraUpdateQueued) return;
+      cameraUpdateQueued = true;
+      requestAnimationFrame(() => {
+        cameraUpdateQueued = false;
+        dispatchCameraUpdate();
+      });
+    };
+
     renderer.domElement.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       if (e.button === 2) {
@@ -1812,7 +1878,11 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         return;
       }
       if (e.button !== 0) return; // Only process left click for rotation
-      
+
+      // Speech lock: while the agent is talking the visualizer
+      // belongs to the voice — a drag cannot start.
+      if (this.speechActive) return;
+
       this.isPointerDown = true;
       this.pointerStartX = e.clientX;
       this.pointerStartY = e.clientY;
@@ -1820,6 +1890,10 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     renderer.domElement.addEventListener('pointermove', (e) => {
       if (!this.isPointerDown) return;
+      // Speech lock: a drag in flight when speech started is over
+      // (the animation loop released its state); ignore any
+      // straggler moves until a fresh press after speech ends.
+      if (this.speechActive) return;
       e.preventDefault();
       const dx = e.clientX - this.pointerStartX;
       const dy = e.clientY - this.pointerStartY;
@@ -1828,11 +1902,11 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       
       this.targetUserRotY -= dx * 0.005; // Drag horizontally rotates around Y
       this.targetUserRotX -= dy * 0.005; // Drag vertically rotates around X
-      
+
       // Clamp X rotation to prevent flipping upside down
       this.targetUserRotX = Math.max(-Math.PI / 2 + 0.1, Math.min(Math.PI / 2 - 0.1, this.targetUserRotX));
-      
-      dispatchCameraUpdate();
+
+      queueCameraUpdate();
     });
 
     const onPointerUp = (e: PointerEvent) => {
@@ -1860,6 +1934,9 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     renderer.domElement.addEventListener('wheel', (e) => {
       e.preventDefault(); // Prevent page scroll
+      // Speech lock: no zooming while the agent is talking.
+      if (this.speechActive) return;
+      this.lastWheelAt = performance.now();
       let delta = e.deltaY;
       if (e.deltaMode === 1) delta *= 24; // lines to pixels
       else if (e.deltaMode === 2) delta *= 400; // pages to pixels
@@ -1868,7 +1945,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const zoomFactor = Math.exp(delta * 0.0018);
       this.targetUserZoomMult *= zoomFactor;
       this.targetUserZoomMult = Math.max(0.05, Math.min(this.targetUserZoomMult, 8.0)); // Limit zoom
-      dispatchCameraUpdate();
+      queueCameraUpdate();
     }, { passive: false });
 
     this.isLoopRunning = true;
@@ -1880,13 +1957,26 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     totalEnergy: number,
     audioFrequencies: {bass: number; mid: number; treble: number},
   ) {
+    // The particle layer is only visible when the user turned it on
+    // (it is OFF by default): skip the simulation entirely while it
+    // is hidden. Simulating 3000 particles per frame for an invisible
+    // layer was pure main-thread cost — and it competed with the
+    // render loop, which is a direct cause of drag/interaction lag.
+    // When the layer is switched on, the particles resume from their
+    // current positions and settle back into formation as before.
+    if (!this.showParticles) return;
+
     const positions = this.particleGeometry.attributes
       .position as THREE.BufferAttribute;
     const colors = this.particleGeometry.attributes
       .color as THREE.BufferAttribute;
-    const mobiusTarget = new THREE.Vector3();
-    const activeForce = new THREE.Vector3();
-    const finalForce = new THREE.Vector3();
+    // Scratch objects (see the field declarations): the loop below
+    // used to allocate several Vector3/Color objects PER PARTICLE
+    // PER FRAME. The math is unchanged; only the allocation is gone.
+    const mobiusTarget = this._pTarget;
+    const activeForce = this._pActiveForce;
+    const finalForce = this._pFinalForce;
+    const currentPos = this._pPos;
 
     // --- Define parameters for both states ---
     const scaleFactor = Math.max(0.1, this.particleFormationScale || 1.0);
@@ -1912,9 +2002,18 @@ export class GdmLiveAudioVisuals3D extends LitElement {
 
     const sphereRadius = 0.8 * this.sphere.scale.x;
 
+    // Hoisted out of the loop: the shape cannot change mid-frame, and
+    // the old code built this array literal once per particle.
+    const needsIsoRotation =
+      this.particleShape === 'saturn' ||
+      this.particleShape === 'cube' ||
+      this.particleShape === 'torus' ||
+      this.particleShape === 'helix' ||
+      this.particleShape === 'figure8';
+
     for (let i = 0; i < this.PARTICLE_COUNT; i++) {
       const pData = this.particlesData[i];
-      const currentPos = new THREE.Vector3().fromBufferAttribute(positions, i);
+      currentPos.fromBufferAttribute(positions, i);
 
       // --- 1. IDLE BEHAVIOR: Calculate target on shape ---
       let cx = 0, cy = 0, cz = 0;
@@ -2145,7 +2244,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       }
 
       // Rotate specific 3D shapes to be more recognizable from the default front camera
-      if (['saturn', 'cube', 'torus', 'helix', 'figure8'].includes(this.particleShape)) {
+      if (needsIsoRotation) {
          // Apply an isometric-ish rotation so we can see the 3D depth of these shapes
          // Rotate X by 30 degrees
          const rotX = Math.PI / 6;
@@ -2197,7 +2296,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       // This force pushes particles away if they are too close to the center,
       // and pulls them back if they are too far, creating a shell.
       const distFromCenter = currentPos.length() || 1; // Avoid division by zero
-      const directionFromCenter = currentPos.clone().normalize();
+      const directionFromCenter = this._pDir.copy(currentPos).normalize();
 
       const orbitError = distFromCenter - ACTIVE_ORBIT_RADIUS;
       const orbitForce = directionFromCenter.multiplyScalar(
@@ -2205,12 +2304,15 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       );
 
       const t = this.prevTime * 0.0001;
-      const noisePos = currentPos.clone().multiplyScalar(1.2);
-      const curlForce = new THREE.Vector3(
-        Math.sin(noisePos.z + t),
-        Math.cos(noisePos.x + t),
-        Math.sin(noisePos.y + t),
-      ).multiplyScalar(NOISE_STRENGTH);
+      // Same curl noise as before (position × 1.2 per component),
+      // computed into the scratch vector instead of two clones.
+      const curlForce = this._pCurl
+        .set(
+          Math.sin(currentPos.z * 1.2 + t),
+          Math.cos(currentPos.x * 1.2 + t),
+          Math.sin(currentPos.y * 1.2 + t),
+        )
+        .multiplyScalar(NOISE_STRENGTH);
       activeForce.copy(orbitForce).add(curlForce);
 
       // --- 3. BLEND FORCES based on idle state ---
@@ -2221,7 +2323,11 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       if (this.idleEffectStrength < 0.9) {
         // Bass Pulse: pushes particles outwards from the center
         if (BASS_PULSE_STRENGTH > 0.001) {
-          const directionFromCenter = currentPos.clone().normalize();
+          // orbitForce already consumed the scratch direction into
+          // activeForce above, so reusing it here is safe.
+          const directionFromCenter = this._pDir
+            .copy(currentPos)
+            .normalize();
           pData.velocity.add(
             directionFromCenter.multiplyScalar(BASS_PULSE_STRENGTH),
           );
@@ -2230,7 +2336,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         // Treble Jitter: adds sharp, random velocity
         if (TREBLE_JITTER_STRENGTH > 0.001) {
           pData.velocity.add(
-            new THREE.Vector3(
+            this._pJitter.set(
               THREE.MathUtils.randFloatSpread(TREBLE_JITTER_STRENGTH),
               THREE.MathUtils.randFloatSpread(TREBLE_JITTER_STRENGTH),
               THREE.MathUtils.randFloatSpread(TREBLE_JITTER_STRENGTH),
@@ -2251,7 +2357,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       // Sphere collision detection and response
       if (this.sphere.visible && sphereRadius > 0) {
         if (currentPos.length() < sphereRadius) {
-          const normal = currentPos.clone().normalize();
+          const normal = this._pDir.copy(currentPos).normalize();
           currentPos.copy(normal).multiplyScalar(sphereRadius);
           pData.velocity.reflect(normal).multiplyScalar(0.3); // Dampen bounce
         }
@@ -2268,14 +2374,16 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const trebleBrightness = audioFrequencies.treble * 0.4;
       const finalIntensity = baseIntensity + trebleBrightness;
 
-      const finalColor = pData.originalColor
-        .clone()
+      const finalColor = this._pColor
+        .copy(pData.originalColor)
         .multiplyScalar(finalIntensity);
 
       // In Mercury Metal mode, give orbiting particles / rings a brilliant metallic chrome sheen
       if (this.currentMercuryProgress > 0.001) {
         const ringGleam = Math.pow(Math.max(0, Math.sin(pData.mobiusU * 2.0 + this.mercuryTime * 0.5)), 8.0);
-        const metallicParticleColor = pData.originalColor.clone().lerp(new THREE.Color(0xffffff), 0.6 * ringGleam + 0.2);
+        const metallicParticleColor = this._pMetalColor
+          .copy(pData.originalColor)
+          .lerp(this._whiteColor, 0.6 * ringGleam + 0.2);
         metallicParticleColor.multiplyScalar(1.2 + ringGleam * 0.8);
         finalColor.lerp(metallicParticleColor, this.currentMercuryProgress * 0.85);
       }
@@ -2288,49 +2396,15 @@ export class GdmLiveAudioVisuals3D extends LitElement {
   }
 
   /**
-   * Hardware capability probe for the starting quality tier: read the
-   * real GPU renderer string where the browser exposes it (software
-   * rasterizers like SwiftShader/llvmpipe mean "no real GPU"), plus
-   * core count, device memory, screen size and mobile UA. Pure
-   * decision logic lives in quality-tiers.ts (detectCapabilityTier).
-   */
-  private detectCapabilityTier(): VisualizerQualityTier {
-    let rendererInfo = '';
-    try {
-      const probe = document.createElement('canvas');
-      const gl = (probe.getContext('webgl2') ||
-        probe.getContext('webgl')) as WebGLRenderingContext | null;
-      if (gl) {
-        const ext = gl.getExtension('WEBGL_debug_renderer_info');
-        if (ext) {
-          rendererInfo = String(
-            gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '',
-          );
-        }
-        const lose = gl.getExtension('WEBGL_lose_context');
-        if (lose) lose.loseContext();
-      }
-    } catch (e) {
-      // No WebGL info available — fall through with an empty string;
-      // the FPS governor will still step down if the scene lags.
-    }
-    return detectCapabilityTier({
-      width: window.innerWidth,
-      rendererInfo,
-      hardwareConcurrency: navigator.hardwareConcurrency || 0,
-      deviceMemoryGB: (navigator as any).deviceMemory || 0,
-      mobileUserAgent: /android|iphone|ipad|ipod|mobile/i.test(
-        navigator.userAgent || '',
-      ),
-    });
-  }
-
-  /**
    * Apply a quality tier at runtime: pixel ratio, shadow pass, sphere
    * tessellation, particle draw budget, post-processing and the FPS
    * cap. Only rendering COST changes — geometry, shaders, colors and
    * motion are untouched, so the visual identity is identical at
-   * every tier.
+   * every tier. Transitions are seamless: shader recompiles are
+   * forced before the buffer is touched, the buffer is only resized
+   * when its size really changes, and one frame with the new
+   * configuration is rendered before this returns — a tier change
+   * never presents a blank or black frame.
    */
   private applyQualityTier(tier: VisualizerQualityTier) {
     this.qualityTier = tier;
@@ -2340,24 +2414,15 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     this.postProcessingEnabled = params.postProcessing;
 
     if (this.renderer) {
-      this.dPR = params.pixelRatio;
-      this.renderer.setPixelRatio(this.dPR);
-      const parent = this.parentElement || this;
-      const cw = parent.clientWidth || width;
-      const ch = parent.clientHeight || window.innerHeight;
-      if (cw > 0 && ch > 0) {
-        this.renderer.setSize(cw, ch, false);
-        if (this.composer) {
-          this.composer.setPixelRatio(this.dPR);
-          this.composer.setSize(cw, ch);
-        }
-        if ((this.backdrop.material as any).isRawShaderMaterial) {
-          (this.backdrop.material as THREE.RawShaderMaterial).uniforms.resolution.value.set(
-            cw * this.dPR,
-            ch * this.dPR,
-          );
-        }
-      }
+      // Shadow toggle FIRST, before anything touches the drawing
+      // buffer: flipping shadowMap.enabled forces every material to
+      // recompile, and that cost must be paid while the last good
+      // frame is still on screen. Resizing first (the old order)
+      // cleared the canvas and THEN stalled on the recompile, so
+      // the compositor presented the cleared buffer — the visible
+      // blank/black flash on every tier change that crossed the
+      // shadow boundary. compile() forces the recompiles now, with
+      // the presented frame untouched.
       if (this.renderer.shadowMap.enabled !== params.shadows) {
         this.renderer.shadowMap.enabled = params.shadows;
         // Toggling the shadow map at runtime only takes effect once
@@ -2370,6 +2435,39 @@ export class GdmLiveAudioVisuals3D extends LitElement {
               : [];
           mats.forEach((m: any) => (m.needsUpdate = true));
         });
+        if (this.scene && this.camera) {
+          this.renderer.compile(this.scene, this.camera);
+        }
+      }
+
+      this.dPR = params.pixelRatio;
+      const parent = this.parentElement || this;
+      const cw = parent.clientWidth || width;
+      const ch = parent.clientHeight || window.innerHeight;
+      if (cw > 0 && ch > 0) {
+        // Only resize when the drawing buffer would actually change:
+        // assigning canvas.width/height clears the buffer even for
+        // identical values, so a tier change that only alters the
+        // FPS cap or particle budget must not touch it at all.
+        const bufferW = Math.floor(cw * this.dPR);
+        const bufferH = Math.floor(ch * this.dPR);
+        if (
+          this.renderer.domElement.width !== bufferW ||
+          this.renderer.domElement.height !== bufferH
+        ) {
+          this.renderer.setPixelRatio(this.dPR);
+          this.renderer.setSize(cw, ch, false);
+          if (this.composer) {
+            this.composer.setPixelRatio(this.dPR);
+            this.composer.setSize(cw, ch);
+          }
+        }
+        if ((this.backdrop.material as any).isRawShaderMaterial) {
+          (this.backdrop.material as THREE.RawShaderMaterial).uniforms.resolution.value.set(
+            cw * this.dPR,
+            ch * this.dPR,
+          );
+        }
       }
     }
 
@@ -2399,6 +2497,23 @@ export class GdmLiveAudioVisuals3D extends LitElement {
         Math.floor(this.PARTICLE_COUNT * params.particleFraction),
       );
     }
+
+    // Present one frame with the new configuration before returning.
+    // This method is also called from outside the render loop (the
+    // Lit updated() hook on a settings change), where the next loop
+    // render can be a full capped-frame interval away — without this
+    // render, a resize above leaves the cleared buffer on screen for
+    // that gap. Drawing now means the buffer always holds a complete
+    // frame with the new pipeline before the browser can composite.
+    // (Tier changes are user-driven and rare, so the extra render
+    // is free.)
+    if (this.renderer && this.scene && this.camera) {
+      if (this.postProcessingEnabled && this.composer) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
   }
 
   /**
@@ -2422,6 +2537,23 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     requestAnimationFrame(() => this.animation());
 
     const now = performance.now();
+
+    // Zero-size stage (Agent mode's hidden PiP uses display:none):
+    // the canvas cannot be seen, so skip all frame work — the full
+    // composer chain used to keep rendering into an invisible,
+    // zero-sized stage on every frame. The loop stays alive on this
+    // cheap early-out and resumes the moment the stage has size
+    // again.
+    const hostParent = this.parentElement;
+    if (
+      hostParent &&
+      (hostParent.clientWidth <= 0 || hostParent.clientHeight <= 0)
+    ) {
+      this.prevTime = now;
+      this.lastFrameTime = now;
+      return;
+    }
+
     const elapsed = now - this.lastFrameTime;
     // Frame cap comes from the active quality tier (high keeps the
     // original behavior: 60fps desktop / 30fps phones).
@@ -2431,25 +2563,6 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       return;
     }
     this.lastFrameTime = now - (elapsed % fpsInterval);
-
-    // Live FPS monitoring for adaptive quality (Auto mode only): over
-    // each ~2.5s window, compare the rendered frame rate against the
-    // cap; the governor steps the tier down when the GPU can't hold
-    // the cap and back up when there is real headroom.
-    this.fpsFrameCount++;
-    if (this.fpsWindowStart === 0) this.fpsWindowStart = now;
-    if (now - this.fpsWindowStart >= 2500) {
-      const measuredFps =
-        (this.fpsFrameCount * 1000) / (now - this.fpsWindowStart);
-      this.fpsFrameCount = 0;
-      this.fpsWindowStart = now;
-      if (this.fpsGovernor) {
-        const next = this.fpsGovernor.sample(measuredFps, this.currentFpsCap, now);
-        if (next && next !== this.qualityTier) {
-          this.applyQualityTier(next);
-        }
-      }
-    }
 
     // Update the output analyser only. The user's microphone input is
     // deliberately NEVER read here: per the user's rule the visualizer
@@ -2464,6 +2577,16 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     // non-zero output audio, or browser native speech synthesis is speaking
     const isSpeechSynthesizing = window.speechSynthesis && window.speechSynthesis.speaking;
     const isTTSActive = this.isSpeaking || rawOutputSum > 0 || isSpeechSynthesizing;
+
+    // Speech input lock: mirror the detection for the pointer/wheel
+    // handlers. If a drag is still flagged when speech starts, end
+    // it here — the rotation targets are left exactly where the
+    // user's hand put them, so the orb holds its pose with no snap
+    // while the voice takes over at full reactivity.
+    this.speechActive = isTTSActive;
+    if (isTTSActive && this.isPointerDown) {
+      this.isPointerDown = false;
+    }
 
     if (isTTSActive) {
       // If native SpeechSynthesis is fallback-speaking with zero Web Audio output, generate a subtle smooth envelope
@@ -2494,14 +2617,33 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     this.prevTime = t;
     this.visualizerTime += dt * 16.666 * this.visualizerSpeed;
 
+    // Interaction owns the frame: while the user is dragging (or has
+    // just scrolled) the orb, damp the voice-reactivity out fast so
+    // the drag stays perfectly smooth; on release, blend it back
+    // over ~300ms (dampFactor(0.15) at 60fps reaches ~95% in 18
+    // frames) so reactivity resumes with no snap. During speech the
+    // input lock makes interaction impossible, so this only engages
+    // for idle-time play and the speech-start edge.
+    const interacting =
+      this.isPointerDown || t - this.lastWheelAt < 200;
+    this.audioReactivity = THREE.MathUtils.lerp(
+      this.audioReactivity,
+      interacting ? 0 : 1,
+      this.dampFactor(interacting ? 0.35 : 0.15, dt),
+    );
+
     // Audio metrics come from the OUTPUT (agent's voice) only — the
     // user's microphone never drives the visualizer (the user's rule).
     const outputSum = this.outputAnalyser ? this.outputAnalyser.data.reduce((a, b) => a + b, 0) : 0;
 
     const activeSum = outputSum;
     const activeLength = this.outputAnalyser ? this.outputAnalyser.data.length : 32;
-    
-    const totalEnergy = activeSum / (activeLength * 255);
+
+    // Scaled by audioReactivity: while the user is interacting, the
+    // values that DRIVE the visuals fade out (speech detection above
+    // used the raw sum and is unaffected).
+    const totalEnergy =
+      (activeSum / (activeLength * 255)) * this.audioReactivity;
 
     if (this.isActive) {
       if (totalEnergy > 0.005 || isTTSActive) {
@@ -2519,9 +2661,9 @@ export class GdmLiveAudioVisuals3D extends LitElement {
     const outputMid = this.outputAnalyser ? (this.outputAnalyser.data[5] + this.outputAnalyser.data[6]) / 2 / 255 : 0;
     const outputTreble = this.outputAnalyser ? (this.outputAnalyser.data[10] + this.outputAnalyser.data[11]) / 2 / 255 : 0;
 
-    const bass = outputBass;
-    const mid = outputMid;
-    const treble = outputTreble;
+    const bass = outputBass * this.audioReactivity;
+    const mid = outputMid * this.audioReactivity;
+    const treble = outputTreble * this.audioReactivity;
 
     // Update particles based on active audio energy and frequencies
     this.updateParticles(dt, totalEnergy, {bass, mid, treble});
@@ -2541,7 +2683,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const fastEnergy = THREE.MathUtils.lerp(
         this.smoothedEnergy,
         maxEnergyNorm,
-        maxEnergyNorm > this.smoothedEnergy ? 0.4 : 0.05
+        this.dampFactor(maxEnergyNorm > this.smoothedEnergy ? 0.4 : 0.05, dt)
       );
       this.smoothedEnergy = fastEnergy;
 
@@ -2556,9 +2698,12 @@ export class GdmLiveAudioVisuals3D extends LitElement {
           : 1.0 - THREE.MathUtils.clamp((fastEnergy - 0.01) / 0.2, 0.0, 1.0);
       
       // Gradually resume when microphone is disabled or audio goes silent.
-      const lerpFactor = targetIdleStrength > this.idleEffectStrength 
-        ? 0.015 // Very slow recovery to idle (gradually resumes)
-        : 0.08; // Faster response when becoming active
+      const lerpFactor = this.dampFactor(
+        targetIdleStrength > this.idleEffectStrength
+          ? 0.015 // Very slow recovery to idle (gradually resumes)
+          : 0.08, // Faster response when becoming active
+        dt,
+      );
       
       this.idleEffectStrength = THREE.MathUtils.lerp(
         this.idleEffectStrength,
@@ -2597,7 +2742,7 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       this.currentMercuryProgress = THREE.MathUtils.lerp(
         this.currentMercuryProgress,
         targetMercuryProgress,
-        0.06
+        this.dampFactor(0.06, dt)
       );
 
       const timeDeltaSeconds = dt * 16.666 * 0.001 * this.visualizerSpeed;
@@ -2623,13 +2768,14 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const blendedRough = THREE.MathUtils.lerp(baseRough, targetRough, this.currentMercuryProgress);
       sphereMaterial.roughness = blendedRough;
 
-      // Pulse from the agent's voice only (output channel).
-      const targetPulse = this.outputAnalyser ? this.outputAnalyser.data[1] : 0;
+      // Pulse from the agent's voice only (output channel), scaled
+      // by the interaction blend like every other visual drive.
+      const targetPulse = this.outputAnalyser ? this.outputAnalyser.data[1] * this.audioReactivity : 0;
 
       this.smoothedPulseBase = THREE.MathUtils.lerp(
         this.smoothedPulseBase,
         targetPulse,
-        targetPulse > this.smoothedPulseBase ? 0.2 : 0.08
+        this.dampFactor(targetPulse > this.smoothedPulseBase ? 0.2 : 0.08, dt)
       );
 
       const scalePulse = this.morphingEnabled ? (0.1 * this.smoothedPulseBase * this.morphingIntensity) / 255 : 0;
@@ -2698,23 +2844,23 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const colorIndex2 = (colorIndex1 + 1) % colorCount;
       const colorMix = colorProgress % 1.0;
 
-      const c1 = new THREE.Color(this.themeGlowColors[colorIndex1]);
-      const c2 = new THREE.Color(this.themeGlowColors[colorIndex2]);
-      const themeColor = new THREE.Color().copy(c1).lerp(c2, colorMix);
+      const c1 = this._scratchColor1.set(this.themeGlowColors[colorIndex1]);
+      const c2 = this._scratchColor2.set(this.themeGlowColors[colorIndex2]);
+      const themeColor = this._scratchThemeColor.copy(c1).lerp(c2, colorMix);
 
-      const themeHsl = {h: 0, s: 0, l: 0};
+      const themeHsl = this._scratchHsl;
       themeColor.getHSL(themeHsl);
 
       // Set the active color based on audio output
       const colorIntensity =
         this.outputAnalyser && this.outputAnalyser.data
-          ? (this.outputAnalyser.data[2] + this.outputAnalyser.data[3]) / 2 / 255
+          ? ((this.outputAnalyser.data[2] + this.outputAnalyser.data[3]) / 2 / 255) * this.audioReactivity
           : 0;
       
       // Use the exact theme color to prevent any color drift.
       // We only add a microscopic lightness pulse based on audio to keep it alive,
       // without fundamentally changing the color balance.
-      const activeColor = themeColor.clone();
+      const activeColor = this._scratchActiveColor.copy(themeColor);
       if (colorIntensity > 0.01) {
         activeColor.offsetHSL(0, 0, colorIntensity * 0.02);
       }
@@ -2724,9 +2870,10 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       sphereMaterial.color.copy(activeColor);
       shaderUniforms.activeEmissiveColor.value.copy(activeColor);
 
-      // Update smooth audio envelope followers for fluid, organic living-metal response
-      const attackFactor = 0.12;
-      const releaseFactor = 0.04;
+      // Update smooth audio envelope followers for fluid, organic living-metal response.
+      // Dt-damped so the equalizer response feels the same at any frame rate.
+      const attackFactor = this.dampFactor(0.12, dt);
+      const releaseFactor = this.dampFactor(0.04, dt);
       this.smoothBass += (bass - this.smoothBass) * (bass > this.smoothBass ? attackFactor : releaseFactor);
       this.smoothMid += (mid - this.smoothMid) * (mid > this.smoothMid ? attackFactor : releaseFactor);
       this.smoothTreble += (treble - this.smoothTreble) * (treble > this.smoothTreble ? attackFactor : releaseFactor);
@@ -2747,9 +2894,10 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       // Always spin a minimum amount, and spin way more when there's audio energy
       const f = (0.005 + (maxEnergyNorm * 0.02)) * this.rotationSpeed;
       
-      // Camera spin follows the agent's voice only (output channel).
-      const combinedData1 = this.outputAnalyser.data[1];
-      const combinedData2 = this.outputAnalyser.data[2];
+      // Camera spin follows the agent's voice only (output channel),
+      // scaled by the interaction blend so a drag never fights it.
+      const combinedData1 = this.outputAnalyser.data[1] * this.audioReactivity;
+      const combinedData2 = this.outputAnalyser.data[2] * this.audioReactivity;
       
       // Add a base continuous drift to the camera rotation so it never stays strictly in one place
       const baseDrift = this.autoPanEnabled ? (dt * 0.002 * this.autoPanSpeed) : 0;
@@ -2761,31 +2909,36 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       let targetRotationZ =
         this.rotation.z + baseDrift + (dt * f * 0.5 * combinedData1) / 255;
 
+      const rotDamp = this.dampFactor(0.1, dt);
       if (this.rotationLocked) {
-        this.rotation.x = THREE.MathUtils.lerp(this.rotation.x, 0, 0.1);
-        this.rotation.y = THREE.MathUtils.lerp(this.rotation.y, 0, 0.1);
-        this.rotation.z = THREE.MathUtils.lerp(this.rotation.z, 0, 0.1);
+        this.rotation.x = THREE.MathUtils.lerp(this.rotation.x, 0, rotDamp);
+        this.rotation.y = THREE.MathUtils.lerp(this.rotation.y, 0, rotDamp);
+        this.rotation.z = THREE.MathUtils.lerp(this.rotation.z, 0, rotDamp);
       } else {
         this.rotation.x = THREE.MathUtils.lerp(
           this.rotation.x,
           targetRotationX,
-          0.1,
+          rotDamp,
         );
         this.rotation.y = THREE.MathUtils.lerp(
           this.rotation.y,
           targetRotationY,
-          0.1,
+          rotDamp,
         );
         this.rotation.z = THREE.MathUtils.lerp(
           this.rotation.z,
           targetRotationZ,
-          0.1,
+          rotDamp,
         );
       }
 
-      this.userRotX = THREE.MathUtils.lerp(this.userRotX, this.targetUserRotX, 0.2);
-      this.userRotY = THREE.MathUtils.lerp(this.userRotY, this.targetUserRotY, 0.2);
-      this.userZoomMult = THREE.MathUtils.lerp(this.userZoomMult, this.targetUserZoomMult, 0.45);
+      // Drag/zoom response is dt-damped: the orb now tracks the
+      // pointer at the same wall-clock speed at 30/45/60fps instead
+      // of feeling progressively heavier as frames drop.
+      const userRotDamp = this.dampFactor(0.2, dt);
+      this.userRotX = THREE.MathUtils.lerp(this.userRotX, this.targetUserRotX, userRotDamp);
+      this.userRotY = THREE.MathUtils.lerp(this.userRotY, this.targetUserRotY, userRotDamp);
+      this.userZoomMult = THREE.MathUtils.lerp(this.userZoomMult, this.targetUserZoomMult, this.dampFactor(0.45, dt));
 
       // Dynamic Camera Distance (Zoom) to frame the visualizer
       // Ensure we don't zoom in so close that we clip inside the shape
@@ -2798,38 +2951,42 @@ export class GdmLiveAudioVisuals3D extends LitElement {
       const targetDist = Math.max(minSafeDist, rawTargetDist);
       
       const currentDist = this.camera.position.length();
-      const newDist = THREE.MathUtils.lerp(currentDist, targetDist, 0.6);
+      const newDist = THREE.MathUtils.lerp(currentDist, targetDist, this.dampFactor(0.6, dt));
 
-      const euler = new THREE.Euler(
+      const euler = this._camEuler.set(
         this.rotation.x + this.userRotX,
         this.rotation.y + this.userRotY,
         this.rotation.z,
-        "YXZ"
       );
-      const quaternion = new THREE.Quaternion().setFromEuler(euler);
-      const vector = new THREE.Vector3(0, 0, newDist);
+      const quaternion = this._camQuaternion.setFromEuler(euler);
+      const vector = this._camVector.set(0, 0, newDist);
       vector.applyQuaternion(quaternion);
       this.camera.position.copy(vector);
       this.camera.lookAt(this.sphere.position);
 
       // Shader time flows with the agent's voice (output channel) only.
-      const maxData0 = this.outputAnalyser.data[0];
+      const maxData0 = this.outputAnalyser.data[0] * this.audioReactivity;
       
       shaderUniforms.time.value +=
         ((dt * 0.1 * maxData0) / 255 + (dt * 0.005)) * this.visualizerSpeed;
 
-      // Smooth the frequency data for the shader to prevent abrupt snapping when audio stops
-      const dataLerpFactor = 0.02;
+      // Smooth the frequency data for the shader to prevent abrupt snapping when audio stops.
+      // Dt-damped so the equalizer falloff is frame-rate independent.
+      const dataLerpFactor = this.dampFactor(0.02, dt);
+      const dataAttackFactor = this.dampFactor(0.2, dt);
       // The shader's inputData uniform is pinned to zero: it was the
       // microphone channel, and the visualizer must never react to the
       // user's mic. The output (agent voice) channel drives everything.
-      this.smoothedInputData.x = THREE.MathUtils.lerp(this.smoothedInputData.x, 0, 0.2);
-      this.smoothedInputData.y = THREE.MathUtils.lerp(this.smoothedInputData.y, 0, 0.2);
-      this.smoothedInputData.z = THREE.MathUtils.lerp(this.smoothedInputData.z, 0, 0.2);
-      
-      this.smoothedOutputData.x = THREE.MathUtils.lerp(this.smoothedOutputData.x, outputBass, outputBass > this.smoothedOutputData.x ? 0.2 : dataLerpFactor);
-      this.smoothedOutputData.y = THREE.MathUtils.lerp(this.smoothedOutputData.y, outputMid, outputMid > this.smoothedOutputData.y ? 0.2 : dataLerpFactor);
-      this.smoothedOutputData.z = THREE.MathUtils.lerp(this.smoothedOutputData.z, outputTreble, outputTreble > this.smoothedOutputData.z ? 0.2 : dataLerpFactor);
+      this.smoothedInputData.x = THREE.MathUtils.lerp(this.smoothedInputData.x, 0, dataAttackFactor);
+      this.smoothedInputData.y = THREE.MathUtils.lerp(this.smoothedInputData.y, 0, dataAttackFactor);
+      this.smoothedInputData.z = THREE.MathUtils.lerp(this.smoothedInputData.z, 0, dataAttackFactor);
+
+      // Targets are the reactivity-scaled band values, so while the
+      // user interacts the shader's frequency data settles instead of
+      // tracking the voice, then blends back on release.
+      this.smoothedOutputData.x = THREE.MathUtils.lerp(this.smoothedOutputData.x, bass, bass > this.smoothedOutputData.x ? dataAttackFactor : dataLerpFactor);
+      this.smoothedOutputData.y = THREE.MathUtils.lerp(this.smoothedOutputData.y, mid, mid > this.smoothedOutputData.y ? dataAttackFactor : dataLerpFactor);
+      this.smoothedOutputData.z = THREE.MathUtils.lerp(this.smoothedOutputData.z, treble, treble > this.smoothedOutputData.z ? dataAttackFactor : dataLerpFactor);
 
       // Send detailed frequency data to sphere displacement shader
       shaderUniforms.inputData.value.set(this.smoothedInputData.x, this.smoothedInputData.y, this.smoothedInputData.z, 0);
