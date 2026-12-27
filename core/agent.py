@@ -5144,6 +5144,93 @@ class LuminAgent:
             return True
         return False
 
+    # Analysis / teaching markers: a turn carrying one of these asks
+    # the model to explain, teach, compare or reason at length. That
+    # is model work, not a plain lookup, even when the turn also names
+    # a fact that could be searched.
+    _ANALYSIS_MARKERS = (
+        "explain", "analyze", "analyse", "compare", "contrast",
+        "pros and cons", "teach me", "walk me through", "step by step",
+        "in depth", "in-depth", "deep dive", "break down",
+        "what do you think", "do you think", "your opinion",
+    )
+
+    def _is_info_lookup(self, query: str, task: str) -> bool:
+        """True when a turn is a plain INFORMATION LOOKUP: a factual
+        question about the world (who/what/when/where/how many, current
+        events, prices, definitions, "look up X") whose answer is a
+        fact to fetch, not a piece of work to produce.
+
+        Search-first routing (Dec 27, 2026 — the owner's design call):
+        when online, a lookup goes to the web search path FIRST and is
+        answered from the retrieved results, instead of being sent to
+        a cloud model — free-tier cloud brains bounce under load
+        ("too many users") while plain search answers faster and cites
+        sources. Models keep the work they are for: writing, study
+        help, analysis, deep conversation, reasoning over material the
+        user provided, persona/story turns, code.
+
+        Conservative by design: anything that asks the model to
+        explain, teach, analyze, compare or reason at length is NOT a
+        lookup, and neither is a deep conversation, a casual greeting,
+        an opinion question, a file-referencing turn, or any local-
+        tool task. When genuinely ambiguous, this returns False and
+        the existing routing stands. A provider LOCK is not decided
+        here — callers check the lock separately, and the lock wins.
+        """
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        if task in (
+            "coding", "document_analysis", "image_analysis", "file_ops",
+            "writing", "uncensored_writing", "system", "browsing",
+        ):
+            return False
+        if self._is_deep_conversation(query, task):
+            return False
+        try:
+            from core.router import is_casual_greeting
+            if is_casual_greeting(low):
+                return False
+        except Exception:
+            pass
+        # Reasoning over material the user provided stays with a model.
+        if self._query_references_uploaded_file(query):
+            return False
+        if any(marker in low for marker in self._ANALYSIS_MARKERS):
+            return False
+        # A leading "why" asks for an explanation, not a fact to fetch.
+        if low.startswith("why "):
+            return False
+        if self._needs_factual_search(query, task):
+            return True
+        # A bare city-to-city route ("Denver to Tokyo") is a flight
+        # lookup even though it carries no question word — the same
+        # shape _handle_grounded_research_query treats as one.
+        if re.match(
+            r"^\s*[A-Za-z]+(?:\s+[A-Za-z]+)?\s+to\s+[A-Za-z]+(?:\s+[A-Za-z]+)?\s*$",
+            low,
+        ) and not re.match(r"^(what|how|when|where|who|why|which)\b", low):
+            return True
+        # planning / math tasks escape _needs_factual_search's task
+        # gate, so a live-data question wearing one of those labels
+        # ("what is the price of a flight to Tokyo for my trip") used
+        # to reach the cloud brain with no search at all. It counts
+        # as a lookup only when it is question-shaped AND carries a
+        # live-information signal — and only online: offline the
+        # existing routing (and its honesty notes) is untouched.
+        if task in ("planning", "math"):
+            question_shaped = bool(re.match(
+                r"^(what|who|when|where|which|whom|whose|"
+                r"how\s+(many|much|long|old|far))\b",
+                low,
+            ))
+            if question_shaped and any(
+                sig in low for sig in self.LIVE_INFO_SIGNALS
+            ):
+                return self._check_internet_available()
+        return False
+
     def _check_internet_available(self, timeout: float = 3.0) -> bool:
         """Best-effort internet reachability check, cached for 60 seconds.
         Only used to distinguish 'offline' from 'search returned nothing'
@@ -7020,10 +7107,26 @@ class LuminAgent:
             # search still runs first, so the answer stays grounded in
             # real sources. A cloud failure falls back to local
             # synthesis below (never a fake answer).
+            #
+            # Search-first routing (Dec 27, 2026 — the owner's design
+            # call): a plain INFORMATION LOOKUP no longer takes the
+            # cloud synthesis at all. The snippets are already here;
+            # the local synthesis below writes the answer from them,
+            # with sources, and no cloud call is made — free-tier
+            # cloud brains bounce under load ("too many users") while
+            # search answers faster. Two exceptions keep the cloud
+            # synthesis: a provider LOCK (the user's explicit choice
+            # always wins) and research that is not a plain lookup
+            # (analysis-flavored work is what the models are for).
+            # Offline nothing changes: the offline note is set exactly
+            # as before and local synthesis answers.
             research_task = self._classify_query_task(query)
             if self._cloud_brain_wanted() and self._is_cloud_brain_question(query, research_task, is_deep=False):
                 if not self._check_internet_available():
                     self._cloud_brain_note = self._CLOUD_BRAIN_OFFLINE_NOTE
+                elif self._locked_cloud_provider() is None and self._is_info_lookup(query, research_task):
+                    print(">>> [SEARCH-FIRST ROUTER]: Plain information lookup — answering from the search results locally; the cloud brain was not called.")
+                    flush_stdout()
                 else:
                     cloud_text, cloud_err = self._call_cloud_brain(grounded_prompt, effective_system)
                     if cloud_text:
@@ -10285,7 +10388,10 @@ class LuminAgent:
         # never reaches this (see _needs_factual_search). Deep
         # conversations never reach it either: there is nothing to look
         # up, the point is to think it through with the 8B model.
-        is_research_query = (not is_deep) and (not is_personal_question) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
+        # Search-first routing (Dec 27, 2026): _is_info_lookup also
+        # catches plain lookups wearing a planning/math label, which
+        # used to fall through to the cloud brain with no search.
+        is_research_query = (not is_deep) and (not is_personal_question) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_info_lookup(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
             "flight research", "research flights", "flight options", "search flights", "find flights",
             "flight from", "flights from", "flight to", "flights to", "denver to tokyo", "denver -> tokyo",
             "search web", "web search"
