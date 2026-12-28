@@ -1,7 +1,7 @@
 {
   "name": "lumin-ai-agent",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.33",
   "description": "Early prototype — local-first voice AI agent with real-time 3D audio-reactive visualizer. Not a production-ready product.",
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "test": "node scripts/build-test-services.mjs && node --test server/assistant-name-sync.test.js server/avatar-popup.test.js server/client-lifecycle.test.js server/dictation-bar.test.js server/model-selector-cloud.test.js server/model-location.test.js server/mopup-wiring.test.js server/stt.test.js server/tab-switch.test.js server/threads.test.js server/voice-call.test.js"
+    "test": "node scripts/build-test-services.mjs && node --test server/assistant-name-sync.test.js server/avatar-popup.test.js server/client-lifecycle.test.js server/dictation-bar.test.js server/model-selector-cloud.test.js server/model-location.test.js server/mopup-wiring.test.js server/stt.test.js server/tab-switch.test.js server/threads.test.js server/voice-call.test.js server/context-notes.test.js"
   },
   "dependencies": {
     "@lit/context": "^1.1.5",

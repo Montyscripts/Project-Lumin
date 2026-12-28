@@ -48,7 +48,7 @@ from core.profile import (
 
 FAKE_MODELS = ["llama3.1:8b", "dolphin3", "llama3.2:3b"]
 
-FIXTURE_IDENTITY = """# IDENTITY.md — MONTY Personality & Directives
+FIXTURE_IDENTITY = """# IDENTITY.md — NOVA Personality & Directives
 
 ## CRITICAL FILE RANKING RULE (HIGHEST PRIORITY)
 

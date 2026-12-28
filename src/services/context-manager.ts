@@ -16,6 +16,26 @@ export interface LuminContextStore {
   lastUpdated: string;
 }
 
+export type ContextNoteKey = 'user' | 'identity' | 'memory' | 'rules';
+
+export const CONTEXT_NOTE_FILES: Record<ContextNoteKey, string> = {
+  user: 'USER.md',
+  identity: 'IDENTITY.md',
+  memory: 'MEMORY.md',
+  rules: 'RULES.md',
+};
+
+/** One file's outcome from POST /api/context/import. */
+export interface ContextImportResult {
+  filename: string;
+  status: 'imported' | 'skipped' | 'refused';
+  note?: string;
+  file?: string;
+  backup?: string | null;
+  warning?: string;
+  message: string;
+}
+
 export const DEFAULT_USER_CONTEXT = `# USER.md — User Profile & Preferences
 
 <!-- YOUR PROFILE — set it up once, here, in your own words.
@@ -226,6 +246,65 @@ export class ContextManager {
       this.syncStatus = 'error';
       this.notifyListeners();
       return { success: false };
+    }
+  }
+
+  /**
+   * Import note files through the server (Dec 27, 2026, v1.2.1):
+   * the server routes each file to its note (AGENTS.md lands in
+   * RULES), backs up whatever it replaces, refuses empty files, and
+   * runs the profile-parser name check on USER.md. Afterwards the
+   * local state is refreshed from disk so the editor shows exactly
+   * what was saved. Returns one result per file — the caller shows
+   * them all; an import is never a silent no-op.
+   */
+  public async importNoteFiles(
+    items: { filename: string; content: string; note?: ContextNoteKey }[]
+  ): Promise<ContextImportResult[]> {
+    const res = await fetch('/api/context/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success || !Array.isArray(data.results)) {
+      throw new Error(data?.error || 'The import did not go through. Try again.');
+    }
+    if (typeof data.syncedAt === 'string') this.lastSyncedAt = data.syncedAt;
+    await this.fetchServerContext();
+    return data.results as ContextImportResult[];
+  }
+
+  /**
+   * Download one note exactly as saved in lumin_context/ (the
+   * server reads it fresh from disk). Throws with the server's
+   * plain-language reason when there is nothing to export.
+   */
+  public async exportNote(key: ContextNoteKey): Promise<void> {
+    const res = await fetch(`/api/context/export?note=${encodeURIComponent(key)}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || `Could not export ${CONTEXT_NOTE_FILES[key]}. Try again.`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = CONTEXT_NOTE_FILES[key];
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  /** Download all four notes, one file each, in a fixed order. */
+  public async exportAllNotes(): Promise<void> {
+    const keys: ContextNoteKey[] = ['user', 'identity', 'memory', 'rules'];
+    for (const key of keys) {
+      await this.exportNote(key);
     }
   }
 

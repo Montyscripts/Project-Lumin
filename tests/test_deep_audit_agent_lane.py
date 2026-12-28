@@ -150,7 +150,7 @@ class TestUploadHijackClassifier(AgentLaneBase):
             f.write("alpha beta gamma")
         self.agent.upload_pipeline.process_file(path, original_name="data.txt")
         task = self.agent._classify_query_task(
-            "how many people live in tulsa?")
+            "how many people live in denver?")
         self.assertNotEqual(task, "document_analysis")
 
     def test_document_referencing_question_still_routes(self):
@@ -159,7 +159,7 @@ class TestUploadHijackClassifier(AgentLaneBase):
                 "how many pages does the uploaded document have?"))
         self.assertFalse(
             self.agent._query_references_uploaded_file(
-                "who is the mayor of tulsa?"))
+                "who is the mayor of denver?"))
 
 
 class TestTimeInPlace(AgentLaneBase):
@@ -479,8 +479,8 @@ class TestWeatherFamily(AgentLaneBase):
         return fake
 
     def test_word_orders_are_weather_queries(self):
-        for q in ("tulsa weather", "forecast for tulsa",
-                  "temperature in tulsa", "weather in tulsa"):
+        for q in ("denver weather", "forecast for denver",
+                  "temperature in denver", "weather in denver"):
             self.assertTrue(self.agent._is_weather_query(q), q)
 
     def test_lowercase_place_extracted(self):
@@ -494,7 +494,7 @@ class TestWeatherFamily(AgentLaneBase):
                           side_effect=self._tool(calls)), \
              patch.object(self.agent, "_check_internet_available",
                           return_value=True):
-            self.agent._handle_weather_query("weather in tulsa please")
+            self.agent._handle_weather_query("weather in denver please")
         geo_places = [a.get("place") for t, a in calls if t == "geocode_place"]
         self.assertTrue(geo_places)
         self.assertNotIn("please", geo_places[0])
@@ -506,10 +506,10 @@ class TestWeatherFamily(AgentLaneBase):
              patch.object(self.agent, "_check_internet_available",
                           return_value=True):
             ans = self.agent._handle_weather_query(
-                "weather in tulsa and dallas")
+                "weather in denver and dallas")
         geo_places = [a.get("place") for t, a in calls if t == "geocode_place"]
         self.assertEqual(len(geo_places), 2)
-        self.assertIn("Tulsa", ans)
+        self.assertIn("Denver", ans)
         self.assertIn("Dallas", ans)
 
     def test_followup_uses_last_place_with_disclosure(self):
@@ -524,7 +524,7 @@ class TestWeatherFamily(AgentLaneBase):
 
     def test_past_weather_honest(self):
         ans = self.agent._handle_weather_query(
-            "was it raining yesterday in tulsa?")
+            "was it raining yesterday in denver?")
         self.assertIn("past", ans.lower())
 
     def test_default_place_disclosed(self):
@@ -534,7 +534,7 @@ class TestWeatherFamily(AgentLaneBase):
              patch.object(self.agent, "_check_internet_available",
                           return_value=True), \
              patch.object(self.agent, "_default_weather_place",
-                          return_value="Tulsa"):
+                          return_value="Denver"):
             ans = self.agent._handle_weather_query("what's the weather?")
         self.assertIn("location in your profile", ans)
 
@@ -573,7 +573,7 @@ class TestSearchClassifiers(AgentLaneBase):
             "what is happening in ukraine right now?"))
 
     def test_bare_lookups_are_lookups(self):
-        self.assertTrue(self.agent._is_info_lookup("mayor of tulsa", "other"))
+        self.assertTrue(self.agent._is_info_lookup("mayor of denver", "other"))
         self.assertTrue(self.agent._is_info_lookup("define serendipity", "other"))
 
     def test_explain_veto_narrowed(self):
@@ -588,7 +588,7 @@ class TestSearchClassifiers(AgentLaneBase):
         f = self.agent._is_flight_search_intent
         self.assertFalse(f("flight attendant salary"))
         self.assertFalse(f("the flight of the bumblebee"))
-        self.assertTrue(f("cheap flights from tulsa to dallas"))
+        self.assertTrue(f("cheap flights from denver to dallas"))
         self.assertTrue(f("book a flight to denver"))
 
     def test_from_import_is_coding_but_from_phrase_is_not(self):
@@ -736,18 +736,18 @@ class TestFreshInstallName(AgentLaneBase):
         self.assertIn("never", clause)
         self.assertIn("don't know it yet", clause)
         with patch.object(self.agent, "_user_identity_facts",
-                          return_value=("Caleb", "Tulsa")):
+                          return_value=("Jordan", "Denver")):
             self.assertEqual(self.agent._personal_name_unknown_clause(), "")
 
     def test_runtime_context_carries_user_name(self):
         fake_agent = SimpleNamespace(
-            _user_identity_facts=lambda: ("Caleb", "Tulsa"),
+            _user_identity_facts=lambda: ("Jordan", "Denver"),
             profile_service=None)
         mgr = RuntimeContextManager(agent=fake_agent)
-        self.assertEqual(mgr.get_user_name(), "Caleb")
-        self.assertIn("User Name: Caleb", mgr.get_user_session_info())
+        self.assertEqual(mgr.get_user_name(), "Jordan")
+        self.assertIn("User Name: Jordan", mgr.get_user_session_info())
         ctx = mgr.build_context_dict()
-        self.assertEqual(ctx.get("user_name"), "Caleb")
+        self.assertEqual(ctx.get("user_name"), "Jordan")
 
     def test_runtime_context_no_name_stays_empty(self):
         fake_agent = SimpleNamespace(

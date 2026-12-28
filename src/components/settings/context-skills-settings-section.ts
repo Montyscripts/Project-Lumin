@@ -9,8 +9,41 @@
 
 import { html, TemplateResult } from 'lit';
 import { soundFX } from '../../sound-effects';
-import { contextManager } from '../../services/context-manager';
+import { contextManager, ContextImportResult, ContextNoteKey } from '../../services/context-manager';
 import { skillsManager, LuminSkill } from '../../services/skills-manager';
+
+const NOTE_KEY_BY_TAB: Record<string, ContextNoteKey> = {
+  USER: 'user',
+  IDENTITY: 'identity',
+  MEMORY: 'memory',
+  RULES: 'rules',
+};
+
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`"${file.name}" could not be read.`));
+    reader.readAsText(file);
+  });
+}
+
+/**
+ * Plain-language summary of an import batch, one line per file —
+ * every file is accounted for (imported / skipped / refused), and a
+ * USER.md name heads-up rides along verbatim. Shown in the panel so
+ * an import is never a silent no-op.
+ */
+function summarizeImportResults(results: ContextImportResult[]): string {
+  const lines = results.map(r => {
+    if (r.status === 'imported') {
+      const backupNote = r.backup ? ` (previous ${r.file} kept as ${r.backup})` : '';
+      return `✓ ${r.message}${backupNote}${r.warning ? `\n⚠ ${r.warning}` : ''}`;
+    }
+    return `${r.status === 'refused' ? '✕' : '•'} ${r.message}`;
+  });
+  return lines.join('\n');
+}
 
 export function renderContextSkillsSettingsSection(host: any): TemplateResult {
   const activeContextTab = host.activeContextSubTab || 'USER';
@@ -170,12 +203,130 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
           >
             Start this note over
           </button>
+          <input
+            type="file"
+            id="context-note-import-input"
+            accept=".md,.markdown,.txt"
+            style="display: none;"
+            @change=${async (e: Event) => {
+              const input = e.target as HTMLInputElement;
+              const file = input.files?.[0];
+              input.value = '';
+              if (!file) return;
+              try {
+                const content = await readFileAsText(file);
+                const results = await contextManager.importNoteFiles([
+                  { filename: file.name, content, note: NOTE_KEY_BY_TAB[activeContextTab] }
+                ]);
+                host.contextTransferNotice = summarizeImportResults(results);
+                soundFX.playSuccess();
+              } catch (err: any) {
+                host.contextTransferNotice = `✕ Import didn't go through: ${err?.message || 'something went wrong.'}`;
+              }
+              host.requestUpdate();
+            }}
+          />
+          <button
+            type="button"
+            class="config-btn"
+            id="btn-import-context-note"
+            title="Import a .md file into this note — replaces it, keeping a backup of the old one"
+            style="display: flex; align-items: center; gap: 5px;"
+            @click=${() => {
+              (host.shadowRoot?.getElementById('context-note-import-input') as HTMLInputElement)?.click();
+            }}
+          >
+            <span>📥</span> Import .md
+          </button>
+          <input
+            type="file"
+            id="context-notes-import-all-input"
+            accept=".md,.markdown,.txt"
+            multiple
+            style="display: none;"
+            @change=${async (e: Event) => {
+              const input = e.target as HTMLInputElement;
+              const files = Array.from(input.files || []);
+              input.value = '';
+              if (!files.length) return;
+              try {
+                const items = await Promise.all(
+                  files.map(async f => ({ filename: f.name, content: await readFileAsText(f) }))
+                );
+                const results = await contextManager.importNoteFiles(items);
+                host.contextTransferNotice = summarizeImportResults(results);
+                soundFX.playSuccess();
+              } catch (err: any) {
+                host.contextTransferNotice = `✕ Import didn't go through: ${err?.message || 'something went wrong.'}`;
+              }
+              host.requestUpdate();
+            }}
+          />
+          <button
+            type="button"
+            class="config-btn"
+            id="btn-import-all-context-notes"
+            title="Import several note files at once — each one goes to the note its filename names (AGENTS.md becomes RULES)"
+            style="display: flex; align-items: center; gap: 5px;"
+            @click=${() => {
+              (host.shadowRoot?.getElementById('context-notes-import-all-input') as HTMLInputElement)?.click();
+            }}
+          >
+            <span>📥</span> Import all…
+          </button>
+          <button
+            type="button"
+            class="config-btn"
+            id="btn-export-context-note"
+            title="Download this note as its .md file, exactly as saved"
+            style="display: flex; align-items: center; gap: 5px;"
+            @click=${async () => {
+              try {
+                await contextManager.exportNote(NOTE_KEY_BY_TAB[activeContextTab]);
+                host.contextTransferNotice = `✓ Exported ${activeContextTab}.md — check your downloads.`;
+                soundFX.playSuccess();
+              } catch (err: any) {
+                host.contextTransferNotice = `✕ Export didn't go through: ${err?.message || 'something went wrong.'}`;
+              }
+              host.requestUpdate();
+            }}
+          >
+            <span>📤</span> Export
+          </button>
+          <button
+            type="button"
+            class="config-btn"
+            id="btn-export-all-context-notes"
+            title="Download all four notes as .md files, exactly as saved"
+            style="display: flex; align-items: center; gap: 5px;"
+            @click=${async () => {
+              try {
+                await contextManager.exportAllNotes();
+                host.contextTransferNotice = '✓ Exported USER.md, IDENTITY.md, MEMORY.md and RULES.md — check your downloads.';
+                soundFX.playSuccess();
+              } catch (err: any) {
+                host.contextTransferNotice = `✕ Export didn't go through: ${err?.message || 'something went wrong.'}`;
+              }
+              host.requestUpdate();
+            }}
+          >
+            <span>📤</span> Export all
+          </button>
         </div>
       </div>
 
+      ${host.contextTransferNotice ? html`
+        <div
+          id="context-transfer-notice"
+          style="white-space: pre-line; font-size: 0.76rem; line-height: 1.5; padding: 8px 12px; margin-bottom: 10px; border-radius: 8px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.3); color: #e2e8f0;"
+        >${host.contextTransferNotice}</div>
+      ` : ''}
+
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
         <p class="setting-desc" style="margin: 0;">
-          These notes live as files in the <code>lumin_context/</code> folder, and Lumin reads them in every chat:
+          These notes live as files in the <code>lumin_context/</code> folder, and Lumin reads them in every chat.
+          Import brings .md files in (a file named AGENTS.md becomes RULES); Export sends the notes back out,
+          so they can travel to another AI and return updated.
         </p>
         <div style="display: flex; align-items: center; gap: 6px; font-size: 0.72rem; padding: 3px 10px; border-radius: 20px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(52, 211, 153, 0.3); color: #34d399; font-family: monospace;">
           <span style="width: 6px; height: 6px; border-radius: 50%; background: #10b981; box-shadow: 0 0 6px #10b981;"></span>

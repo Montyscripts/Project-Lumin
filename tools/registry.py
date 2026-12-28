@@ -831,6 +831,50 @@ NETWORK_TOOLS = frozenset({
     "github_view_pr_diff", "github_create_issue",
 })
 
+# ── No-search directive gate (v1.2.11, gate #8, FIX A1) ─────────
+# The per-turn sibling of the Offline gate. Offline Mode is a
+# standing user setting; this gate is a single TURN's explicit
+# instruction — "don't search this", "no web", "no looking it
+# up" — and gate #8 caught the chat lane's tool path executing
+# web_search + open_url on exactly such a turn ("don't search
+# this — are you my friend?") because only the research
+# PIPELINE honored the words while the tool layer never heard
+# them. An explicit instruction binds every path that can
+# search, so the search-backed tools are refused HERE, at the
+# same central choke point, whenever the agent's per-turn
+# checker says the current turn carries the directive. The
+# refusal is the honest note the user is owed: it says the
+# tool was NOT run because they asked for no search.
+#
+# v1.2.12 (gate #9, FIX A1): ONE definition of "no fetching".
+# Gate #9 proved the v1.2.11 perimeter leaked around the two
+# points it gated: the registry gate covered only the 8-name
+# SEARCH_TOOLS subset while Offline Mode binds the full
+# NETWORK_TOOLS set at the same choke point — so browser
+# interaction and the GitHub tools executed under an active
+# directive, the generic pass-throughs (connector_call,
+# mcp_call_tool) reached any connector or remote MCP tool,
+# and the connector door had no no-search check at all (the
+# gate recorded a LIVE weather fetch under a directive). The
+# rule is now identical to Offline's, at the same enforcement
+# points: the registry gate binds NETWORK_TOOLS, the
+# connector door and connector_call check the directive
+# beside their Offline checks, and MCPClientManager's
+# call_remote_tool checks it beside its transport-aware
+# Offline gate. SEARCH_TOOLS is kept only as the historical
+# record of the v1.2.11 subset; nothing gates on it anymore.
+NO_SEARCH_MESSAGE = (
+    "You asked me not to search, so I didn't — that tool was "
+    "not run and nothing was looked up."
+)
+
+SEARCH_TOOLS = frozenset({
+    "web_search", "open_url",
+    "search_youtube", "play_first_youtube_video", "youtube_search_and_play",
+    "browser_navigate", "browser_read_page",
+    "fetch_reddit",
+})
+
 # Connectors that run entirely on this machine. Every other connector
 # talks to a network service and is refused at the connector door
 # while Offline Mode is on.
@@ -981,6 +1025,12 @@ class ToolRegistry:
             # The MCP manager's own offline gate reads the same truth
             # as this registry's central gate (re-audit C9).
             self.mcp_client.offline_checker = self._offline_mode_on
+            # And its no-search gate reads this registry's per-turn
+            # checker (v1.2.12, gate #9, FIX A1): mcp_call_tool is
+            # the second generic pass-through, and its calls must
+            # honor the directive for network targets exactly as
+            # they honor Offline Mode.
+            self.mcp_client.no_search_checker = self._no_search_on
         except Exception as e:
             logger.warning(f"Failed to load MCPClientManager: {e}")
             self.mcp_client = None
@@ -1216,6 +1266,50 @@ class ToolRegistry:
             next_action="Turn Offline Mode off to let me use the internet for this.",
         )
 
+    # ── No-search directive gate (v1.2.11, gate #8, FIX A1) ──
+    def _no_search_on(self) -> bool:
+        """True when the CURRENT TURN carries the user's
+        explicit no-search instruction. The agent injects its
+        per-turn checker (no_search_checker) — the flag is
+        recomputed at the start of every turn, so the
+        directive binds exactly one turn and never leaks into
+        the turns around it. A standalone registry (no agent
+        wiring) is never gated: there is no turn to bind."""
+        checker = getattr(self, "no_search_checker", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return False
+
+    def _no_search_refusal(self, tool_name: str) -> ToolResult:
+        """The one no-search refusal for the tool layer: a
+        plain disclosure that the user asked for no search
+        this turn, so the search tool was NOT run."""
+        self._audit(
+            f"NO-SEARCH DIRECTIVE REFUSAL: {tool_name}",
+            "The user explicitly asked for no search this "
+            "turn; the search tool was not executed.",
+            approved=False,
+            result=NO_SEARCH_MESSAGE,
+            high_risk=True,
+        )
+        return ToolResult(
+            status="needs_user",
+            tool=tool_name,
+            planned=f"Execute tool '{tool_name}'",
+            attempted=f"Refused '{tool_name}' because the user "
+                      f"asked for no search this turn",
+            failed=NO_SEARCH_MESSAGE,
+            error=NO_SEARCH_MESSAGE,
+            remaining_work="Answer from what is already known, "
+                           "or ask the user to lift the no-search "
+                           "instruction.",
+            next_action="Answer without searching, as the user "
+                        "asked.",
+        )
+
     def _connector_offline_blocked(self, connector_name: str) -> bool:
         """True when a connector call must be refused offline: the
         connector is a network service and Offline Mode is on. Local
@@ -1225,6 +1319,72 @@ class ToolRegistry:
         if connector_name.strip().lower() in LOCAL_CONNECTORS:
             return False
         return self._offline_mode_on()
+
+    # The generic pass-through tools (v1.2.12, gate #9, FIX
+    # A1): connector_call and mcp_call_tool can reach ANY
+    # connector or remote MCP server, so no name set can see
+    # their targets. Under the no-search directive they are
+    # gated HERE, before dispatch, by the target their own
+    # arguments name: a network target is refused, a local
+    # target (sqlite / notes connector, stdio / sqlite MCP
+    # server) stays open, and a target that cannot be
+    # determined from the call is treated as network — the
+    # directive is an explicit instruction, and guessing
+    # "local" for an unknown target is exactly how gate
+    # #9's registry sweep walked both pass-throughs past
+    # the v1.2.11 gate (their methods were never reached).
+    # The methods re-check their resolved targets at their
+    # own doors too (connector_call, call_remote_tool).
+    _PASSTHROUGH_TOOLS = frozenset({"connector_call", "mcp_call_tool"})
+
+    def _pass_through_no_search_blocked(self, tool_name, args,
+                                        kwargs) -> bool:
+        """True when a pass-through call must be refused under
+        the current turn's no-search directive (see
+        _PASSTHROUGH_TOOLS)."""
+        if not self._no_search_on():
+            return False
+        args = args or ()
+        kwargs = kwargs or {}
+        if tool_name == "connector_call":
+            target = None
+            if args and isinstance(args[0], str):
+                target = args[0]
+            elif isinstance(kwargs.get("connector_name"), str):
+                target = kwargs["connector_name"]
+            if target and \
+                    target.strip().lower() in LOCAL_CONNECTORS:
+                return False
+            return True
+        if tool_name == "mcp_call_tool":
+            server = None
+            if args and isinstance(args[0], str):
+                server = args[0]
+            elif isinstance(kwargs.get("server_name"), str):
+                server = kwargs["server_name"]
+            mgr = getattr(self, "mcp_client", None)
+            if server and mgr is not None:
+                try:
+                    return bool(mgr.is_network_target(server))
+                except Exception:
+                    return True
+            return True
+        return False
+
+    def _connector_no_search_blocked(self, connector_name: str) -> bool:
+        """True when a connector call must be refused under the
+        current turn's no-search directive (v1.2.12, gate #9,
+        FIX A1): the exact mirror of _connector_offline_blocked
+        — a network connector is refused, local connectors
+        (sqlite, notes) are never blocked. Through v1.2.11 the
+        connector door checked Offline and Practice but never
+        the directive, so a live weather fetch executed on a
+        turn whose user had explicitly said not to search."""
+        if not connector_name:
+            return False
+        if connector_name.strip().lower() in LOCAL_CONNECTORS:
+            return False
+        return self._no_search_on()
 
     def _connector_practice_blocked(self, tool_part: str) -> bool:
         """True when a connector tool mutates state and Practice mode
@@ -1274,6 +1434,35 @@ class ToolRegistry:
         if tool_name in NETWORK_TOOLS and self._offline_mode_on():
             print(f">>> [TOOL BLOCKED]: {tool_name} (Offline Mode is on)", flush=True)
             return self._offline_refusal(tool_name)
+
+        # No-search directive gate (v1.2.11, gate #8, FIX A1;
+        # widened v1.2.12, gate #9, FIX A1): the user's
+        # explicit per-turn instruction ("don't search
+        # this") binds the tool layer exactly as it binds
+        # the research pipeline — and binds EXACTLY what
+        # Offline Mode binds: the full NETWORK_TOOLS set at
+        # this same choke point, not the 8-name search
+        # subset v1.2.11 used (gate #9 executed browser
+        # interaction and GitHub tools under a directive).
+        # A network tool is refused here — before any
+        # lookup or execution, whichever lane asked (direct
+        # commands, the ReAct loop, web automation,
+        # background work).
+        if tool_name in NETWORK_TOOLS and self._no_search_on():
+            print(f">>> [TOOL BLOCKED]: {tool_name} (user asked for no search this turn)", flush=True)
+            return self._no_search_refusal(tool_name)
+
+        # No-search directive gate for the generic
+        # pass-throughs (v1.2.12, gate #9, FIX A1): their
+        # targets ride in their arguments, not their names
+        # (see _PASSTHROUGH_TOOLS). Refused here, before
+        # dispatch, when the named target is a network
+        # target or cannot be determined.
+        if tool_name in self._PASSTHROUGH_TOOLS and \
+                self._pass_through_no_search_blocked(
+                    tool_name, args, kwargs):
+            print(f">>> [TOOL BLOCKED]: {tool_name} (user asked for no search this turn)", flush=True)
+            return self._no_search_refusal(tool_name)
 
         if tool_name not in self.tools:
             # Connector tools: <connector>_<tool>, or a plain tool name that
@@ -2929,6 +3118,30 @@ class ToolRegistry:
             return matches[0].get("connector"), matches[0].get("name")
         return None, None
 
+    def _derive_connector_by_prefix(self, tool_name):
+        """The registered connector whose name prefixes
+        tool_name ("weather" for "weather_get_current_weather"),
+        or None. call_qualified resolves by exactly this prefix
+        rule over ALL registered connectors, while
+        _resolve_connector_call reads the ENABLED connectors'
+        tool list — the two can disagree, so the door derives
+        the prefix candidate as a second, independent
+        resolution and gates it too (v1.2.12, FIX A1)."""
+        connectors = getattr(self, "connectors", None)
+        if not connectors:
+            return None
+        try:
+            entries = connectors.list_connectors()
+        except Exception:
+            return None
+        best = None
+        for e in entries:
+            name = e.get("name") or ""
+            if name and tool_name.startswith(name + "_"):
+                if best is None or len(name) > len(best):
+                    best = name
+        return best
+
     def _try_connector_tool(self, tool_name, args, kwargs):
         """Routes <connector>_<tool> (or a unique plain tool name) to the
         connector registry. Returns a ToolResult, or None when no connector
@@ -2938,14 +3151,29 @@ class ToolRegistry:
             return None
         # Central gates at the connector door (Dec 27, 2026 re-audit
         # C9 + S-N1): connector names never match the execute_tool
-        # name sets, so both gates re-check here, after resolution
+        # name sets, so the gates re-check here, after resolution
         # and before the call. Offline refuses network connectors;
-        # Practice mode refuses state-changing connector tools.
+        # Practice mode refuses state-changing connector tools;
+        # the per-turn no-search directive refuses network
+        # connectors exactly as Offline does (v1.2.12, gate #9,
+        # FIX A1 — this door had no directive check at all, and
+        # a live weather fetch went through it).
         conn_name, tool_part = self._resolve_connector_call(tool_name)
+        if conn_name is None:
+            # The prefix candidate call_qualified would use
+            # (see _derive_connector_by_prefix): gate it by
+            # the same rules before any call is attempted, so
+            # no resolution path reaches a connector ungated.
+            conn_name = self._derive_connector_by_prefix(tool_name)
+            if conn_name is not None:
+                tool_part = tool_name[len(conn_name) + 1:]
         if conn_name is not None:
             if self._connector_offline_blocked(conn_name):
                 print(f">>> [TOOL BLOCKED]: {tool_name} (Offline Mode is on)", flush=True)
                 return self._offline_refusal(tool_name)
+            if self._connector_no_search_blocked(conn_name):
+                print(f">>> [TOOL BLOCKED]: {tool_name} (user asked for no search this turn)", flush=True)
+                return self._no_search_refusal(tool_name)
             if self._connector_practice_blocked(tool_part):
                 print(f">>> [TOOL BLOCKED]: {tool_name} (Practice mode is on)", flush=True)
                 return self._practice_refusal(tool_name)
@@ -3001,10 +3229,20 @@ class ToolRegistry:
         connectors = getattr(self, "connectors", None)
         if not connectors:
             return "Connector registry is not available."
-        # Same central gates as the connector door (C9 + S-N1).
+        # Same central gates as the connector door (C9 + S-N1),
+        # plus the no-search directive (v1.2.12, gate #9, FIX
+        # A1): connector_call is a generic pass-through — under
+        # a directive it honors the instruction for its target
+        # exactly as the door does. The target here is always
+        # determinable (the caller names the connector), and a
+        # network connector is refused; local connectors stay
+        # open, mirroring Offline.
         if self._connector_offline_blocked(connector_name):
             print(f">>> [TOOL BLOCKED]: {connector_name}_{tool_name} (Offline Mode is on)", flush=True)
             return OFFLINE_MODE_MESSAGE
+        if self._connector_no_search_blocked(connector_name):
+            print(f">>> [TOOL BLOCKED]: {connector_name}_{tool_name} (user asked for no search this turn)", flush=True)
+            return NO_SEARCH_MESSAGE
         if self._connector_practice_blocked(tool_name):
             print(f">>> [TOOL BLOCKED]: {connector_name}_{tool_name} (Practice mode is on)", flush=True)
             return PRACTICE_MODE_MESSAGE

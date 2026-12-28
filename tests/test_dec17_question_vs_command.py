@@ -62,7 +62,7 @@ from core.router import IntentRouter, IntentType
 
 FAKE_MODELS = ["llama3.1:8b", "dolphin3", "llama3.2:3b"]
 
-FIXTURE_IDENTITY = """# IDENTITY.md — MONTY Personality & Directives
+FIXTURE_IDENTITY = """# IDENTITY.md — NOVA Personality & Directives
 
 ## HARD OUTPUT CONTRACTS (NEVER VIOLATE)
 

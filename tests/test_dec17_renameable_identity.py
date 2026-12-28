@@ -55,7 +55,7 @@ FILE_WHO_DEFAULT = (
     "partner that runs on your machine via Ollama, with tools for code, "
     "documents, browser automation, and desktop control."
 )
-FILE_WHO_MONTY = FILE_WHO_DEFAULT.replace("I am LUMIN,", "I am Max,", 1)
+FILE_WHO_NOVA = FILE_WHO_DEFAULT.replace("I am LUMIN,", "I am Max,", 1)
 GREETING_PREFIX_DEFAULT = (
     "Hello! I am LUMIN, your local AI desktop assistant. "
     "How can I assist you today? ("
@@ -134,7 +134,7 @@ class TestCannedAnswers(_AgentCase):
         # question-vs-command round).
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
-            FILE_WHO_MONTY)
+            FILE_WHO_NOVA)
         greeting = self.agent._handle_general_action_fallback("hello")
         self.assertTrue(
             greeting.startswith(
@@ -213,7 +213,7 @@ class TestChatRenameCommand(_AgentCase):
         self.assertEqual(self._disk_config().get("assistant_name"), "Max")
         self.assertEqual(
             self.agent._execute_single_intent("who are you"),
-            FILE_WHO_MONTY)
+            FILE_WHO_NOVA)
 
 
 class TestPrompts(unittest.TestCase):

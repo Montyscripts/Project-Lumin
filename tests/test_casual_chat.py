@@ -565,7 +565,7 @@ class TestCasualChatCodeLeak(unittest.TestCase):
         for text in (
             self.CATS_FACT,
             "User likes coffee in the morning.",
-            "User works nights at the dispensary.",
+            "User works nights at the coffee shop.",
         ):
             with self.subTest(text=text):
                 self.assertFalse(is_code_like(text), text)
@@ -946,19 +946,37 @@ class TestCasualChatPromptEcho(unittest.TestCase):
         self.assertIsNotNone(call, "no LLM call was made")
         return call.kwargs
 
+    def _assert_casual_prompt_with_persona(self, kwargs):
+        # Dec 27, 2026 (v1.2.2 persona-parity round): this pair of
+        # tests used to pin the casual system instruction as
+        # EXACTLY CASUAL_SYSTEM_PROMPT. That was the bug the
+        # owner's live test exposed: the casual lane carried no
+        # persona and no context at all, so persona questions
+        # ("are you my friend", "did you have a good day")
+        # collapsed into stock boilerplate. The casual paragraph
+        # itself is unchanged and still present IN FULL — the pin
+        # now asserts the new contract: the persona block built
+        # from the active IDENTITY.md LEADS, and the casual
+        # paragraph follows verbatim, last.
+        self.assertEqual(kwargs["model"], "llama3.1:8b")
+        system = kwargs.get("system_instruction", "")
+        self.assertTrue(system.endswith(CASUAL_SYSTEM_PROMPT))
+        self.assertTrue(system.startswith(
+            "You are the person described in these identity notes"))
+        # Persona content from the active IDENTITY.md is in it.
+        self.assertIn("IDENTITY", system)
+
     def test_hey_uses_casual_prompt_and_8b(self):
         agent = self._make_agent()
         self._run(agent, "hey")
         kwargs = self._last_call(agent)
-        self.assertEqual(kwargs["model"], "llama3.1:8b")
-        self.assertEqual(kwargs.get("system_instruction", ""), CASUAL_SYSTEM_PROMPT)
+        self._assert_casual_prompt_with_persona(kwargs)
 
     def test_fact_question_uses_casual_prompt_and_8b(self):
         agent = self._make_agent()
         self._run(agent, "tell me a fact about dogs")
         kwargs = self._last_call(agent)
-        self.assertEqual(kwargs["model"], "llama3.1:8b")
-        self.assertEqual(kwargs.get("system_instruction", ""), CASUAL_SYSTEM_PROMPT)
+        self._assert_casual_prompt_with_persona(kwargs)
 
     def test_deep_turn_does_not_use_casual_prompt(self):
         agent = self._make_agent()

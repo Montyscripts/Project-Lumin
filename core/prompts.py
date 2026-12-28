@@ -511,6 +511,7 @@ def assemble_effective_system_prompt(
     deep_conversation: bool = False,
     casual: bool = False,
     assistant_name: Optional[str] = None,
+    casual_persona_context: Optional[str] = None,
 ) -> str:
     """
     Constructs the full system prompt by combining:
@@ -537,6 +538,24 @@ def assemble_effective_system_prompt(
         the custom prompt's "You are <name>" identity assertion. With
         the default name (or None) the output is byte-identical to the
         pre-rename assembly.
+    11. casual_persona_context (Dec 27, 2026, v1.2.2 persona-parity
+        round): the persona + user-context block the agent builds
+        from the lumin_context files (IDENTITY.md, the USER.md
+        profile facts, a bounded MEMORY.md excerpt). The Dec 27 live
+        test exposed the hole: casual turns received ONLY the short
+        casual paragraph — no persona, no context — so questions
+        about the assistant itself ("are you my friend", "did you
+        have a good day") collapsed into stock assistant boilerplate
+        ("I'm not a friend in the classical sense… I'm a tool
+        designed to…", "I don't have personal experiences…") and the
+        model even claimed it knew nothing about the user's life
+        with MEMORY.md loaded. When the block is supplied it goes
+        FIRST — the position of authority — ahead of the casual
+        paragraph, so the persona governs the turn and the paragraph
+        reads as instructions to that persona. When it is None or
+        empty, the casual output is byte-identical to the pre-v1.2.2
+        assembly (the Dec 16 short-prompt design is untouched: still
+        no labeled rule blocks, nothing to echo).
     """
     if casual:
         # Casual/chat turns get ONLY the short casual prompt. The full
@@ -548,7 +567,11 @@ def assemble_effective_system_prompt(
         # new". A short plain paragraph is all a casual turn needs —
         # there is nothing to echo, and the honesty guidance is scoped
         # to facts only, so a greeting never gets an "I don't know".
-        return casual_system_prompt(assistant_name)
+        base = casual_system_prompt(assistant_name)
+        persona_block = (casual_persona_context or "").strip()
+        if persona_block:
+            return f"{persona_block}\n\n{base}"
+        return base
 
     user_prompt = (user_system_prompt or "").strip()
     _name = sanitize_assistant_name(assistant_name)

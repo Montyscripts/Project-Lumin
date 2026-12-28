@@ -190,7 +190,7 @@ cd Project-Lumin
 installer\build_installer.bat
 ```
 
-`build_installer.bat` verifies every payload source in `installer/lumin.iss` exists, rebuilds the web page into `dist/` with npm if it is missing (the prebuilt `dist/` is committed, so this is normally a no-op), then compiles with Inno Setup 6 (install it from [jrsoftware.org](https://jrsoftware.org/isdl.php) if the script says it is missing). The result is `dist_installer\LUMIN_Setup_v1.2.0.exe`.
+`build_installer.bat` verifies every payload source in `installer/lumin.iss` exists, rebuilds the web page into `dist/` with npm if it is missing (the prebuilt `dist/` is committed, so this is normally a no-op), then compiles with Inno Setup 6 (install it from [jrsoftware.org](https://jrsoftware.org/isdl.php) if the script says it is missing). The result is `dist_installer\LUMIN_Setup_v1.2.33.exe`.
 
 > **Windows SmartScreen note**: the installer isn't code-signed yet, so Windows may show a "Windows protected your PC" prompt when you run it. Click **More info**, then **Run anyway** to continue — that's expected for now.
 

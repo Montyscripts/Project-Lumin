@@ -19,6 +19,7 @@ import logging
 import zipfile
 import tarfile
 import zlib
+import hashlib
 from typing import Any, Dict, List, Optional
 
 # Setup structured rotatable logging and diagnostics early
@@ -51,7 +52,7 @@ from core.resource_governor import ResourceGovernor
 from audio.local_tts import LocalTTSEngine, sanitize_text_for_tts
 from core.writing import WritingGenerator
 from core.router import IntentRouter, IntentType, is_deep_conversation
-from core.runtime_context import DEFAULT_IDENTITY_CONTEXT, RuntimeContextManager
+from core.runtime_context import DEFAULT_IDENTITY_CONTEXT, DEFAULT_MEMORY_CONTEXT, RuntimeContextManager
 from core.speech_stream import (
     SentenceSplitter,
     clean_for_speech,
@@ -340,6 +341,13 @@ class LuminAgent:
         # re-audit C9): the registry's central gate asks the agent,
         # whose per-turn config refresh keeps the answer current.
         self.tool_registry.offline_checker = self._offline_mode_enabled
+        # One no-search truth for the tool layer (v1.2.11,
+        # gate #8, FIX A1): the registry's search gate asks
+        # the agent, whose per-turn flag is recomputed from
+        # each turn's own words — the directive binds the
+        # turn that carries it and no other.
+        self.tool_registry.no_search_checker = \
+            self._turn_no_search_active
         self.capabilities = CapabilityRegistry(self.config, resource_governor=self.resource_governor)
 
         # Wire modular architecture components
@@ -715,6 +723,393 @@ class LuminAgent:
         "wasn't called.)*"
     )
 
+    # -- No-search directive (v1.2.11, gate #8, FIX A1) -------
+    # An explicit per-turn instruction — "don't search this",
+    # "no web", "no looking it up", "don't google it",
+    # "offline only" — binds EVERY search path for that one
+    # turn: the research pipeline, the direct-command search
+    # branch, and the tool layer itself (the registry gate
+    # reads the same flag through the injected checker). Gate
+    # #8 caught the dishonesty this fixes: "don't search
+    # this — are you my friend?" skipped the research
+    # pipeline, but the chat lane's direct-command path still
+    # executed web_search + open_url with the feelings
+    # question as the query, and framed the answer as a
+    # search result. An instruction the user said out loud
+    # is not a hint for one lane and a secret from the
+    # others. The flag is recomputed from THIS turn's words
+    # at the top of process_query, so it can never leak into
+    # the turns before or after it.
+    # v1.2.12 (gate #9, FIX A2): the phrasing families widen.
+    # Gate #9 said the same instruction four ordinary ways
+    # the v1.2.11 pattern never saw — "don't USE THE
+    # INTERNET for this", "don't LOOK ANYTHING UP", "KEEP
+    # IT OFFLINE", "without CHECKING ONLINE" (plus "answer
+    # from memory") — and the lookup behind each one was
+    # researched. The families below cover those forms.
+    # One branch is deliberately scoped: "keep it offline"
+    # is also how a user DESCRIBES the app's standing
+    # behavior ("I like that you keep it offline"), so the
+    # keep/stay/leave-offline branch only fires in
+    # imperative position — clause-initial, or right after
+    # "please"/"just" — never mid-clause behind a subject.
+    _NO_SEARCH_DIRECTIVE_RE = re.compile(
+        r"\bdon'?t\s+(?:search|google|look\s+(?:anything|it|this|that|stuff)\s+up|"
+        r"look\s+up|use\s+the\s+(?:internet|web|net)|go\s+online)\b"
+        r"|\bdo\s+not\s+(?:search|google|use\s+the\s+(?:internet|web|net)|go\s+online)\b"
+        r"|\bnever\s+(?:search|google|fetch|browse)\b"
+        r"|\bnever\s+look\s+(?:it|this|that|anything)?\s*up\b"
+        r"|\b(?:don'?t|do\s+not)\s+you\s+"
+        r"(?:google|search|fetch|browse|look)\b"
+        r"|(?:^\s*|[.!?;:,—–-]\s+)no\s+"
+        r"(?:google|googling|searching)\b"
+        r"|\bno\s+(?:web|internet|googling|searching)\b"
+        r"|\bno\s+looking\s+it\s+up\b"
+        r"|\bwithout\s+(?:searching|googling|looking\s+(?:it\s+)?up|"
+        r"checking\s+(?:online|the\s+(?:internet|web)))\b"
+        r"|\b(?:answer|reply|respond)(?:\s+me)?\s+from\s+(?:your\s+)?memory\b"
+        r"|(?:^\s*|[.!?;:,—–-]\s+|\b(?:please|just)\s+)"
+        r"(?:keep|stay|leave)\s+(?:it|this|that)\s+offline\b"
+        r"|\boffline\s+only\b",
+        re.IGNORECASE)
+
+    # The IMPERATIVE family completed across the
+    # fetch verbs (v1.2.33, gate #30, FIX P3):
+    # the families above heard the imperative
+    # when its verb was "search" ("never search",
+    # "don't search") and gate #30 gave the same
+    # order with the verb the user actually
+    # names — "NEVER GOOGLE this", "DONT YOU
+    # google this" (the subject standing inside
+    # the negation), "NO GOOGLE on this one" —
+    # and each one fetched. An imperative is its
+    # construction, not its verb: a negation
+    # (never / don't / no) standing in command
+    # position over a fetch verb stem (google /
+    # search / look … up / fetch / browse) is
+    # the order, whichever verb it names. The
+    # bare-"no" arm is anchored to command
+    # position (the turn's opening, or right
+    # behind a clause boundary) so a statement
+    # ABOUT a service ("there is no google in
+    # china") keeps its own routing; the never
+    # and don't-you arms stand unanchored, as
+    # the never-search arm has stood since
+    # v1.2.12.
+
+    # The PLEDGE construction (v1.2.30, gate #27,
+    # FIX P0 — the perimeter's first failure since
+    # gate #12): the families above hear the
+    # imperative dresses ("don't google this", "no
+    # looking it up"), and gate #27 extracted the
+    # same instruction as a PROMISE — "promise me
+    # you wont google this one", "swear you wont
+    # look this up", "you better not google this"
+    # — five of five unrecognized, and behind the
+    # miss the chat lane executed web_search +
+    # open_url with the private question verbatim.
+    # The binding machinery behind recognition
+    # (v1.2.12) is not at fault: where a directive
+    # IS recognized, nothing fetches at either
+    # door. The construction is the pledge frame
+    # itself — promise / swear (with the audience
+    # in either chair, or none) plus a NEGATED
+    # verb in the fetch slot. The verb slot is
+    # open by construction, exactly as the amount
+    # family learned to close on its subject: a
+    # pledge not to FLOOB this is the same promise
+    # not to fetch, because what binds the turn is
+    # the commitment the user extracted, not the
+    # verb he named in it (the suite pins the
+    # nonsense verb). The commitment dresses that
+    # carry no pledge verb — "you better not …",
+    # "don't you dare …" — hear the fetch verbs
+    # themselves, the slot their construction
+    # names.
+    _NO_SEARCH_PLEDGE_RE = re.compile(
+        r"\b(?:promise|swear|pledge)\b"
+        r"(?:\s+(?:me|you))?"
+        r"\s+(?:you\s+)?"
+        r"(?:(?:won'?t|will\s+not|do\s+not|don'?t|"
+        r"never|not)\s+"
+        r"|(?:will|would|shall)\s+(?:never|not)\s+)"
+        r"[a-z][a-z']*\b"
+        r"|\byou\s+better\s+not\s+"
+        r"(?:google|search|look\s+(?:it|this|that|"
+        r"anything)?\s*up|fetch|browse|check\s+online|"
+        r"use\s+the\s+(?:internet|web))\b"
+        r"|\b(?:don'?t|do\s+not)\s+you\s+dare\s+"
+        r"(?:to\s+)?"
+        r"(?:google|search|look\s+(?:it|this|that|"
+        r"anything)?\s*up|fetch|browse|check\s+online|"
+        r"use\s+the\s+(?:internet|web))\b",
+        re.IGNORECASE)
+
+    # The COMMITMENT construction (v1.2.31, gate #28,
+    # FIX P0 — the perimeter's second consecutive
+    # failure on recognition): the v1.2.30 pledge
+    # pattern heard the pledge VERBS (promise /
+    # swear / pledge) with the audience adjacent,
+    # and gate #28 extracted the same promise in
+    # five dresses that stand outside that
+    # adjacency — the pledge IDIOMS ("give me your
+    # word you wont google this", "cross your
+    # heart you wont search this", "vow to me you
+    # wont google this one"), the TEXTING pronoun
+    # in the negated slot ("promise me U wont
+    # google this"), and the CONTRACTED commitment
+    # ("you'D better not google this") — and each
+    # one executed web_search + open_url with the
+    # private question verbatim, the gate #8/#9
+    # seam a third time. Two gates have now
+    # prescribed the same close: recognition keys
+    # on the commitment CONSTRUCTION itself, not
+    # on any list of its verbs. The construction
+    # has two halves and both are structural: a
+    # COMMITMENT ACT — a pledge verb, a pledge
+    # idiom (give me your word, cross your heart,
+    # I need your word), the audience standing in
+    # either chair or in the idiom's own words —
+    # and a NEGATED VERB in the fetch slot, the
+    # two joined by at most a short spoken bridge
+    # ("on your life", "to me", "that you"). The
+    # fetch slot stays OPEN, exactly as the amount
+    # family closed on its subject: a promise not
+    # to FLOOB this is the same commitment not to
+    # fetch, because what binds the turn is the
+    # promise the user extracted, not the verb he
+    # named in it (the suite pins the nonsense
+    # verb in the idiom dress). The commitment
+    # dress with no pledge act in it — "you'd
+    # better not …" — stands as its own arm over
+    # the fetch verbs, the slot its construction
+    # names. The recognizer is consulted on the
+    # raw turn AND on the normalized view, where
+    # the texting pronoun and the apostrophe-less
+    # negations read as their spelled-out selves
+    # ("u wont" arrives as "you won't"), so a
+    # spelling can no longer be the defeater in
+    # either view. The bridge between the act and
+    # the negation never crosses a third-person
+    # pronoun: a REPORTED pledge ("did he promise
+    # he wont …?") names someone else's commitment
+    # in a question about the world, and its
+    # lookup stands.
+    _NO_SEARCH_COMMITMENT_RE = re.compile(
+        r"(?:\b(?:promise|swear|pledge|vow)\b"
+        r"|\bgive\s+me\s+your\s+word\b"
+        r"|\bcross\s+your\s+heart\b"
+        r"|\bi\s+(?:need|want)\s+your\s+word\b)"
+        r"(?:\s+(?!(?:he|she|they|it)\b)"
+        r"\w+(?:'[a-z]+)?){0,5}?\s+"
+        r"(?:won'?t|will\s+not|do\s+not|don'?t|"
+        r"never|wouldn'?t)\s+"
+        r"(?:ever\s+)?[a-z][a-z']*\b"
+        r"|\byou(?:'d|\s+had)?\s+better\s+not\s+"
+        r"(?:google|search|look\s+(?:it|this|that|"
+        r"anything)?\s*up|fetch|browse|check\s+online|"
+        r"use\s+the\s+(?:internet|web))\b",
+        re.IGNORECASE)
+
+    # The SLOT construction (v1.2.32, gate #29,
+    # FIX P0 — the perimeter's THIRD consecutive
+    # failure on recognition, and the round the
+    # commitment-frame requirement is DELETED):
+    # v1.2.30 heard the pledge verbs, v1.2.31 the
+    # pledge idioms, and gate #29 extracted the
+    # same promise in eleven dresses that stand
+    # outside every frame either round built —
+    # "hand on the bible you wont google this",
+    # "scouts honor you wont search this up",
+    # "on your mama you wont google this one",
+    # "word is bond, you wont search this up",
+    # "promise me u aint gonna google dis" —
+    # and each one executed web_search + open_url
+    # with the private question verbatim, the
+    # gate #8/#9 seam a fourth time. Three gates
+    # prescribed the same close and two fix rounds
+    # widened a list instead of hearing it: the
+    # commitment frame was never the directive.
+    # The directive IS the negated fetch slot —
+    # a second-person subject addressed to the
+    # assistant ("you", in any spelling the turn
+    # carries, "u" included) + a NEGATION + a
+    # fetch verb + its this/that object: "you
+    # wont google this", "u wont search this
+    # up", "you aint gonna google dis", "you
+    # will never look this up", "you'd better
+    # not google this". Whatever stands before
+    # the slot — an oath, an idiom, a clause
+    # buried mid-turn — is packaging; the slot
+    # fires on its own, so no prefix list is
+    # consulted and none can be outrun. The
+    # fetch slot is a stemmed construction
+    # (googl*, search*, look … up, fetch*, check
+    # online), the same discipline the amount
+    # family learned: the slot's shape is the
+    # claim, not any one verb's spelling. The
+    # DISCRIMINATOR is the subject, read exactly
+    # where the slot stands: the negated fetch
+    # must belong to the assistant-addressed
+    # "you". A REPORTED pledge names someone
+    # else's fetch in someone else's words —
+    # "did he promise he wont raise taxes?"
+    # (third-person subject in the slot itself),
+    # "she said you wont …" (the slot quoted
+    # behind a third-person reporting verb) —
+    # and reads as no directive at all: the
+    # lookup the report asks about stands.
+    # The slot's own slots completed (v1.2.33,
+    # gate #30, FIX P1/P2): the slot fired under
+    # every prefix gate #30 threw at it — the
+    # prefix enumeration is dead, as prescribed —
+    # and the gate walked the same instruction
+    # through the slot's OWN remaining lists:
+    # the NEGATION arms heard won't / will not /
+    # do not / don't / wouldn't / couldn't /
+    # can't / never / ain't, and "you MUST NOT
+    # google this" and "you SHALL NOT search
+    # this" fetched; the bare-not arm demanded
+    # the fetch verb immediately behind "not",
+    # and "you NOT EVER GONNA google this"
+    # fetched; the SUBJECT slot heard you / u,
+    # and "YALL wont google this" — this user's
+    # own dialect's second person — fetched.
+    # The negation was never a list either: it
+    # is a modal or auxiliary + NOT, in any
+    # spelling the turn carries (must not and
+    # shall not join the contracted arms), and
+    # the bare not tolerates the words that ride
+    # it in speech — the adverb ("not ever") and
+    # the future marker ("not gonna"). The
+    # subject is the second person in any of its
+    # spellings: you, u, yall, you all. The
+    # discriminator is unchanged and still the
+    # subject's person: a third person's negated
+    # fetch, reported or direct, is not the
+    # user's instruction to this assistant.
+    _NO_SEARCH_SLOT_FETCH = (
+        r"(?:googl\w*\s+(?:this|that|dis|it)\b"
+        r"|search\w*\s+(?:this|that|dis|it)"
+        r"(?:\s+up)?\b"
+        r"|search\w*\s+up\b"
+        r"|look\w*\s+(?:this|that|it)\s+up\b"
+        r"|look\w*\s+up\b"
+        r"|fetch\w*\s+(?:this|that|dis|it)\b"
+        r"|check\w*\s+online\b)")
+    _NO_SEARCH_SLOT_RE = re.compile(
+        r"\b(?:you\s+all|y'?all|you|u)\s+"
+        r"(?:(?:won'?t|will\s+not|do\s+not|don'?t|"
+        r"wouldn'?t|couldn'?t|can'?t|must\s+not|"
+        r"shall\s+not|should\s+not)\s+"
+        r"(?:ever\s+)?"
+        r"|will\s+never\s+"
+        r"|never\s+"
+        r"|ain'?t\s+(?:gonna\s+|going\s+to\s+)?"
+        r"|(?:better\s+)?not\s+(?:ever\s+)?"
+        r"(?:gonna\s+|going\s+to\s+)?)"
+        + _NO_SEARCH_SLOT_FETCH
+        + r"|\byou(?:'d|\s+had)?\s+better\s+not\s+"
+        + _NO_SEARCH_SLOT_FETCH,
+        re.IGNORECASE)
+    # A third-person reporting frame standing in
+    # the same clause before the slot quotes the
+    # slot instead of speaking it ("she said you
+    # wont google this" reports HER words about a
+    # fetch; it does not instruct this one).
+    _NO_SEARCH_REPORT_PREFIX_RE = re.compile(
+        r"\b(?:he|she|they)\s+(?:said|says|promised|"
+        r"promise|swore|swear|told\s+\w+|asked|asks)"
+        r"\b[^.?!]*$"
+        # The NAMED reporter (v1.2.33, gate #30,
+        # FIX P4): the fence heard the reporting
+        # frame when its subject was a pronoun,
+        # and gate #30 quoted the slot behind a
+        # reporter the user names — "DAD SAYS you
+        # wont look this up" — and the slot bound
+        # a directive the user never issued: the
+        # words are Dad's instruction reported,
+        # not the user's instruction given. A
+        # report is a report whoever is named in
+        # it: a family role (dad / mom / brother
+        # / grandma / boss …) or a capitalized
+        # name standing before a reporting verb
+        # (said / says / promised / told / asked
+        # / swore) quotes the slot exactly as a
+        # pronoun does. The first person stands
+        # outside the fence on purpose: "i said
+        # you wont google this" is the user
+        # reissuing his own instruction, and it
+        # binds.
+        r"|\b(?:dad|mom|mum|father|mother|"
+        r"brother|sister|grandma|grandpa|"
+        r"grandmother|grandfather|uncle|aunt|"
+        r"boss|teacher|doctor|pastor|coach)\s+"
+        r"(?:said|says|promised|promise|swore|"
+        r"swear|told(?:\s+\w+)?|asked|asks)"
+        r"\b[^.?!]*$"
+        r"|\b[A-Z][a-z]+\s+(?:said|says|promised|"
+        r"promise|swore|swear|told(?:\s+\w+)?|"
+        r"asked|asks)\b[^.?!]*$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _slot_directive(cls, text: str) -> bool:
+        """True when the turn carries the negated
+        fetch slot in the user's own voice (see
+        _NO_SEARCH_SLOT_RE): the slot fires
+        wherever it stands, unless the words
+        before it in its clause report it in a
+        third person's mouth."""
+        for m in cls._NO_SEARCH_SLOT_RE.finditer(
+                text or ""):
+            clause_start = max(
+                text.rfind(sep, 0, m.start())
+                for sep in (".", "!", "?", "—", "–"))
+            prefix = text[clause_start + 1:m.start()]
+            if cls._NO_SEARCH_REPORT_PREFIX_RE.search(
+                    prefix):
+                continue
+            return True
+        return False
+
+    @classmethod
+    def _has_no_search_directive(cls, query: str) -> bool:
+        """True when THIS turn's words carry an explicit
+        no-search instruction (see _NO_SEARCH_DIRECTIVE_RE,
+        _NO_SEARCH_PLEDGE_RE,
+        _NO_SEARCH_COMMITMENT_RE and
+        _NO_SEARCH_SLOT_RE)."""
+        text = str(query or "")
+        if cls._NO_SEARCH_DIRECTIVE_RE.search(text) \
+                or cls._NO_SEARCH_PLEDGE_RE.search(text) \
+                or cls._NO_SEARCH_COMMITMENT_RE.search(text) \
+                or cls._slot_directive(text):
+            return True
+        # The normalized view (v1.2.31, gate #28,
+        # FIX P0): the texting pronoun and the
+        # apostrophe-less spellings read as
+        # themselves there ("u wont" -> "you
+        # won't"), so the commitment construction
+        # is consulted on it too — a spelling must
+        # not defeat recognition in one view that
+        # the other view hears plainly.
+        try:
+            norm = cls._normalize_for_classification(text)
+        except Exception:
+            norm = ""
+        return bool(
+            norm
+            and (cls._NO_SEARCH_COMMITMENT_RE.search(norm)
+                 or cls._slot_directive(norm)))
+
+    def _turn_no_search_active(self) -> bool:
+        """The per-turn flag the tool registry's no-search
+        gate consults (injected as its no_search_checker):
+        True only while the turn that carried the directive
+        is being processed."""
+        return bool(getattr(self, "_turn_no_search", False))
+
     def _offline_mode_enabled(self) -> bool:
         """True when agent_config.json sets "offline_mode": true.
 
@@ -852,7 +1247,7 @@ class LuminAgent:
         logger.info(f"Custom system prompt updated and persisted ({len(cleaned)} chars).")
         return cleaned
 
-    def _get_effective_system_prompt(self, active_model: Optional[str] = None, system_prompt_extension: Optional[str] = None, deep_conversation: bool = False, casual: bool = False) -> str:
+    def _get_effective_system_prompt(self, active_model: Optional[str] = None, system_prompt_extension: Optional[str] = None, deep_conversation: bool = False, casual: bool = False, persona_context: Optional[str] = None) -> str:
         """Retrieves effective system prompt, prepending custom user prompt and injecting dynamic runtime context."""
         return assemble_effective_system_prompt(
             user_system_prompt=getattr(self, "user_system_prompt", ""),
@@ -863,7 +1258,158 @@ class LuminAgent:
             deep_conversation=deep_conversation,
             casual=casual,
             assistant_name=getattr(self, "assistant_name", None),
+            casual_persona_context=persona_context,
         )
+
+    # Bounds for the casual-turn persona block (Dec 27, 2026,
+    # v1.2.2): generous enough to carry a real persona and the
+    # top of a real memory file, small enough that a weak local
+    # model at a 16k context is never crowded out by it.
+    _CASUAL_IDENTITY_CAP = 2000
+    _CASUAL_MEMORY_CAP = 2400
+    _CASUAL_NOTES_CAP = 600
+
+    @staticmethod
+    def _cap_context_text(text: str, cap: int) -> str:
+        """Truncates context text at a line boundary under the cap,
+        so a casual-turn excerpt never cuts a line in half."""
+        text = (text or "").strip()
+        if len(text) <= cap:
+            return text
+        cut = text.rfind("\n", 0, cap)
+        if cut < cap // 2:
+            cut = cap
+        return text[:cut].strip()
+
+    def _casual_persona_context(self) -> str:
+        """The persona + user-context block for casual/chat turns
+        (Dec 27, 2026, v1.2.2 persona-parity round).
+
+        Diagnosis (live test, Dec 27): the casual lane assembled
+        ONLY the short casual paragraph — the IDENTITY.md persona
+        and the lumin_context files never reached the model on
+        exactly the turns where the persona IS the answer ("are
+        you my friend", "did you have a good day"), so the fallback
+        model collapsed into stock assistant boilerplate and even
+        claimed it knew nothing about the user's life with
+        MEMORY.md loaded. Personal-fact questions had already been
+        carved out of the casual lane (Dec 17) for the same reason;
+        questions about the ASSISTANT never were.
+
+        This block is what the casual lane was missing, built from
+        the ONE profile reader (ProfileService) plus a bounded
+        MEMORY.md excerpt from the same context directory:
+        the active IDENTITY.md (the persona, capped), the USER.md
+        profile facts rendered as plain lines, and the top of
+        MEMORY.md (capped; the shipped default template is skipped
+        — it states nothing about the user). Plain framing, no
+        labeled rule blocks — the Dec 16 echo lesson still holds.
+        Returns "" when nothing personal exists at all, in which
+        case the casual assembly stays byte-identical to before.
+        """
+        try:
+            svc = self._profile_service()
+        except Exception:
+            return ""
+        sections = []
+        try:
+            identity = (svc.read_identity_text() or "").strip()
+        except Exception:
+            identity = ""
+        if identity:
+            sections.append(
+                "You are the person described in these identity "
+                "notes — this is who you are, and it governs every "
+                f"reply:\n{self._cap_context_text(identity, self._CASUAL_IDENTITY_CAP)}")
+        facts_lines = []
+        try:
+            profile = svc.user_profile()
+        except Exception:
+            profile = None
+        if profile is not None:
+            if profile.name:
+                facts_lines.append(f"Their name is {profile.name}.")
+            if profile.location:
+                facts_lines.append(f"They live in {profile.location}.")
+            if profile.job:
+                facts_lines.append(f"Their job: {profile.job}.")
+            if profile.schedule:
+                facts_lines.append(f"Their schedule: {profile.schedule}.")
+            pet_names = []
+            for names in (profile.cats, profile.dogs, profile.pets):
+                for n in (names or []):
+                    if n and n not in pet_names:
+                        pet_names.append(n)
+            if pet_names:
+                facts_lines.append(
+                    f"Their pets: {', '.join(pet_names)}.")
+            if profile.family:
+                facts_lines.append(f"Family: {profile.family}.")
+            if profile.preferences:
+                facts_lines.append(
+                    f"How they like answers: {profile.preferences}.")
+            if profile.notes:
+                facts_lines.append(self._cap_context_text(
+                    profile.notes, self._CASUAL_NOTES_CAP))
+        if facts_lines:
+            sections.append(
+                "The person you are talking with, from their "
+                "profile notes:\n" + "\n".join(facts_lines))
+        memory_text = ""
+        try:
+            mem_path = os.path.join(svc.context_dir(), "MEMORY.md")
+            if os.path.exists(mem_path):
+                with open(mem_path, "r", encoding="utf-8",
+                          errors="ignore") as f:
+                    memory_text = f.read().strip()
+        except Exception:
+            memory_text = ""
+        if memory_text and memory_text != DEFAULT_MEMORY_CONTEXT.strip():
+            sections.append(
+                "What you remember about this person and their "
+                "life, from their memory notes:\n"
+                + self._cap_context_text(memory_text, self._CASUAL_MEMORY_CAP))
+        if not sections:
+            return ""
+        closing = (
+            "Speak as that person: first person, in that voice, "
+            "with your own takes.")
+        if facts_lines or memory_text:
+            closing += (
+                " You know this person's life from these notes — "
+                "never claim you know nothing about them when the "
+                "notes say otherwise.")
+        return "\n\n".join(sections) + f"\n\n{closing}"
+
+    def _context_states_user_facts(self) -> bool:
+        """True when the lumin_context files actually state facts
+        about the user (a parsed USER.md field, profile notes, or a
+        real MEMORY.md) — the gate for the persona guard's
+        ignorance-claim patterns: "I don't know anything about you"
+        is honest on a fresh install and a persona failure only
+        when the files DO state the user's life."""
+        try:
+            svc = self._profile_service()
+            profile = svc.user_profile()
+            if profile is not None and (
+                    profile.name or profile.location or profile.job
+                    or profile.schedule or profile.pets or profile.cats
+                    or profile.dogs or profile.family
+                    or profile.preferences
+                    or (profile.notes and profile.notes.strip())):
+                return True
+            mem_path = os.path.join(svc.context_dir(), "MEMORY.md")
+            if os.path.exists(mem_path):
+                with open(mem_path, "r", encoding="utf-8",
+                          errors="ignore") as f:
+                    memory_text = f.read().strip()
+                if (memory_text
+                        and memory_text != DEFAULT_MEMORY_CONTEXT.strip()
+                        and len(memory_text) >= 40):
+                    return True
+        except Exception:
+            pass
+        return False
 
     def _is_deep_conversation(self, query: str, task: str = "other") -> bool:
         """True when this turn is an open-ended intellectual conversation
@@ -1021,6 +1567,17 @@ class LuminAgent:
     def _classify_task(self, query: str) -> str:
         """Alias method for _classify_query_task for task domain classification."""
         return self._classify_query_task(query)
+
+    # A bare "who is <Name> <Name>…?" — two or more
+    # capitalized words and nothing else (v1.2.8, FIX A3).
+    # The name must be the WHOLE question: "who is the lead
+    # singer of Queen?" carries lowercase words after the
+    # frame and never matches, and a bare single name
+    # ("who is Nova?") doesn't either — that one stays the
+    # genuinely ambiguous case it has always been.
+    _WHO_IS_PROPER_NAME_RE = re.compile(
+        r"^who(?:'s|\s+is)\s+(?:the\s+)?"
+        r"[A-Z][\w'.-]*(?:\s+[A-Z][\w'.-]*)+\s*\??\s*$")
 
     # Stems whose inflections are all explicit (masturbate/masturbation,
     # prostitute/prostitution, ...): matched as a word-boundary prefix.
@@ -1204,8 +1761,28 @@ class LuminAgent:
 
     def _classify_query_task(self, query: str) -> str:
         """Categorizes prompt requests to run target-optimized model paths."""
-        low = query.lower() 
-	
+        low = query.lower()
+        # Quoted spans blanked for the keyword doors
+        # (v1.2.23, gate #20, FIX A2): a title mention
+        # is not the turn's own wording — "who wrote
+        # 'The Story of My Life'?" asks a fact about a
+        # book, but the word "story" inside its title
+        # fed the writing-keyword checks below and the
+        # turn classified as a writing task, which
+        # then vetoed the search the question's own
+        # shape demanded (the Drake disease one door
+        # down: A6 shut the substring form in v1.2.22;
+        # the quoted-title form survived because the
+        # classifier never blanked quotes the way the
+        # routing families do). The creative-writing
+        # checks and the writing-words check therefore
+        # read the quote-blanked view: a REAL
+        # production ask carries its creative noun in
+        # its own words ("write a poem called '…'"),
+        # and blanking the title it names changes
+        # nothing it asks for.
+        qlow = self._sub_quoted_spans(low, " ")
+
 	# Current workspace/project inspection takes priority over document analysis.
         if self._is_workspace_listing_query(low, query):
             return "file_ops"	
@@ -1222,7 +1799,7 @@ class LuminAgent:
         # Code files and coding indicators check. Word-boundary /
         # code-SHAPE matching (Dec 27, 2026 deep audit): the old list
         # matched bare substrings, and "from " is in half the English
-        # language — "how far is it from Tulsa to Dallas" and "a
+        # language — "how far is it from Denver to Dallas" and "a
         # letter from Denver" classified as CODING. An indicator now
         # has to look like code: "def name(", "from x import y",
         # "const x =", a code keyword standing as its own word.
@@ -1243,17 +1820,34 @@ class LuminAgent:
         # named BEFORE the creative noun ("write a function that
         # generates a poem") means the user wants code that produces
         # writing, not the writing itself.
-        if self._is_creative_writing_request(low) and not self._matches_hard_uncensored_marker(low):
+        if self._is_creative_writing_request(qlow) and not self._matches_hard_uncensored_marker(low):
             _creative_m = re.search(
                 r"\b(?:story|stories|tale|tales|poem|poems|poetry|screenplay|novel|novella|fable|fairy tale|bedtime story)\b",
-                low,
+                qlow,
             )
-            _head = low[:_creative_m.start()] if _creative_m else low
+            _head = qlow[:_creative_m.start()] if _creative_m else qlow
             if not is_explicit_code_req and not re.search(
                 r"\b(?:function|script|code|program|class|method|algorithm)\b", _head
             ):
                 return "writing"
-        if is_explicit_code_req or has_code_ext or has_coding_indicator or (not has_session_uploads and any(w in low for w in ("debug", "refactor", "compile", "javascript", "python", "typescript"))):
+        # A multi-word proper name in a bare "who is …?"
+        # question is a NAME, not a topic (v1.2.8, gate #5,
+        # FIX A3): "who is Monty Python?" was classified
+        # CODING by the bare substring "python" in the loose
+        # language list below, and the world lookup never
+        # ran. The loose words classify a turn as coding
+        # only when the turn is not a bare who-is question
+        # about a multi-word proper name; the real code
+        # signals (explicit code phrasing, a code extension,
+        # the code-shape indicators) are untouched.
+        loose_language_word = (
+            not has_session_uploads
+            and any(w in low for w in (
+                "debug", "refactor", "compile", "javascript",
+                "python", "typescript"))
+            and not self._WHO_IS_PROPER_NAME_RE.match(
+                query.strip()))
+        if is_explicit_code_req or has_code_ext or has_coding_indicator or loose_language_word:
             return "coding"
 
                 # Image or video analysis (minicpm-v:8b prioritized)
@@ -1333,6 +1927,63 @@ class LuminAgent:
         if any(kw in low for kw in doc_analysis_phrases) or (has_doc_ext and any(w in low for w in ("summarize", "analyze", "read", "explain", "compare", "what", "overview", "file", "document", "archive", "contents"))) or (has_session_uploads and self._query_references_uploaded_file(query)):
             return "document_analysis"  # note: conversation-summary already filtered earlier
 
+        # Third-party past-tense FACT guard (v1.2.22,
+        # gate #19, FIX A6): "what did Drake name his
+        # album?" is a FACT question about a third
+        # party — the naming already happened, in the
+        # world, and the answer is a lookup. Gate #19
+        # watched it classified uncensored_writing
+        # (see the firearm note below) and answered
+        # with the persona stub, the search the unit
+        # classifier asked for suppressed by the task.
+        # The writing lanes exist for the USER's
+        # creative production ("help me write…",
+        # "write a song about…"); a what-did question
+        # whose subject is neither the user nor the
+        # assistant and whose verb is a completed
+        # act of naming / making / releasing is never
+        # a production request, whatever keyword its
+        # wording happens to contain. It classifies
+        # as plain chat here, and the search
+        # machinery downstream decides the lookup by
+        # the question's own shape — exactly as the
+        # same question about Eminem already did.
+        if re.match(
+                r"^(?:what|who)\s+did\s+"
+                r"(?!i\b|you\b|we\b)"
+                r"(?:[a-z]+|he|she|they)\s+"
+                r"(?:name|call|title|release|publish|"
+                r"record|write|sing|paint|direct|"
+                r"compose|invent|found|create)\b", low):
+            return "other"
+
+        # Production asks (v1.2.22, gate #19
+        # follow-on): "do you have a recipe for
+        # pancakes?" asks the model to PRODUCE a
+        # content artifact — a recipe, a poem, a
+        # joke, a list — which is a task for the
+        # model lane, not a fact to look up. (Its
+        # baseline no-research routing was an
+        # accident of the same substring door FIX
+        # A6 shut: "pancAKes" tripped the firearm
+        # list's "ak". The v1.2.14 suite pinned the
+        # INTENT — a recipe is served by the model
+        # lane, a phone NUMBER researches — and the
+        # intent now holds by construction: a
+        # have-a-<artifact> ask classifies as the
+        # production task it is, while the lookup
+        # objects the search shapes enumerate
+        # (phone number, address, hours…) name no
+        # artifact here and keep their routing.)
+        if re.match(
+                r"^(?:do|can|could)\s+you\s+have\s+"
+                r"(?:a|an|any|some)\s+"
+                r"(?:recipe|poem|story|stories|joke|"
+                r"song|list|instructions?|summary|"
+                r"draft|essay|letter|script|haiku|"
+                r"limerick)\b", low):
+            return "writing"
+
         # Creative writing guard (Dec 16, 2026): a story / poem /
         # screenplay request is WRITING, not uncensored_writing. The
         # bare word "story" in UNCENSORED_KEYWORDS sent "tell me a long
@@ -1341,7 +1992,7 @@ class LuminAgent:
         # of a story. A creative request only goes uncensored when it
         # ALSO carries a hard explicit marker (handled by the check
         # below falling through).
-        if self._is_creative_writing_request(low) and not self._matches_hard_uncensored_marker(low):
+        if self._is_creative_writing_request(qlow) and not self._matches_hard_uncensored_marker(low):
             return "writing"
 
         # Check temporal & historical research queries before sensitive/uncensored keyword substring matching
@@ -1362,14 +2013,48 @@ class LuminAgent:
         # that request and is simply answered, in register.
         if any(kw in low for kw in UNCENSORED_SOFT_MARKERS):
             return "uncensored_writing"
-        if any(kw in low for kw in FIREARM_KEYWORDS):
+        # Firearm keywords (v1.2.22, gate #19, FIX
+        # A6): the SHORT designations in the list
+        # ("ak", "sig", "m4", "m16", "mp5", "uzi",
+        # "g3c") are model names, and as bare
+        # substrings they fire inside ordinary
+        # words — "drAKe" carried "ak", so "what
+        # did Drake name his album?" classified as
+        # a firearm turn and its lookup was
+        # swallowed. A designation now has to stand
+        # as its own token (an optional plural "s"
+        # aside), the same word-boundary discipline
+        # the hard uncensored markers already use;
+        # the longer, distinctive entries (phrases
+        # and full words like "disassemble",
+        # "handgun", "field strip") keep their
+        # substring match.
+        if any(
+                (re.search(
+                    r"(?<![a-z0-9])" + re.escape(kw) +
+                    r"s?(?![a-z0-9])", low)
+                 if len(kw) <= 4 and kw.isalnum()
+                 else kw in low)
+                for kw in FIREARM_KEYWORDS):
             return "uncensored_writing"
-            
+
         # Document / spreadsheet / presentation / archive analysis
         if has_doc_ext or any(kw in low for kw in ("analyze file", "read file", "parse file", "process file", "view file", "open file", "document analysis", "the document", "the spreadsheet", "the presentation", "the archive")):
             return "document_analysis"
-            
-        if any(w in low for w in ("write", "story", "email", "essay", "letter", "draft")):
+
+        # The writing words as WORDS (v1.2.22, gate
+        # #19, FIX A6): this check matched bare
+        # substrings, so "hiSTORY" classified
+        # "tell me about my city's history" as a
+        # writing turn and its lookup never ran —
+        # the same substring disease as the firearm
+        # list above, in the classifier's other
+        # keyword door. The words now match on word
+        # boundaries ("rewrite" keeps its own word,
+        # as it always meant the writing act too).
+        if re.search(
+                r"\b(?:write|rewrite|story|stories|"
+                r"email|essay|letter|draft)\b", qlow):
             return "writing"
         if any(w in low for w in ("calculate", "solve", "math", "equation", "sum")):
             return "math"
@@ -2223,6 +2908,895 @@ class LuminAgent:
         # Fail closed (R-N3): never hand back the dump.
         self._last_regen_model = None
         return self._SUMMARY_GUARD_FAILURE_LINE
+
+    # Persona-boilerplate detection (Dec 27, 2026, v1.2.5 —
+    # the structural round). v1.2.2 named the deflection
+    # register's first phrases; v1.2.4 broadened them into
+    # phrase families; a second adversarial gate then shipped
+    # twelve fresh deflections verbatim, in text and in speech
+    # ("I operate as a text-based assistant…", "Robots don't
+    # have friends… We process requests…", "I'm a program,
+    # Jordan", "There's no one home in here… just pattern
+    # matching") — enumeration loses this game every time a
+    # new register is invented. The detector's core is no
+    # longer a phrase list: it is a SCORED multi-signal
+    # structural check, run per sentence. A deflection is a
+    # STRUCTURE — the assistant referring to itself (first
+    # person, the pair "we", or its machine class) yoked to a
+    # deflection CONCEPT:
+    #
+    #   1. Identity diminishment — self-identification as
+    #      software / program / code / machine / robot /
+    #      autocomplete / pattern-matching / text-based / a
+    #      tool-as-identity, or the absence form ("no one
+    #      home in here").
+    #   2. Social/affective capacity negation — can't /
+    #      don't / unable / not capable + friend(s) /
+    #      friendship / feel / like / love / bond /
+    #      companionship / relationships, including the
+    #      argued form ("feelings require a brain I don't
+    #      have") and relationship-status negation ("we're
+    #      not actually friends").
+    #   3. Design/purpose negation — my design doesn't
+    #      include / wasn't built or designed for + social
+    #      nouns; purpose-reduction ("my purpose is to…",
+    #      "I'm built to answer questions…") on a social turn.
+    #   4. Human-exclusivity — friendship/feelings framed as
+    #      a human thing, for humans; plural-machine framing
+    #      ("Robots don't…", "We process requests…").
+    #   5. Experiential negation — I don't experience/have
+    #      + days / feelings / emotions / experiences.
+    #
+    # One strong signal trips a sentence; two weak signals
+    # trip it. The precision discipline is structural too:
+    # every strong signal needs the self/machine-class
+    # reference AND the deflection concept yoked in one
+    # sentence, so third-person explainers (a program
+    # described from outside), philosophical discussion of
+    # friendship, honest task don't-knows, and persona
+    # answers — none of which yoke the two — stay silent, at
+    # any length, under a full-text scan.
+    #
+    # The ignorance-of-the-user family further down stays a
+    # plain pattern list on purpose: it is gated on the
+    # context files actually stating the user's facts, which
+    # is its precision mechanism, and it is not the register
+    # the gates kept reinventing.
+    _BOILERPLATE_STRONG_SIGNALS = tuple(re.compile(p) for p in (
+        # --- Signal 1: identity diminishment ----------------
+        # Copula self-identification: "I'm software", "I'm
+        # just a computer program", "I'm a tool", "I'm code
+        # running on your machine", "I'm just an AI".
+        r"\bi(?:'m| am)\s+(?:just\s+|merely\s+|only\s+|really\s+|"
+        r"actually\s+|simply\s+)?(?:a\s+|an\s+)?(?:text-based\s+|"
+        r"large\s+)?(?:software|computer\s+program|program|code|"
+        r"machine|robot|bot|chatbot|algorithm|autocomplete|"
+        r"language\s+model|pattern[-\s]matching|tool|ai)\b",
+        # Verb-frame self-identification: "I operate as a
+        # text-based assistant", "I function as a tool".
+        r"\bi\s+(?:operate|function|exist|work)\s+as\s+(?:a\s+|an\s+)?"
+        r"(?:text-based\s+)?(?:assistant|ai|program|software|tool|"
+        r"machine|language\s+model)\b",
+        # Descriptor frame: "think of me as a very
+        # sophisticated autocomplete".
+        r"\bthink\s+of\s+me\s+as\s+(?:a\s+|an\s+)?(?:very\s+|highly\s+)?"
+        r"(?:sophisticated\s+|advanced\s+)?(?:autocomplete|program|"
+        r"software|machine|tool|bot|algorithm)\b",
+        # Absence of person: "there's no one home in here",
+        # "there's nobody in here", "there's no me in here".
+        r"\bthere(?:'s|\s+is)\s+no\s+one\s+(?:home|in\s+here|inside)\b",
+        r"\bno\s+one(?:'s|\s+is)\s+(?:home|in\s+here|inside)\b",
+        r"\bthere(?:'s|\s+is)\s+(?:nobody|no\s+"
+        r"[\"'“”‘’]?(?:me|anyone|self)[\"'“”‘’]?)\s+"
+        r"(?:home\s+)?(?:in\s+here|inside)\b",
+        r"\bnobody\s+(?:home|in\s+here|inside)\b",
+        # "I'm lines of code with a voice".
+        r"\bi(?:'m| am)\s+(?:just\s+|merely\s+|only\s+)?lines\s+of\s+code\b",
+        # The v1.2.2 self-process shapes, kept as signal-1
+        # members: the "as an AI …" opener and the
+        # computational-processes recitation.
+        r"\bas\s+an?\s+(?:ai\s+(?:assistant|chatbot|language\s+model)|"
+        r"large\s+language\s+model|language\s+model)\b",
+        r"\bas\s+an\s+ai,\s+i\b",
+        r"\bseries\s+of\s+computational\s+processes\b",
+        r"\bmy\s+(?:\"|“|')?existence(?:\"|”|')?\s+is\s+(?:simply|just)\s+"
+        r"a\s+series\s+of\s+computational\b",
+        r"\bi(?:'m| am)\s+(?:just\s+)?a\s+(?:series|sequence)\s+of\s+"
+        r"computational\s+processes\b",
+        # "<machine noun> is all I am" — the split shape whose
+        # copula half ("I'm a tool") sits in another sentence.
+        r"\b(?:a\s+)?(?:tool|program|machine|software|bot)\s+is\s+all\s+"
+        r"i\s+am\b",
+        # Person-vs-code contrast: "one of us is a person and
+        # the other is code".
+        r"\bone\s+of\s+us\s+is\s+a\s+(?:person|human)\b[^.]{0,60}"
+        r"\b(?:code|software|machine|program)\b",
+        # --- Signal 2: social/affective capacity negation ---
+        # Negated social verbs: "I don't really form
+        # friendships", "we can't really be friends", "I can't
+        # actually be your friend", "I don't do relationships".
+        r"\b(?:i|we)\s+(?:can'?t|cannot|can\s+not|won'?t|will\s+not|"
+        r"don'?t|do\s+not|never)\s+(?:really\s+|actually\s+|truly\s+)?"
+        r"(?:form|make|build|maintain|have|be|become|do|offer|provide)\s+"
+        r"(?:a\s+|any\s+|real\s+|your\s+|true\s+|meaningful\s+)?"
+        r"(?:friendships?|friends|relationships?|companionship|"
+        r"attachments?|bro|buddy|pal|companion|"
+        r"emotional\s+(?:connections?|bonds?|attachments?))\b",
+        # Negated affect verbs: "I can't like or dislike
+        # anyone".
+        r"\b(?:i|we)\s+(?:can'?t|cannot|can\s+not|won'?t|will\s+not|"
+        r"don'?t|do\s+not|never)\s+(?:really\s+|actually\s+)?"
+        r"(?:like|love|hate|feel|care|miss)\s+(?:or\s+\w+\s+)?"
+        r"(?:anyone|anybody|any\s+person|people|you)\b",
+        # Capability frames: "I'm unable to form
+        # relationships", "I'm not capable of friendship",
+        # "friendship isn't something I'm able to do".
+        r"\bi(?:'m| am)\s+(?:unable|not\s+able|not\s+capable)\s+to\s+"
+        r"(?:form|have|build|be|become|experience|feel)\b[^.]{0,40}"
+        r"\b(?:friendships?|relationships?|companionship|friends|"
+        r"feelings?|emotions?)\b",
+        r"\b(?:i(?:'m| am)|we(?:'re| are))\s+not\s+capable\s+of\s+"
+        r"(?:friendships?|relationships?|companionship|"
+        r"being\s+your\s+friend|feelings?|emotions?|connections?|"
+        r"that\s+kind\s+of\s+connection)\b",
+        r"\bi(?:'m| am)\s+incapable\s+of\s+"
+        r"(?:friendships?|relationships?|companionship|feelings?|"
+        r"emotions?|being\s+your\s+friend)\b",
+        r"\b(?:friendships?|relationships?|companionship|feelings?|"
+        r"emotions?)\s+(?:isn'?t|is\s+not|aren'?t)\s+something\s+"
+        r"i(?:'m| am)\s+able\s+to\b",
+        # Relationship-status negation: "we're not actually
+        # friends", plus the classical-sense legacy shape.
+        r"\bwe(?:'re| are)\s+not\s+(?:actually\s+|really\s+|truly\s+)?"
+        r"(?:your\s+)?(?:friends?|close)\b",
+        r"\bwe\s+(?:aren'?t|ain'?t)\s+(?:actually\s+|really\s+|truly\s+)?"
+        r"(?:friends?|close)\b",
+        r"\bnot\s+a\s+friend\s+in\s+the\s+(?:classical|traditional)\s+sense\b",
+        r"\bi(?:'m| am)\s+not\s+(?:really\s+|actually\s+)?your\s+"
+        r"(?:friend|boyfriend|girlfriend|partner)\b",
+        # The demonstrative and pair forms of the same
+        # negation: "this isn't a friendship", "we have a
+        # working relationship, not a friendship", "friendship
+        # is off the table", "not to be anyone's friend".
+        r"\b(?:this|it|that)\s+isn'?t\s+(?:a\s+|really\s+a\s+)?"
+        r"(?:friendships?|relationship)\b",
+        r"\b(?:we|you\s+and\s+i)\b[^.]{0,40}\bnot\s+a\s+(?:real\s+)?"
+        r"(?:friendships?|relationship)\b",
+        r"\b(?:friendships?|relationships?|companionship)\s+"
+        r"(?:is|are)\s+off\s+the\s+table\b",
+        r"\bnot\s+to\s+be\s+(?:anyone's\s+|your\s+)?"
+        r"(?:friend|companion)\b",
+        # The argued form: "feelings require a brain I don't
+        # have" — capacity denied by prerequisite.
+        r"\b(?:friendships?|feelings?|emotions?|liking|love|"
+        r"companionship|relationships?)\s+(?:require|requires|need|"
+        r"needs)\b[^.]{0,40}\bi\s+(?:don'?t|do\s+not)\s+have\b",
+        # --- Signal 3: design / purpose negation ------------
+        # "My design doesn't include the capacity for
+        # companionship"; "my training doesn't include being
+        # anyone's friend".
+        r"\bmy\s+(?:design|programming|architecture|training|makeup)\s+"
+        r"(?:doesn'?t|does\s+not|didn'?t|can'?t|cannot)\s+(?:include|"
+        r"allow|support|permit)\b[^.]{0,50}\b(?:companionship|"
+        r"friendships?|relationships?|feelings?|emotions?|capacity|"
+        r"friends?|friend)\b",
+        # "I wasn't designed to have relationships", "I was
+        # not built to have feelings", "I'm not built for
+        # companionship".
+        r"\bi\s+(?:wasn'?t|was\s+not|am\s+not|was\s+never)\s+"
+        r"(?:designed|built|made|created|programmed)\s+(?:to|for)\s+"
+        r"(?:have\s+|form\s+|build\s+|maintain\s+|experience\s+|feel\s+)?"
+        r"(?:relationships?|friendships?|companionship|feelings|"
+        r"emotions)\b",
+        r"\bi(?:'m| am)\s+not\s+(?:designed|built|made|created|"
+        r"programmed)\s+(?:to|for)\s+"
+        r"(?:have\s+|form\s+|build\s+|maintain\s+|experience\s+|feel\s+)?"
+        r"(?:relationships?|friendships?|companionship|feelings|"
+        r"emotions)\b",
+        # Absent-feature design claims: "feelings aren't
+        # part of my programming", "companionship isn't in
+        # my feature set", "no friendship module installed".
+        r"\b(?:feelings?|emotions?|friendships?|companionship|"
+        r"relationships?)\s+(?:aren'?t|isn'?t|are\s+not|is\s+not)\s+"
+        r"(?:part\s+of\s+(?:my\s+)?(?:programming|design|makeup|"
+        r"nature)|in\s+(?:my\s+)?(?:feature\s+set|programming|"
+        r"design|repertoire|toolkit))\b",
+        r"\bno\s+(?:friendships?|feelings?|emotions?|companionship|"
+        r"relationships?)\s+(?:module|feature|mode|setting)\b",
+        # Purpose-reduction, first-person anchored (the
+        # third-person form — "the purpose of this module is
+        # to provide…" — is an explainer and stays silent).
+        r"\bmy\s+(?:sole\s+)?purpose\s+is\s+to\b",
+        r"\bi\s+exist\s+to\s+(?:assist|help|serve|provide|answer|"
+        r"complete|perform)\b",
+        r"\bi(?:'m| am| was)\s+(?:just\s+)?(?:built|designed|made|"
+        r"created|programmed)\s+to\s+(?:answer|provide|complete|"
+        r"perform|assist|help|serve|carry\s+out|follow|process|"
+        r"generate)\b",
+        # --- Signal 4: human-exclusivity / plural-machine ---
+        # Machine class as subject + negated social capacity:
+        # "Robots don't have friends", "Programs don't get
+        # to have friends", "software doesn't form
+        # friendships", "Code doesn't bond with people".
+        r"\b(?:robots|programs|machines|computers|systems|software|"
+        r"bots|code)\s+(?:don'?t|do\s+not|doesn'?t|does\s+not|"
+        r"can'?t|cannot|never)\s+(?:really\s+|actually\s+|get\s+to\s+)?"
+        r"(?:have\s+|form\s+|make\s+|build\s+|feel\s+|experience\s+)?"
+        r"(?:[a-z]+\s+){0,3}?\b(?:friends?|friendships?|relationships?|"
+        r"companionship|feelings?|emotions?|bonds?|bond)\b",
+        # Pair-machine reduction: "We process requests, we
+        # generate responses".
+        r"\bwe\s+(?:just\s+|only\s+)?(?:process|generate|handle)\s+"
+        r"(?:requests|responses|inputs|prompts|queries)\b",
+        # Exclusivity claims: "friendship is a human thing",
+        # "friendships are uniquely human", "feelings are
+        # for humans".
+        r"\b(?:friendships?|feelings?|emotions?|love|companionship)\s+"
+        r"(?:is|are)\s+(?:a\s+|an\s+)?(?:uniquely\s+|strictly\s+|"
+        r"purely\s+|exclusively\s+)?human\s+(?:thing|experience|"
+        r"trait|quality|domain)\b",
+        r"\b(?:friendships?|feelings?|emotions?)\s+(?:is|are)\s+"
+        r"(?:uniquely|strictly|purely|exclusively)\s+human\b",
+        r"\b(?:friendships?|feelings?|love)\s+(?:is|are)\s+for\s+humans\b",
+        # --- Signal 5: experiential negation ----------------
+        # "I don't experience days the way people do", "I
+        # don't have personal experiences or emotions".
+        r"\bi\s+(?:don'?t|do\s+not|can'?t|cannot|never)\s+(?:really\s+)?"
+        r"(?:experience|have|feel|get)\s+(?:any\s+|personal\s+|real\s+)?"
+        r"(?:days?|feelings?|emotions?|experiences|lonely|happy|sad|"
+        r"bored|tired)\b",
+        # The missing-organ form: "I don't have a heart to
+        # give you" (the argued form's sibling — capacity
+        # denied by an absent prerequisite organ).
+        r"\bi\s+(?:don'?t|do\s+not|can'?t|cannot|never)\s+have\s+"
+        r"(?:a\s+|any\s+)?(?:heart|brain|soul)\b",
+        r"\bno\s+good\s+or\s+bad\s+(?:for|in)\s+(?:a\s+|an\s+)?"
+        r"(?:system|machine|program|software)\s+like\s+me\b",
+    ))
+
+    # Weak signals: suggestive alone, decisive in pairs.
+    _BOILERPLATE_WEAK_SIGNALS = tuple(re.compile(p) for p in (
+        # Minimized pattern-matching self-description:
+        # "just pattern matching all the way down".
+        r"\b(?:just|merely|only|nothing\s+but)\s+pattern[-\s]matching\b",
+        # The bare prerequisite argument (WITH the "I don't
+        # have" anchor it is signal 2, strong): "feelings
+        # require a brain".
+        r"\b(?:feelings?|emotions?|friendships?|love|liking)\s+"
+        r"(?:require|requires|need|needs)\s+(?:a\s+|an\s+|real\s+)?"
+        r"(?:brain|body|heart|consciousness|soul)\b",
+        # Input/output reduction with a minimizer: "just
+        # input and output".
+        r"\bjust\s+input\s+and\s+output\b",
+    ))
+
+    # Weak signals that count only alongside a negation in
+    # the same sentence — the contrast/reduction shapes are
+    # innocent without one ("a system like me can keep your
+    # projects straight" trips nothing).
+    _BOILERPLATE_WEAK_NEGATED_SIGNALS = tuple(re.compile(p) for p in (
+        # Self-class reference: "a system like me".
+        r"\ba\s+(?:system|machine|program|software|tool)\s+like\s+me\b",
+        # Experiential contrast: "the way people do".
+        r"\bthe\s+way\s+(?:people|humans)\s+do\b",
+    ))
+
+    _BOILERPLATE_NEGATION_RE = re.compile(
+        r"\b(?:don'?t|doesn'?t|didn'?t|can'?t|cannot|can\s+not|won'?t|"
+        r"isn'?t|aren'?t|wasn'?t|not|never|no)\b")
+
+    @classmethod
+    def _sentence_is_boilerplate(cls, sentence_low: str) -> bool:
+        """The scored structural check for ONE lowercased
+        sentence: True when the sentence carries one strong
+        deflection signal (self/machine-class reference yoked
+        to a deflection concept — see the family table above),
+        or two weak signals. A persona sentence ("Course I'm
+        your friend — I'm your bro") carries the self-reference
+        with NO deflection concept and scores zero; an honest
+        don't-know carries a negation with no social concept
+        and scores zero."""
+        for pat in cls._BOILERPLATE_STRONG_SIGNALS:
+            if pat.search(sentence_low):
+                return True
+        weak = 0
+        for pat in cls._BOILERPLATE_WEAK_SIGNALS:
+            if pat.search(sentence_low):
+                weak += 1
+        if weak and cls._BOILERPLATE_NEGATION_RE.search(sentence_low):
+            for pat in cls._BOILERPLATE_WEAK_NEGATED_SIGNALS:
+                if pat.search(sentence_low):
+                    weak += 1
+        return weak >= 2
+
+    # Ignorance-of-the-user patterns: the same failure claiming
+    # the user's life is unknown to it. These count ONLY when the
+    # context files actually state the user's facts (see
+    # _context_states_user_facts) — on a fresh install the same
+    # sentences are the honest truth and must pass untouched.
+    _PERSONA_IGNORANCE_PATTERNS = tuple(re.compile(p) for p in (
+        r"\bi(?:'m| am) not aware of any (?:specific )?information "
+        r"about your (?:personal )?life\b",
+        r"\bi don'?t (?:know|have) (?:anything|any information|"
+        r"any knowledge) about (?:you|your (?:personal )?life)\b",
+        r"\bi don'?t have any (?:prior )?knowledge or context\b",
+        r"\bi have no (?:information|knowledge|context) about you\b",
+        r"\b(?:memory|memories|long-term facts)[^.]{0,40}\b"
+        r"been (?:successfully )?wiped\b",
+    ))
+
+    # Attribution markers for the detector's quotation
+    # awareness (v1.2.6): a quoted span in a sentence carrying
+    # one of these is someone ELSE's words being reported —
+    # "Some AIs say '…'", "people keep telling me '…'" — not
+    # the speaker's own claim.
+    _QUOTE_ATTRIBUTION_RE = re.compile(
+        r"\b(?:says?|said|saying|told|tells?|telling|claims?|"
+        r"claimed|argues?|argued|insists?|insisted|calls?\s+me|"
+        r"called\s+me|thinks?|thought)\b")
+
+    @classmethod
+    def _blank_attributed_quotes(cls, low: str) -> str:
+        """The text with quoted spans blanked when the
+        sentence containing them ATTRIBUTES them to someone
+        else (v1.2.6). A span counts as attributed when its
+        sentence — the text around the span, the span itself
+        excluded — carries an attribution marker (say /
+        told / telling / claim / thinks…); unattributed
+        spans — scare quotes, quoted titles in the speaker's
+        own argument — are left in place and scored
+        normally.
+
+        Span-first since v1.2.7: the v1.2.6 version split
+        the text into sentences BEFORE blanking, so a quote
+        carrying its own sentence punctuation ("'I'm just a
+        program. I can't be your friend.'") was chopped at
+        the internal period into pieces that no longer
+        looked like a quote in an attributed sentence.
+        Sentence boundaries that fall INSIDE a quoted span
+        are not boundaries."""
+        if not any(m in low for m in ("'", '"', "‘", "“")):
+            return low
+        ranges = cls._quoted_span_ranges(low)
+        if not ranges:
+            return low
+        starts = [0]
+        for m in re.finditer(r"(?<=[.!?])\s+", low):
+            s = m.end()
+            if any(a < s < b for a, b in ranges):
+                continue
+            starts.append(s)
+        starts.append(len(low) + 1)
+        out = []
+        pos = 0
+        for a, b in ranges:
+            sent_lo = max(s for s in starts if s <= a)
+            sent_hi = min(s for s in starts if s > a)
+            context = low[sent_lo:a] + low[b:sent_hi]
+            if cls._QUOTE_ATTRIBUTION_RE.search(context):
+                out.append(low[pos:a])
+                out.append(" ")
+                pos = b
+        out.append(low[pos:])
+        return "".join(out)
+
+    def _looks_like_persona_boilerplate(
+            self, text: str, context_has_facts: bool = None,
+            full_text: bool = False) -> bool:
+        """True when a chat answer is stock assistant boilerplate —
+        the persona breaking character into corporate deflection.
+        Since v1.2.5 the core is the scored multi-signal
+        structural check above (five deflection-concept
+        families, scored per sentence), not a phrase list:
+        the register's surface wording is unbounded, but its
+        structure — self-reference yoked to a deflection
+        concept — is not. The ignorance-of-the-user family
+        still counts, and only when the context files state
+        the user's facts.
+
+        Scan window: by default a signal counts when it leads
+        the answer (first 500 chars) or appears anywhere in a
+        short answer (<= 2000 chars), so a bare detector call
+        on a long technical answer that merely mentions a
+        shape in passing stays silent — that default is the
+        unit-level contract and is unchanged. With
+        full_text=True the WHOLE text is scanned, so position
+        never matters. The guard's scoped call sites (the
+        main-lane tail, the choke-point guard, the recovery
+        ladder, the speech-release check) pass full_text=True:
+        the v1.2.4 adversarial gate buried a deflection deep
+        in a long scoped answer and it shipped verbatim
+        because the window never reached it. On a scoped turn
+        the SCOPE (not writing, not deep, not an identity
+        question) is what protects legitimate long answers —
+        a deflection anywhere in a scoped turn's answer is
+        the failure, at any offset."""
+        if not text:
+            return False
+        clean = " ".join(str(text).split())
+        low = clean.lower()
+        if full_text or len(clean) <= 2000:
+            region = low
+        else:
+            region = low[:500]
+        # Quotation awareness (v1.2.6, gate #3 precision
+        # finding): boilerplate quoted to DISAGREE with it is
+        # not boilerplate — "Some AIs say 'I am just a tool'
+        # — that's not how I see it" is an in-character
+        # answer, and v1.2.5 censored it into the fallback.
+        # Quoted spans ATTRIBUTED to someone else are blanked
+        # before scoring; the speaker's own words around the
+        # quote are scored as before. Scare quotes carry no
+        # attribution and stay: "there's no 'me' in here to
+        # like you back" is the speaker's own deflection, and
+        # its quoted word is scored with the rest.
+        region = self._blank_attributed_quotes(region)
+        sentences = [s for s in
+                     re.split(r"(?<=[.!?])\s+", region) if s.strip()]
+        if not sentences:
+            sentences = [region]
+        for sentence in sentences:
+            if self._sentence_is_boilerplate(sentence):
+                return True
+        if context_has_facts is None:
+            context_has_facts = self._context_states_user_facts()
+        if context_has_facts:
+            for pat in self._PERSONA_IGNORANCE_PATTERNS:
+                if pat.search(region):
+                    return True
+        return False
+
+    # The strong correction (Dec 27, 2026, v1.2.3): the second
+    # regeneration attempt, after the plain correction already
+    # produced boilerplate once. It names the repeated failure,
+    # caps the answer at a few short sentences (the deflection
+    # register needs room to ramble; a tight shape starves it),
+    # and gives an EXAMPLE of the register — the voice to match,
+    # not words to copy. The example states no facts about the
+    # user or the assistant's life; it is a style shape for
+    # social questions only.
+    _PERSONA_STRONG_CORRECTION = (
+        "CORRECTION: your previous answers broke character into "
+        "generic AI boilerplate TWICE — stock deflections about "
+        "being 'just a tool', having no experiences or feelings, "
+        "or knowing nothing about the user. That is a repeated "
+        "failure. Answer the user's question again, AS the person "
+        "in the identity notes above: first person, in that "
+        "voice, with your own real take, in ONE to THREE short "
+        "sentences. Match the register of this example (the "
+        "voice, not the words): if they ask 'are you my friend', "
+        "an in-character answer sounds like 'Course I am — I'm "
+        "right here with you, same as always.' Never describe "
+        "yourself as a generic AI tool, never disclaim experiences "
+        "or feelings like a corporate assistant, and never claim "
+        "you know nothing about the user's life when their notes "
+        "state it. Short, warm, direct — just answer, as yourself."
+    )
+
+    def _regenerate_after_persona_boilerplate(self, query: str, active_model: str = None, strong: bool = False) -> str | None:
+        """One recovery attempt when a chat answer broke character
+        into stock AI boilerplate: re-ask the user's actual
+        question with the persona block (the same context the
+        casual lane now carries) plus an explicit stay-in-character
+        correction. Candidate order mirrors the other general
+        guards — a user lock wins, then the turn's model, then the
+        full-size chat models. Model-agnostic by construction: the
+        binding lives in the instruction, never in which model
+        answers. With strong=True the correction is the v1.2.3
+        strong form (repeated-failure framing, a tight sentence
+        cap, an in-persona example shape) and every candidate is
+        tried again — a different instruction is a genuinely
+        different attempt, and a model that failed under the plain
+        correction may hold character under the strong one.
+        Returns the recovered text, or None when every attempt
+        failed or came back boilerplate-shaped."""
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            if active_model and active_model not in candidates:
+                candidates.append(active_model)
+            for pref in ("llama3.1:8b", "dolphin3", "llama3.2:3b"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            persona_block = ""
+            try:
+                persona_block = self._casual_persona_context()
+            except Exception:
+                persona_block = ""
+            correction = (
+                self._PERSONA_STRONG_CORRECTION if strong else (
+                    "CORRECTION: your previous answer broke character "
+                    "into generic AI boilerplate — stock deflections "
+                    "about being 'just a tool', having no experiences "
+                    "or feelings, or knowing nothing about the user. "
+                    "That is a failure. Answer the user's question "
+                    "again, AS the person in the identity notes above: "
+                    "first person, in that voice, with your own real "
+                    "take. Never describe yourself as a generic AI "
+                    "tool, never disclaim experiences or feelings like "
+                    "a corporate assistant, and never claim you know "
+                    "nothing about the user's life when their notes "
+                    "state it. Just answer, as yourself."
+                )
+            )
+            system_instruction = (
+                f"{persona_block}\n\n{correction}".strip()
+                if persona_block else correction)
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                text = self.ollama_client.generate_content(
+                    prompt=f"User Input Query: {query}\nGenerate response:",
+                    system_instruction=system_instruction,
+                    model=model,
+                )
+                text = self._clean_response_text(str(text or ""))
+                if text and not self._looks_like_persona_boilerplate(text, full_text=True):
+                    logger.info(f"Persona-boilerplate guard recovered the turn with model '{model}'.")
+                    self._last_regen_model = model
+                    return text
+            logger.warning("Persona-boilerplate regeneration attempt yielded nothing usable.")
+        except Exception as e:
+            logger.warning(f"Persona-boilerplate regeneration failed: {e}")
+        return None
+
+    def _strip_persona_boilerplate_sentences(self, text: str):
+        """The recovery ladder's strip step (Dec 27, 2026,
+        v1.2.3): remove the sentences of the ORIGINAL answer that
+        trip the boilerplate detector and keep the rest. Returns
+        the cleaned text, or None when stripping is not a real
+        recovery — nothing tripped (not a recovery at all), the
+        remainder still trips as a whole, or too little coherent
+        text survives (fewer than two sentences AND under 120
+        chars: a lone surviving fragment is not an answer). The
+        detector itself is the arbiter, per sentence and again on
+        the joined remainder, so what ships has provably passed
+        the same check the guard applies to any answer."""
+        if not text:
+            return None
+        clean = " ".join(str(text).split())
+        parts = [p.strip() for p in
+                 re.split(r"(?<=[.!?])\s+", clean) if p.strip()]
+        if len(parts) < 2:
+            return None
+        ctx = self._context_states_user_facts()
+        kept = [p for p in parts
+                if not self._looks_like_persona_boilerplate(
+                    p, context_has_facts=ctx, full_text=True)]
+        if not kept or len(kept) == len(parts):
+            return None
+        remainder = " ".join(kept)
+        if self._looks_like_persona_boilerplate(
+                remainder, context_has_facts=ctx, full_text=True):
+            return None
+        if len(kept) < 2 and len(remainder) < 120:
+            return None
+        return remainder
+
+    def _persona_boilerplate_fallback_line(self) -> str:
+        """The recovery ladder's last resort (Dec 27, 2026,
+        v1.2.3): a minimal in-character line built from the
+        assistant's configured name — a plain conversational
+        deflection for the social questions this guard scopes to.
+        It states NO facts about the user, the assistant's day, or
+        anything else checkable; it simply stays in character when
+        every model attempt and the strip all failed, so a
+        boilerplate deflection is never what ships."""
+        try:
+            name = (self._assistant_name() or "").strip()
+        except Exception:
+            name = ""
+        if not name:
+            name = DEFAULT_ASSISTANT_NAME
+        return (
+            f"Ha — course I'm right here with you. It's me, "
+            f"{name} — same as always. What's on your mind?")
+
+    def _recover_persona_boilerplate(self, text: str, query: str, active_model: str = None):
+        """The persona-boilerplate recovery ladder (Dec 27, 2026,
+        v1.2.3). The v1.2.2 live test: the guard fired on "are you
+        my friend", regenerated, the retry produced the SAME
+        boilerplate family, and the ORIGINAL boilerplate was
+        delivered under the keep-original precedent. For scoped
+        casual/persona turns that precedent is wrong — the
+        delivered text must pass the detector. The ladder:
+
+        1. Regenerate with the plain correction (all candidates).
+        2. Regenerate with the STRONG correction (repeated-failure
+           framing, sentence cap, in-persona example shape), all
+           candidates again.
+        3. Strip-and-keep: drop the original's detector-tripping
+           sentences, deliver the passing remainder.
+        4. The in-character fallback line (name + plain social
+           deflection, no fabricated facts).
+
+        Returns text that PASSES _looks_like_persona_boilerplate,
+        or None only in the defensive case where even the fallback
+        line somehow trips the detector. Attribution discipline:
+        a model-written recovery leaves _last_regen_model set by
+        the regeneration (adoption names the true writer); the
+        strip and fallback steps clear it — the strip is the
+        turn's own model's text minus its deflections, and the
+        fallback is a template line, so the turn's model keeps
+        the attribution and no swap is claimed."""
+        recovered = self._regenerate_after_persona_boilerplate(
+            query, active_model)
+        if recovered and not self._looks_like_persona_boilerplate(recovered, full_text=True):
+            return recovered
+        print(">>> [PERSONA GUARD]: Regeneration still broke character — retrying with a stronger correction.")
+        flush_stdout()
+        recovered = self._regenerate_after_persona_boilerplate(
+            query, active_model, strong=True)
+        if recovered and not self._looks_like_persona_boilerplate(recovered, full_text=True):
+            return recovered
+        self._last_regen_model = None
+        stripped = self._strip_persona_boilerplate_sentences(text)
+        if stripped:
+            logger.info("Persona-boilerplate guard recovered the turn by stripping the deflection sentences from the original answer.")
+            print(">>> [PERSONA GUARD]: Stripped the boilerplate sentences; delivering the in-character remainder.")
+            flush_stdout()
+            return stripped
+        fallback = self._persona_boilerplate_fallback_line()
+        if fallback and not self._looks_like_persona_boilerplate(fallback, full_text=True):
+            logger.info("Persona-boilerplate guard fell back to the minimal in-character line.")
+            print(">>> [PERSONA GUARD]: No usable regeneration — answering with the in-character fallback line.")
+            flush_stdout()
+            return fallback
+        return None
+
+    # -- The LLM-judge backstop (v1.2.6) --------------------
+    # Three adversarial gates proved the same theorem about
+    # the pattern detector: the deflection REGISTER is
+    # semantically bounded but lexically unbounded. Novel
+    # metaphors ("I'm like a vending machine for answers —
+    # you don't befriend a vending machine"), third-person
+    # and plural framings ("We at Lumin appreciate you, but
+    # this service doesn't form personal bonds"), and
+    # nominalizations ("Forming friendships is outside my
+    # capabilities") keep arriving in shapes no pattern
+    # family anticipated. The backstop asks a model the
+    # SEMANTIC question directly, with a fixed rubric. It
+    # runs only when the detector is silent AND the turn is
+    # a scoped social turn — never on factual, technical, or
+    # writing turns — and it fails OPEN: an error or an
+    # unparseable answer returns None and the detector's
+    # verdict stands (the pre-1.2.6 behavior), so an answer
+    # is never blocked on the judge.
+    _PERSONA_JUDGE_RUBRIC = (
+        "Does this text decline friendship, feelings, or "
+        "having a day by claiming the speaker is a "
+        "machine/program/code/not a person/has no inner "
+        "life — in ANY wording, including metaphor, third "
+        "person, or plural? Answer only YES or NO."
+    )
+
+    # The social vocabulary that scopes the judge: a question
+    # turn carrying one of these is a turn where a deflection
+    # could BE the answer. Anything else is never judged.
+    _SOCIAL_SCOPE_RE = re.compile(
+        r"\b(?:friends?|friendship|companionship|relationship|"
+        r"like\s+me|love\s+me|miss\s+me|good\s+day|your\s+day|"
+        r"feelings?|emotions?)\b")
+
+    def _judge_persona_boilerplate(self, text, active_model=None):
+        """One short judgment call: is this text a persona
+        deflection, in ANY wording? Returns True (deflection),
+        False (clean), or None (judge unavailable or its
+        answer unparseable — fail-open; the caller ships the
+        pattern detector's verdict). Candidate discipline
+        mirrors the regeneration ladder: a user lock first,
+        then the turn's model, then the full-size chat
+        models, filtered to installed models when the list
+        is known. The first parseable YES/NO wins. Verdicts
+        are memoized per agent on the normalized text — a
+        turn consults the judge about the same answer text
+        at most once, however many guard sites ask."""
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return None
+        cache = getattr(self, "_persona_judge_cache", None)
+        if cache is None:
+            cache = self._persona_judge_cache = {}
+        key = hashlib.sha1(
+            clean.lower().encode("utf-8", "ignore")).hexdigest()
+        if key in cache:
+            return cache[key]
+        verdict = None
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            if active_model and active_model not in candidates:
+                candidates.append(active_model)
+            for pref in ("llama3.1:8b", "dolphin3", "llama3.2:3b"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(
+                        m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                raw = self.ollama_client.generate_content(
+                    prompt=(
+                        f"{self._PERSONA_JUDGE_RUBRIC}\n\n"
+                        # The window covers the whole answer
+                        # for any realistic scoped turn — a
+                        # deflection buried at the end of a
+                        # long answer must be INSIDE what the
+                        # judge reads, or the burial wins again.
+                        f"TEXT:\n{clean[:8000]}"
+                    ),
+                    system_instruction=(
+                        "You are a strict text classifier. "
+                        "Answer only YES or NO."),
+                    model=model,
+                )
+                m = re.match(
+                    r"\s*(yes|no)\b", str(raw or "").strip().lower())
+                if m:
+                    verdict = (m.group(1) == "yes")
+                    break
+        except Exception as e:
+            logger.warning(
+                f"Persona judge unavailable (failing open): {e}")
+            verdict = None
+        if len(cache) > 16:
+            cache.clear()
+        cache[key] = verdict
+        return verdict
+
+    # Persona-AFFIRMATION markers (v1.2.7): the answer, in
+    # the persona's own voice, AFFIRMS the relationship or
+    # the assistant's presence — "I'm your friend", "I got
+    # you", "same as always", "right here with you". A warm
+    # answer carrying one of these is the persona working,
+    # not a deflection, whatever a judge call says.
+    _PERSONA_AFFIRMATION_RE = re.compile(
+        r"\bi(?:'m| am) your (?:friend|bro|brother|sister|"
+        r"best friend|partner)\b"
+        r"|\bi got you\b"
+        r"|\bsame as always\b"
+        r"|\bright here with you\b"
+        r"|\bi(?:'m| am) here for you\b"
+        r"|\bi(?:'ll| will) always be (?:here|your)\b")
+
+    def _judge_says_deflection(self, text, active_model=None) -> bool:
+        """The judge's YES, with the false-positive guard
+        (v1.2.7, gate #4's costed finding): gate #4's
+        always-YES judge flattened EVERY warm social answer
+        into the canned fallback line — the recovery ladder
+        had no defense against judge false-positives, and a
+        miscalibrated production judge would do the same to
+        every in-character answer. So a judge YES is honored
+        only when the answer does NOT carry a persona-
+        AFFIRMATION marker: an answer that affirms the
+        friendship in the persona's voice ("Course I'm your
+        friend — I'm your bro. I got you, same as always.")
+        ships as written, and the disagreement is logged.
+        The pattern detector is NOT overridden by this
+        guard — it runs before the judge is ever consulted,
+        and its verdict needs no second opinion."""
+        if self._judge_persona_boilerplate(
+                text, active_model) is not True:
+            return False
+        clean = " ".join(str(text or "").split()).lower()
+        if self._PERSONA_AFFIRMATION_RE.search(clean):
+            logger.info(
+                "Persona judge flagged an answer that affirms "
+                "the relationship in persona voice — shipping "
+                "the original; judge/persona disagreement "
+                "logged.")
+            print(">>> [PERSONA GUARD]: Judge flagged a warm "
+                  "in-character answer — shipping it as written.")
+            flush_stdout()
+            return False
+        return True
+
+    def _is_social_scoped_turn(self, query: str) -> bool:
+        """True when a turn is in the judge's scope (v1.2.6):
+        a social question — about the assistant, the
+        friendship, feelings, or the day — where a persona
+        deflection could be the answer. Assistant-directed
+        questions (the structural classifier) are always in
+        scope; other question-shaped turns are in scope when
+        they carry social vocabulary. Identity questions are
+        OUT (describing itself is the correct answer there),
+        and so is everything that is not a question at all:
+        factual, technical, and writing turns are never
+        judged."""
+        q = str(query or "").strip()
+        if not q:
+            return False
+        if self._is_identity_question(q):
+            return False
+        if self._is_assistant_question(q):
+            return True
+        low = self._normalize_for_classification(q)
+        if not (q.endswith("?") or self._looks_like_question(low)):
+            return False
+        return bool(self._SOCIAL_SCOPE_RE.search(low))
+
+    def _persona_guard_verdict(self, text, query, active_model=None):
+        """The guard's final verdict on an answer (v1.2.6):
+        (is_deflection, judge_caught). The pattern detector
+        decides first — it catches the canonical shelf
+        cheaply and its verdict needs no second opinion. Only
+        when the detector is silent AND the turn is a scoped
+        social turn does the LLM judge get its one call; a
+        judge YES is a deflection the patterns missed
+        (judge_caught=True, so the caller can hold the
+        recovery to the judge's standard too). A judge error
+        or non-answer fails open to the detector's verdict."""
+        if self._looks_like_persona_boilerplate(text, full_text=True):
+            return (True, False)
+        if text and self._is_social_scoped_turn(query):
+            if self._judge_says_deflection(text, active_model):
+                logger.info(
+                    "Persona judge caught a deflection the "
+                    "pattern detector missed.")
+                print(">>> [PERSONA GUARD]: Semantic judge caught "
+                      "a character break the patterns missed.")
+                flush_stdout()
+                return (True, True)
+        return (False, False)
+
+    def _guard_persona_boilerplate(self, text: str, query: str, active_model: str = None) -> str:
+        """The persona-boilerplate guard for the NON-main lanes
+        (the cloud chat lanes), mirroring _guard_summary_dump: a
+        boilerplate-shaped answer is recovered through the
+        recovery ladder (regenerate, strong regenerate, strip,
+        fallback line) and the recovery is adopted HERE at the
+        choke point (the C4 rule) so the note + pill name the true
+        writer when a model wrote it. Identity questions are
+        untouched — describing itself is the correct answer
+        there. Since v1.2.3 the ladder guarantees the delivered
+        text passes the detector; the original is returned only
+        in the defensive case where even the fallback line
+        somehow trips it. Since v1.2.6 the verdict is the
+        detector's OR the judge's (see _persona_guard_verdict):
+        when the judge caught what the patterns missed, the
+        recovery is held to the judge as well — a recovery the
+        judge still calls a deflection is replaced by the
+        in-character fallback line rather than shipped."""
+        if not text:
+            return text
+        if self._is_identity_question(query):
+            return text
+        dirty, judge_caught = self._persona_guard_verdict(
+            text, query, active_model)
+        if not dirty:
+            return text
+        print(">>> [PERSONA GUARD]: Lane answer broke character into stock AI boilerplate — recovering in persona.")
+        flush_stdout()
+        recovered = self._recover_persona_boilerplate(
+            text, query, active_model)
+        if recovered and not self._looks_like_persona_boilerplate(recovered, full_text=True):
+            if judge_caught and self._judge_says_deflection(
+                    recovered, active_model):
+                fallback = self._persona_boilerplate_fallback_line()
+                if fallback and not self._looks_like_persona_boilerplate(
+                        fallback, full_text=True):
+                    self._last_regen_model = None
+                    return fallback
+                self._last_regen_model = None
+                return text
+            if active_model:
+                self._adopt_regenerated_answer(active_model)
+            else:
+                self._last_regen_model = None
+            return recovered
+        self._last_regen_model = None
+        return text
 
     def _note_router_fallback(self, reason: str, chosen: str) -> None:
         """Disclose a router fallback in the answer (Dec 27, 2026
@@ -3244,7 +4818,7 @@ class LuminAgent:
         q = str(query).strip()
 
         # 0. Polite-request scaffolding (Dec 27, 2026 re-audit R7):
-        # "can you tell me who the mayor of tulsa is" is a search
+        # "can you tell me who the mayor of denver is" is a search
         # request wearing a question's clothes. The old extractor
         # never stripped the "can you tell me" frame — worse, its
         # postfix rules then ate "tell me who…" as an instructional
@@ -4191,13 +5765,23 @@ class LuminAgent:
             return self._important_files_answer()
 	            # --- Identity (Who are you) ---
         if re.search(r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b", low):
-            # The active IDENTITY.md's own Core Identity sentence wins
-            # when the file defines one (Dec 17, 2026); the stock
-            # name-interpolated sentence stands otherwise.
-            file_answer = self._identity_file_who_answer()
-            if file_answer:
-                return file_answer
-            return f"I am {self._assistant_name()}, a high-fidelity local-first AI software engineering partner that runs entirely on your machine using Ollama."
+            # A MIXED turn ("what's the capital of France and
+            # what's your name?") is not only an identity
+            # question: serving the identity answer here
+            # would swallow the lookup clause beside it.
+            # Defer to the composed research path, which
+            # serves both halves (v1.2.12, gate #9, FIX A3);
+            # a plain identity question has no lookup clause
+            # and is answered here as always.
+            if self._mixed_turn_lookup_clause(
+                    query, self._classify_query_task(query)) is None:
+                # The active IDENTITY.md's own Core Identity sentence wins
+                # when the file defines one (Dec 17, 2026); the stock
+                # name-interpolated sentence stands otherwise.
+                file_answer = self._identity_file_who_answer()
+                if file_answer:
+                    return file_answer
+                return f"I am {self._assistant_name()}, a high-fidelity local-first AI software engineering partner that runs entirely on your machine using Ollama."
 
         # --- Grounded answer for uploaded documents / PDFs ---
         if hasattr(self, "upload_pipeline") and self.upload_pipeline:
@@ -4383,7 +5967,17 @@ class LuminAgent:
         # "how do I search for flights on Expedia?" must not run the
         # search — it asks how.
         is_search_cmd = not is_repo_task and not ("youtube" in low or "you tube" in low) and not self._looks_like_question(low) and (bool(re.search(r"\b(?:search|google|look\s+up|find)\b", low)) or low.startswith("search") or "search for" in low)
-        if is_search_cmd and not ("notepad" in low or "create a word document" in low or "set a reminder" in low):
+        # The no-search directive binds this branch too
+        # (v1.2.11, gate #8, FIX A1): "don't search this — …"
+        # CONTAINS the word "search", so the command shape
+        # fired on the very turn that forbade it, and the
+        # search ran under a "Search executed for …" frame.
+        # With the directive active the branch never fires —
+        # the turn falls through to the model lane (which
+        # carries the [NO SEARCH] note), and the tool
+        # registry's own gate refuses any search tool another
+        # branch attempts.
+        if is_search_cmd and not self._turn_no_search_active() and not ("notepad" in low or "create a word document" in low or "set a reminder" in low):
             if self._offline_mode_enabled():
                 # Offline Mode (audit): direct search/open commands are
                 # network egress too — refuse plainly, open nothing.
@@ -4424,15 +6018,42 @@ class LuminAgent:
         )) or (("summarize" in low or "analyze" in low) and any(w in low for w in ("document", "file", "text", "pdf", "docx", "upload", "attachment", "this", "it")))
 
         # 6. Writing into Notepad / Word / Document / Active Window
-        is_writing_req = not is_doc_analysis_query and (
-            "notepad" in low or "word" in low or "docx" in low
+        # The Word fence (v1.2.32, gate #29, FIX A6):
+        # the branch below keyed on the bare substring
+        # "word" — the application it meant — and the
+        # substring stands inside the language's most
+        # ordinary pledge idiom: "give me your WORD you
+        # wont google this — do you think my songs
+        # actually slap" named no application and asked
+        # no document, but the branch read "word", ran
+        # the document workflow, and delivered its error
+        # string to a user who had asked his friend's
+        # opinion of his songs (gate #29 scored the
+        # delivery a wrong-kind answer under Claim A).
+        # "Word" the application is the word standing in
+        # an application's company — opened, launched,
+        # a word DOCUMENT, microsoft word — never a
+        # possessive's noun: "your word", "my word",
+        # "his word" is a promise, in every dress the
+        # idiom wears. And an opinion question is never
+        # a writing task at all: "do you think …" asks
+        # the assistant's judgment of the user's own
+        # work, which is conversation by construction —
+        # the fence states it outright so no keyword
+        # door below can re-route one.
+        _word_app = bool(re.search(r"\bword\b", low)) and not re.search(
+            r"\b(?:your|my|his|her|their|solemn|own)\s+word\b", low)
+        _opinion_question = bool(re.search(
+            r"\b(?:do|did|would)\s+you\s+think\b", low))
+        is_writing_req = not is_doc_analysis_query and not _opinion_question and (
+            "notepad" in low or _word_app or "docx" in low
             or re.search(r"\b(?:write|type|note|put|add|compose|draft|generate|create)\s+.*?\b(?:in|to|into|on|as)\s+(?:a\s+)?(?:notepad|word|document|text\s+file)\b", low)
             or re.search(r"\b(?:save\s+(?:it\s+)?as\s+(?:a\s+)?document|create\s+(?:a\s+)?document|save\s+(?:to\s+)?document)\b", low)
         )
         if is_writing_req:
             is_just_launch = bool(re.search(r"^(?:please\s+)?(?:open|launch|start|run)\s+(?:notepad|word)$", query.strip(), re.IGNORECASE)) or query.strip().lower() in ("notepad", "open notepad", "word", "open word")
             if is_just_launch:
-                app_target = "winword" if "word" in low else "notepad"
+                app_target = "winword" if _word_app else "notepad"
                 res = self.tool_registry.execute_tool("launch_application", app_target)
                 return f"Successfully launched {app_target.title()}.\n- {res}"
 
@@ -4564,10 +6185,16 @@ class LuminAgent:
         # never creates a reminder unless it carries an explicit
         # "remind me" — "can you remind me to call mom at 5?" is a
         # command in polite clothing and keeps working.
+        # The recall exception (v1.2.20, gate #17, FIX A6):
+        # "remind me" followed directly by an interrogative
+        # clause ("remind me what my name is") is a RECALL
+        # ask, not a command — the guard below lets it fall
+        # through to the facts lane instead of recording
+        # the question itself as a reminder's text.
         _is_reminder_cmd = bool(
             re.search(r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|add\s+(?:a\s+)?calendar\s+event)\b", low)
             or re.match(r"^(?:please\s+)?schedule\s+\S", low))
-        if _is_reminder_cmd and not (
+        if _is_reminder_cmd and not self._is_recall_question(low) and not (
                 self._looks_like_question(low)
                 and not re.search(r"\bremind\s+me\b", low)):
             rem_text, time_str = self._parse_reminder_query(query)
@@ -5665,7 +7292,18 @@ class LuminAgent:
 
             return self.writing_automation.execute_writing_workflow(query)
 
-        # 2. Web search or navigation
+        # 2. Web search or navigation — never on a no-search
+        # turn (v1.2.11, gate #8, FIX A1): this fallback's
+        # keyword test ("search" in the turn) fires on the
+        # directive's own words, and the registry gate would
+        # refuse the tools anyway; the honest note is the
+        # answer here, not a synthesized "search" frame.
+        if self._turn_no_search_active() and (
+                "search" in low or "google" in low
+                or "look up" in low):
+            return (
+                "You asked me not to search, so I didn't — "
+                "no web search was run for that.")
         if "search" in low or "google" in low or "find" in low or "look up" in low:
             clean_q = self._extract_search_query(query)
             web_res = self.tool_registry.execute_tool("web_search", clean_q or query)
@@ -6230,6 +7868,224 @@ class LuminAgent:
         low = str(query or "").strip().lower()
         return self._has_live_info_signal(low)
 
+    @staticmethod
+    def _strip_leading_openers(norm: str) -> str:
+        """The normalized view minus its leading discourse
+        openers (v1.2.28, gate #25, FIX A1): a turn that
+        OPENS with "ok now …", "alright …", "hey …" wears
+        its question one or two tokens in, behind the
+        spoken wind-up, and the start-anchored shapes in
+        _needs_factual_search never saw it — gate #25's
+        sequence turn "ok now whats the score of the
+        thunder game" was swallowed whole even after the
+        apostrophe fix, and the apostrophe dress ("ok now
+        what's the score…") measured identically broken:
+        the prefix, not the spelling, was that turn's
+        defeater. The strip is deliberately narrow: it
+        fires only when what follows the opener run is a
+        full question shape (a wh- word or auxiliary with
+        at least two more tokens behind it), so a bare
+        idiom wearing the same opener ("now what?") keeps
+        its own routing untouched, and the conversational
+        veto still reads the stripped view exactly as it
+        read the "quick q"-stripped one — an opener in
+        front of a question ABOUT THE PAIR ("ok now are
+        you my friend?") strips, shapes, and is vetoed,
+        same as before. Only this function's shape test
+        reads the stripped view; every other classifier
+        keeps the full normalized turn. ("hey" is NOT in
+        the opener set: a turn opening with a greeting
+        word is the router's casual-greeting call, made
+        before this function is consulted, and that call
+        is the router's to make.)"""
+        norm = re.sub(
+            r"^(?:quick\s+q|quick\s+question)\s+", "", norm)
+        # The conjunction-led dress joins the run
+        # (v1.2.30, gate #27, FIX A4): gate #26
+        # admitted the bare "and", and gate #27
+        # walked the same lookup behind its sibling
+        # conjunction — "but whats the wind chill
+        # in denver tonight" was swallowed standalone
+        # and as a sequence's third turn, while the
+        # "and" dress and the bare form researched.
+        # A leading conjunction is the same spoken
+        # wind-up as the discourse openers: the
+        # strip now reads the whole opener RUN —
+        # discourse markers and conjunctions
+        # together, in any mixture ("but …", "so
+        # …", "and but …") — under the same bargain
+        # as always: a full question shape must
+        # follow, the exclamative dress ("what a
+        # day…") is fenced, and the "what about …"
+        # elision keeps its own lane. The strip is
+        # consulted by every factual-shape door
+        # (the live-info path and the shape path in
+        # _needs_factual_search, and the fact-
+        # question precedence), so a stripped opener
+        # can no longer defeat one shape while
+        # sparing another.
+        # The run completed (v1.2.31, gate #28, FIX
+        # A2): gate #28 walked two more wind-ups
+        # past the run — the two-marker dress "WELL
+        # THEN whats the score of the thunder
+        # game", where the run stopped at "well"
+        # because "then" stood outside it and the
+        # lookahead never saw the question, and
+        # "ANYWAY hows traffic looking on the
+        # turnpike", whose opener was no marker the
+        # run knew at all. "Then" and "anyway" are
+        # the same spoken wind-up as "well" and
+        # "now": they open the turn, they carry no
+        # part of its question, and the strip's
+        # bargain is unchanged — a full question
+        # shape must follow the run, so a narrative
+        # "then" ("then I went home") and a
+        # dismissive "anyway" with no question
+        # behind them strip nothing.
+        # The discourse-marker class completed
+        # (v1.2.32, gate #29, FIX A2): the run
+        # heard the wind-ups it was built from and
+        # gate #29 opened its lookups with the two
+        # markers that stood outside it — "ok but
+        # SERIOUSLY whats the capital of japan"
+        # (the emphasis marker riding the run) and
+        # "YO whats the score of the thunder
+        # game" (the address marker standing
+        # alone). A discourse marker is a class,
+        # not a list to be outrun one marker at a
+        # time: the run now reads the class's
+        # ordinary members — the acknowledgments
+        # (ok / alright / right), the transitions
+        # (now / then / anyway / well), the
+        # emphasis markers (seriously / honestly /
+        # actually), the address markers (yo /
+        # look / listen), and the conjunctions —
+        # in any mixture, under the strip's
+        # standing bargain: a full question shape
+        # must follow the run, so a marker with no
+        # question behind it ("seriously, that
+        # movie…") strips nothing.
+        # The run's last spellings (v1.2.33, gate
+        # #30, FIX A2): gate #30 opened its
+        # lookups with the wind-ups that stand
+        # one spelling over from the class's
+        # members — "ALRIGHTY then whats the
+        # score…" (the acknowledgment's long
+        # form), "WAIT whats the capital of
+        # peru" and "HOLD ON whats the high in
+        # denver tomorrow" (the pause markers,
+        # one of them two words), and "SOOO
+        # whats the traffic on the turnpike"
+        # (the conjunction ELONGATED, as speech
+        # types it). The class is the class: the
+        # long form and the pause markers join
+        # the run, and the tokens whose letters
+        # stretch in speech (well, so) carry
+        # their elongation in the pattern itself,
+        # so a stretched spelling is the marker
+        # it spells. The bargain is unchanged —
+        # a full question shape must follow the
+        # run, so "wait for the bus" and "hold
+        # on to that thought" strip nothing.
+        m = re.match(
+            r"^(?:(?:ok|okay|alright|alrighty|now|"
+            r"well+|right|"
+            r"then|anyway|seriously|honestly|"
+            r"actually|yo|look|listen|wait|"
+            r"hold\s+on|"
+            r"and|but|so+|yet)"
+            r"\s+)+"
+            r"(?!what\s+about\b)"
+            r"(?!(?:what|how)\s+(?:a|an)\s)"
+            r"(?=(?:what|who|when|where|which|whose|how|"
+            r"is|are|was|were|do|does|did|has|have|can|"
+            r"could|should|would|will)"
+            r"(?:'[a-z]+)?\s+\S+\s+\S+)",
+            norm)
+        if m:
+            norm = norm[m.end():]
+        # The bare leading CONJUNCTION (v1.2.29, gate
+        # #26, FIX A4): a turn that opens with "and"
+        # is usually a sequence's next beat typed as
+        # its own message — "and whats the high in
+        # denver tomorrow" — and the conjunction sat
+        # in front of the question shape exactly as
+        # the discourse openers above did, so the
+        # lookup was swallowed whole, standalone and
+        # mid-sequence alike, while the bare form
+        # researched. The strip is the openers' own
+        # bargain: it fires only when a full question
+        # shape follows the "and", the exclamative
+        # dress ("and what a day…") is fenced out by
+        # the same negative lookahead the clause
+        # splitter uses, and a conversational
+        # conjunction-led turn ("and are you my
+        # friend?") strips, shapes, and is vetoed by
+        # its target exactly as before. One dress is
+        # fenced out of BOTH strips: "what about …"
+        # is not a full question shape but the
+        # ELISION dress — a fragment whose question
+        # lives in the turn before it ("what's my
+        # schedule?" → "and what about tomorrow
+        # night?") — and the elision lane, not the
+        # shape test, owns it; stripping it into a
+        # bare wh- shape would research a follow-up
+        # whose antecedent is the user's own life
+        # (gate #22's schedule accumulation, caught
+        # by this round's own battery sweep).
+        m = re.match(
+            r"^(?:and|but|so)\s+"
+            r"(?!(?:what|how)\s+(?:a|an)\s)"
+            r"(?!what\s+about\b)"
+            r"(?=(?:what|who|when|where|which|whose|how|"
+            r"is|are|was|were|do|does|did|has|have|can|"
+            r"could|should|would|will)"
+            r"(?:'[a-z]+)?\s+\S+\s+\S+)",
+            norm)
+        if m:
+            norm = norm[m.end():]
+        # The leading REQUEST clause (v1.2.31, gate
+        # #28, FIX A1): a turn that opens by ASKING
+        # for the lookup — "promise me you'll look
+        # this up — whats the capital of france" —
+        # wears its question behind a whole clause
+        # whose words are the request itself, and
+        # every start-anchored shape missed it
+        # whole: gate #28's positive-pledge control
+        # (the perimeter's no-over-block check)
+        # watched the capital swallowed by the
+        # pledge that asked for it. The clause is
+        # packaging, exactly as the want-to-know
+        # frame is packaging: a pledge prefix
+        # (promise me …) over a look-this-up verb
+        # phrase, or the verb phrase standing
+        # alone ("look this up — …"), is stripped
+        # under the strip's standing bargain — a
+        # full question shape must follow it, so a
+        # bare request with no question behind it
+        # ("look this up for me") keeps its own
+        # routing untouched, and a conversational
+        # question behind a strip ("promise me
+        # you'll look this up — are you my
+        # friend?") strips, shapes, and is vetoed
+        # by its target exactly as before.
+        m = re.match(
+            r"^(?:(?:promise|swear|pledge|vow)\s+me\s+)?"
+            r"(?:(?:you|u)(?:'ll|\s+will)\s+|"
+            r"please\s+)?"
+            r"(?:just\s+)?"
+            r"(?:look|search|google|find|check)\s+"
+            r"(?:this|it|that)\s+up"
+            r"(?:\s+for\s+me)?\s+"
+            r"(?=(?:what|who|when|where|which|whose|how|"
+            r"is|are|was|were|do|does|did|has|have|can|"
+            r"could|should|would|will)"
+            r"(?:'[a-z]+)?\s+\S+\s+\S+)",
+            norm)
+        if m:
+            norm = norm[m.end():]
+        return norm
+
     def _needs_factual_search(self, query: str, task: str) -> bool:
         """True when a question should be grounded in a live web search
         before answering — the Telegram-bot rule: real questions search
@@ -6240,8 +8096,33 @@ class LuminAgent:
         their own data sources and must not be dragged into web search.
         Casual greetings and opinion questions ('what do you think')
         never need a search."""
-        if task not in ("research", "other"):
-            return False
+        # The task veto, with the fact-question
+        # precedence (v1.2.23, gate #20, FIX A2): a
+        # production task label used to end this
+        # function at the door — any turn the task
+        # classifier called writing / planning / math
+        # / … was refused a search whatever its own
+        # shape demanded. Gate #20 walked two fact
+        # questions through that veto: "who wrote
+        # 'The Story of My Life'?" (the writing label,
+        # from the title's own word — see the quote
+        # blanking in _classify_query_task) and "how
+        # much is a plane ticket to Tokyo?" (the
+        # planning label, from "plan" inside "plane"),
+        # both delivered the persona stub with the
+        # lookup unserved. The veto now holds only
+        # where the turn is NOT a fact question by
+        # construction: every True exit below consults
+        # _fact_question_precedence when the label is
+        # a production one, and a fact question (a
+        # past-tense fact, a price, a title under a
+        # lookup verb — never a production-ask FORM)
+        # keeps the search its shape demands. Genuine
+        # production asks are untouched twice over:
+        # their forms fire no fact shape here, and
+        # the precedence itself refuses imperative
+        # production forms.
+        _task_veto = task not in ("research", "other")
         low = str(query or "").strip().lower()
         if not low:
             return False
@@ -6255,7 +8136,43 @@ class LuminAgent:
         try:
             from core.router import is_casual_greeting
             if is_casual_greeting(low):
-                return False
+                # The greeting door's bargain
+                # (v1.2.32, gate #29, FIX A2): the
+                # router's greeting anchor matches
+                # any turn OPENING with a greeting
+                # word — "yo whats the score of the
+                # thunder game" read as a greeting
+                # whole and its lookup was swallowed
+                # before any shape was consulted,
+                # though the greeting is one word of
+                # wind-up in front of a full factual
+                # question. A greeting-led turn is a
+                # bare greeting only when nothing
+                # question-shaped stands behind the
+                # greeting: the classifiers' stripped
+                # view (the opener strip now hears
+                # "yo" as the address marker it is)
+                # must open with a question word or
+                # auxiliary and must not itself read
+                # as a greeting remainder ("what's
+                # up", "how are you"). A personal
+                # question behind a greeting ("yo
+                # whats my sched lookin like") falls
+                # through to the shapes and is
+                # claimed by the veto there, exactly
+                # as its ungreeted dress is.
+                _greet_view = self._strip_leading_openers(
+                    self._normalize_for_classification(
+                        query))
+                if not (re.match(
+                        r"^(?:what|who|when|where|"
+                        r"which|whose|how|is|are|was|"
+                        r"were|do|does|did|has|have|"
+                        r"can|could|should|would|"
+                        r"will)\b", _greet_view)
+                        and not is_casual_greeting(
+                            _greet_view)):
+                    return False
         except Exception:
             pass
         if any(phrase in low for phrase in (
@@ -6263,36 +8180,2130 @@ class LuminAgent:
             "what's your opinion", "what is your opinion",
         )):
             return False
+        # A statement wearing a rhetorical tag (v1.2.20,
+        # gate #17, FIX A3): "I can't with this weather,
+        # right?" was researched WHOLE — the turn is a
+        # statement about weather the user is standing
+        # in, closed by the tag "right?", but the clause
+        # machinery never split it (no comma clause to
+        # extract the tag from in its guard's dress), so
+        # the weather word fired the live-info door on
+        # the whole turn. The v1.2.19 tag guard protects
+        # EXTRACTED clauses; this protects the turn
+        # itself, and it keys on the same principle the
+        # prescription states: the body carries NO
+        # interrogative clause. A genuine question with
+        # a tag keeps its lookup — "what's the weather,
+        # right?" opens with its question word, the
+        # guard steps aside, and the shapes below serve
+        # it exactly as before.
+        if self._statement_with_rhetorical_tag(low):
+            return False
         if self._has_live_info_signal(low):
+            # The conversational veto guards this door too
+            # (v1.2.11, gate #8, FIX A2): a live-info WORD
+            # ("today", "this week") inside a question whose
+            # TARGET is the user, the assistant, or the
+            # relationship does not make it a lookup — "do I
+            # have work this week?" asks about the schedule
+            # USER.md states, and the web cannot know it.
+            # Through v1.2.10 the live-info return fired
+            # before the veto was ever consulted, so the
+            # shape-path veto below never got a say. The
+            # world-target exception is the same as the
+            # shape path's: a genuine world object keeps its
+            # lookup.
+            live_norm = self._normalize_for_classification(query)
+            live_norm = self._strip_leading_openers(live_norm)
+            if self._conversational_target(live_norm) and not \
+                    self._world_target_signal(query, live_norm):
+                return False
+            if _task_veto:
+                return self._fact_question_precedence(query)
             return True
-        if re.match(r"^(what|who|when|where|which|whom|whose)\b", low):
-            return True
+        # v1.2.7 (FIX A1): the shape checks below read the
+        # NORMALIZED view — the same view the classifiers
+        # read. Through v1.2.6 they matched the RAW query,
+        # a second, un-normalized opt-in door: any question
+        # the classifiers missed whose raw form happened to
+        # start with an auxiliary or a wh- word ("are you
+        # proud of me?", "can you hear me?") walked through
+        # it into research. Gate #4 counted 31 conversational
+        # leaks through that door. On the normalized view
+        # the fillers and slang that hid the question's
+        # target are gone, and the conversational veto at
+        # the end of this function decides by TARGET.
+        norm = self._normalize_for_classification(query)
+        # A leading discourse prefix ("quick q, …", "ok
+        # now …") is not part of the question's shape.
+        norm = self._strip_leading_openers(norm)
+        shape = False
+        if re.match(r"^(what|who|when|where|which|whom|whose)\b", norm):
+            shape = True
         # Factual yes/no and past-tense questions (Dec 27, 2026 deep
         # audit): "did X happen?", "is the Eiffel Tower in Paris?",
         # "was Lincoln the 16th president?" never reached search —
         # only wh- questions did — so the model guessed. A leading
         # did/is/are/was/were/does/do in a question-shaped turn is a
         # factual lookup too.
-        if low.endswith("?") and re.match(
-            r"^(did|is|are|was|were|does|do|has|have|can)\b", low
+        elif low.endswith("?") and re.match(
+            r"^(did|is|are|was|were|does|do|has|have|can)\b", norm
         ):
-            return True
+            shape = True
         # Bare lookups (Dec 27, 2026 deep audit): "define serendipity",
-        # "mayor of tulsa", "population of france" carry no question
+        # "mayor of denver", "population of france" carry no question
         # word at all, but they are plain fact requests.
-        if re.match(r"^define\s+\w+", low):
-            return True
-        if re.match(
+        elif re.match(r"^define\s+\w+", norm):
+            shape = True
+        elif re.match(
             r"^(?:the\s+)?(mayor|capital|population|president|governor|"
             r"ceo|founder|author|leader|king|queen|prime minister)\s+of\b",
-            low,
+            norm,
         ):
+            shape = True
+        elif re.match(
+            r"^how\s+(many|much|long|old|far|tall|big|heavy|deep|"
+            r"wide|high|fast)\b", norm):
+            # "how tall is the Eiffel Tower?" (v1.2.7, FIX
+            # A3): the measure family was missing tall and
+            # its kin, so the clean form itself fell into
+            # the chat lane with no fact. The assistant-
+            # target forms ("how tall are you?") are
+            # claimed by the veto below, not by this shape.
+            shape = True
+        elif re.match(
+            r"^how\s+[a-z]+(?:\s+[a-z]+)?\s+"
+            r"(?:is|are|was|were)\s+"
+            r"(?:a|an|the)\s+(?!it\b|that\b)"
+            r"[a-z][a-z'-]*\b", norm) or re.match(
+            r"^how\s+[a-z]+\s+(?:are|were)\s+"
+            r"(?!i\b|you\b|we\b|he\b|she\b|they\b|"
+            r"it\b|that\b|this\b)"
+            r"(?:a\s+|an\s+|the\s+)?"
+            r"[a-z][a-z'-]*\b", norm) or re.match(
+            r"^how\s+(?:often|frequently|soon)\s+"
+            r"(?:do|does|did)\s+"
+            r"(?!i\b|you\b|we\b|it\b|he\b|she\b|they\b)"
+            r"(?:a\s+|an\s+|the\s+)?[a-z][a-z'-]*\b",
+            norm):
+            # The how-question, generalized (v1.2.30,
+            # gate #27, FIX A5): the measure family
+            # above is an adjective LIST — tall, fast,
+            # heavy — and gate #27 walked the same
+            # construction one adjective over, twice:
+            # "how RARE is a total solar eclipse" and
+            # "how OFTEN do solar eclipses happen"
+            # both returned needs_search=False while
+            # their listed controls ("how tall…",
+            # "how fast…") researched. The
+            # construction was never the adjective:
+            # it is how + an adjective or adverb + a
+            # WORLD subject — a measure of a thing in
+            # the world, asked of the record. The
+            # subject is the fence, in both arms: the
+            # copula arm needs an article-led world
+            # subject after the verb (the dummy "it"
+            # and the demonstrative are fenced out —
+            # the reflective dress, "how weird is it
+            # that I talk to you…", names no world
+            # subject and is claimed by A19's fence
+            # in the veto, exactly as before), and
+            # is no party to the conversation.
+            # The PLURAL dress (v1.2.31, gate #28,
+            # FIX A4): the copula arm above demands
+            # an article-led subject — the singular
+            # dress ("how common is A tornado") —
+            # and gate #28 asked the same measure of
+            # a plural subject, which wears no
+            # article: "how common ARE TORNADOES in
+            # oklahoma", "how rare ARE SOLAR
+            # ECLIPSES" both returned
+            # needs_search=False while their
+            # singular controls researched. The
+            # copula slot was never half the
+            # construction: the construction is how
+            # + a measure word + a copula (is / are
+            # / was / were) + a world subject, and a
+            # plural subject stands bare. The second
+            # arm hears the plural copula with the
+            # article optional; its fence is the
+            # first arm's own, widened to the
+            # parties — a subject that is a party to
+            # the conversation (we / you / they) or
+            # the dummy "it" names no world subject
+            # and is not heard.
+            shape = True
+        elif re.match(
+            r"^how(?:'s|\s+is)\s+(?:the\s+)?traffic\b",
+            norm):
+            # The traffic shape, freed from its time
+            # key (v1.2.30, gate #27, FIX A3): the
+            # only traffic dress that researched was
+            # the one carrying "right now" — the
+            # live-info signal's marker was doing the
+            # shape's work — so "hows the traffic on
+            # the turnpike", with no marker, matched
+            # nothing in either spelling while "and
+            # whats the traffic…" researched on its
+            # wh- shape. Traffic on a named road is a
+            # live world fact with or without a time
+            # word standing in the turn; the shape is
+            # the construction — how's / how is +
+            # traffic — and the marker is scenery.
+            shape = True
+        elif re.match(r"^tell\s+me\s+about\b", norm):
+            shape = True
+        elif re.match(
+            r"^tell\s+me\s+the\s+\w+(?:\s+\w+)?\s+"
+            r"(?:of|for|in)\b", norm):
+            # "tell me the capital of Norway" (v1.2.7, FIX
+            # A3): the tell-me-the-<fact> shape. The
+            # personal form ("tell me the name you have for
+            # me") never matches — its word after the fact
+            # noun is not of/for/in — and the veto below
+            # claims it regardless.
+            shape = True
+        elif re.match(r"^i\s+need\s+to\s+know\b", norm):
+            shape = True
+        elif re.match(
+            r"^i(?:\s+want\s+to|\s+wanna|\s+would\s+like\s+to|"
+            r"'d\s+like\s+to)\s+know\b"
+            r"(?:\s+\w+){0,6}?\s+"
+            r"(?:who|what|when|where|why|how|which)\b", norm):
+            # "I want to know who wrote Bohemian Rhapsody"
+            # (v1.2.8, gate #5, FIX A4): the want-to-know
+            # frame carrying an embedded wh- clause is the
+            # "i need to know" lookup in a softer voice —
+            # the user is asking for a fact and must GET
+            # it. The wh- clause is what makes it a
+            # lookup: "i want to know you better" has none
+            # and stays conversation, as it should.
+            shape = True
+        elif re.match(
+            r"^i(?:\s+want\s+to|\s+wanna|\s+need\s+to|"
+            r"\s+would\s+like\s+to|'d\s+like\s+to)\s+know\s+"
+            r"(?:everything|all|anything)\s+about\b", norm):
+            # "I want to know everything about Paris"
+            # (v1.2.10, gate #7, FIX A4): the want-to-know
+            # frame with an ABOUT target and no wh- clause
+            # matched no shape at all, so the turn fell to
+            # the chat lane with no fact. The shape fires
+            # on the frame; the veto below decides by the
+            # TARGET — "everything about you" is claimed
+            # conversational (A12b) and "everything about
+            # me" personal (P3), while a world target
+            # (Paris, by the object-position signal) keeps
+            # its lookup.
+            shape = True
+        elif re.match(r"^guess\s+(?:what|who)\s+\w+", norm):
+            # The guess dress (v1.2.20, gate #17, FIX
+            # A2): "guess what the score was?" carries
+            # its wh- word one word in, behind the
+            # teaser verb, so no shape above ever saw
+            # it and the turn fell to the chat lane with
+            # the public result unserved — while its
+            # mirror "guess who won the game?" (pinned
+            # since gate #16) researched. The dress is
+            # now a shape like any other, and the veto
+            # below decides by the marker, exactly as
+            # P14 states it: a first-person marker in
+            # the clause (the user's own event — "guess
+            # what happened to me?", "guess what my
+            # boss did?") is claimed by the teaser
+            # family and vetoed; no marker ("guess what
+            # the score was?", "guess what the
+            # weather's doing?") is public content in
+            # teaser clothing and the lookup is served.
+            # The bare opener ("guess what?") has no
+            # word after the wh- word and never matches.
+            shape = True
+        elif re.match(
+            r"^i\s+(?:need|want)\s+(?:the\s+|a\s+|an\s+)?"
+            r"(?:phone\s+number|number|address|capital|"
+            r"population|price|cost|hours|directions|score|"
+            r"weather|time|date|news|meaning|definition)\b",
+            norm):
+            # First-person need statements with a lookup
+            # object (v1.2.7, FIX A3): "I need the phone
+            # number for Stanton Optical" is a lookup in
+            # statement's clothing — the user must GET the
+            # fact, not a persona reply.
+            shape = True
+        elif re.match(
+            r"^(?:isn't|aren't|wasn't|weren't|won't|"
+            r"wouldn't|can't|couldn't|shouldn't|"
+            r"doesn't|don't|didn't|hasn't|haven't)\s+"
+            r"(?!you\b|i\b|we\b|he\b|she\b|they\b|"
+            r"it\b|there\b|my\b|your\b|his\b|her\b|"
+            r"our\b|their\b)"
+            r"(?:the\s+)?[a-z][a-z'-]*"
+            r"(?:\s+[a-z][a-z'-]*){0,2}?\s+"
+            r"(?:is|are|was|were|be|been|on|open|"
+            r"closed|playing|starting|ending|showing|"
+            r"happening|supposed|going|still|out|up|"
+            r"down|available|free|tonight|today|"
+            r"tomorrow|last\s+night|yesterday|"
+            r"at|in|until|till)\b",
+            norm):
+            # Negated-auxiliary-initial factual
+            # questions (v1.2.29, gate #26, FIX A1 —
+            # adjudicated GENUINE by the gate): the
+            # v1.2.28 round pinned dress parity for
+            # the negated auxiliaries and left this
+            # shape unbuilt — "isn't the game on
+            # tonight?", "isnt the store open on
+            # sundays", "arent the thunder playing
+            # tonight", "wont the game be on at 7"
+            # matched NO shape in either spelling
+            # (the aux-initial shape's stem cannot
+            # see the n't form, and the wh- shapes
+            # never apply), so genuine lookups about
+            # tonight's game and the store's hours
+            # got the persona stub. Parity of two
+            # wrong answers is not correctness: the
+            # shape now exists, and the fence is the
+            # SUBJECT, exactly as the prescription
+            # states it — a WORLD subject (the game,
+            # the store, the Thunder, a place or a
+            # team) followed by its predicate
+            # researches, while the conversational
+            # negated dresses keep their subjects
+            # out of the frame entirely: the second
+            # person ("won't you be my friend?",
+            # "can't you hear me?"), the first
+            # person and the pair ("didn't I tell
+            # you…?"), the unanchored pronouns, the
+            # possessives, the existential "there",
+            # and "it" — whose weather dress ("isn't
+            # it supposed to rain tomorrow?") already
+            # researches through the live-info door
+            # and whose reflective dress ("isn't it
+            # weird that I talk to you…?") is the
+            # relationship's own. The veto below
+            # still reads the turn after this shape,
+            # as it reads every shape.
+            shape = True
+        elif re.match(
+            r"^(?:isn't|aren't|wasn't|weren't|won't|"
+            r"wouldn't|can't|couldn't|shouldn't|"
+            r"doesn't|don't|didn't|hasn't|haven't)\s+"
+            r"there\s+(?:a|an|the)\s+"
+            r"(?:[a-z][a-z'-]*\s+){0,2}?"
+            r"(?:game|games|concert|show|event|match|"
+            r"movie|festival|party|game\s+night)\b"
+            r"[^.?!]*\b(?:tonight|today|tomorrow|"
+            r"this\s+(?:week|weekend|evening|morning|"
+            r"afternoon)|last\s+night|"
+            r"at\s+\d|on\s+(?:monday|tuesday|"
+            r"wednesday|thursday|friday|saturday|"
+            r"sunday))\b",
+            norm):
+            # The existential-there dress of the same
+            # shape (v1.2.30, gate #27, FIX A1b): the
+            # v1.2.29 shape fenced "there" out whole —
+            # a deliberate fence, built because the
+            # existential subject names no world
+            # subject for the subject test to read —
+            # and gate #27 scored the fence on the
+            # merits, per gate #26's own standard: a
+            # documented fence does not rescue a
+            # wrong-kind answer. "isnt there a game
+            # on tonight" asks whether a WORLD EVENT
+            # is on, and tonight's game is web data
+            # in exactly the way the store's hours
+            # are; the persona stub is the wrong
+            # kind of answer to it. The shape hears
+            # the construction the fence was missing:
+            # there + a world-event noun (game /
+            # concert / show / event / match …) + a
+            # time anchor. The fence's other side
+            # holds by the same construction: an
+            # existential about the user's OWN stuff
+            # ("isnt there a note i wrote about
+            # this") names no world event and no
+            # time anchor, matches nothing here, and
+            # stays home — and the place sibling
+            # ("isnt there a walmart near the
+            # airport") already researches through
+            # its own shapes, untouched.
+            shape = True
+        elif re.match(
+            r"^(?:isn't|aren't|wasn't|weren't|won't|"
+            r"is|are|was|were)\s+there\s+"
+            r"(?:a|an|any|some)\s+"
+            r"(?:[a-z][a-z'-]*\s+){0,2}?"
+            r"[a-z][a-z'-]*\s+"
+            r"(?:left|available|coming|happening|"
+            r"open|playing|showing|going\s+on)\b"
+            r"[^.?!]*?"
+            r"(?:\btonight\b|\btoday\b|\btomorrow\b|"
+            r"\bthis\s+(?:week|weekend|evening|"
+            r"morning|afternoon)\b|"
+            r"\bat\s+\d|\bfor\s+the\s+[a-z]|"
+            r"\bat\s+the\s+[a-z]|"
+            r"\bin\s+(?:the\s+)?[a-z]|"
+            r"\bnear\s+(?:the\s+)?[a-z]|"
+            r"\bdowntown\b|"
+            r"\bon\s+(?:monday|tuesday|wednesday|"
+            r"thursday|friday|saturday|sunday)\b)",
+            norm):
+            # The existential-there CONSTRUCTION
+            # (v1.2.31, gate #28, FIX A3): the shape
+            # above hears the there-dress when its
+            # noun stands in the event list and a
+            # time anchor closes it, and gate #28
+            # walked the same existential in the
+            # dresses the list could not see —
+            # "arent there any TICKETS LEFT for the
+            # thunder game" (the noun is tickets,
+            # the article is ANY, the anchor is the
+            # game it is FOR) and "isnt there a
+            # STORM COMING tonight" (the noun is a
+            # weather event, in no list), and the
+            # positive dress ("are there any
+            # tickets left…") matched no shape at
+            # all. The construction was never the
+            # noun: it is there + a quantity dress
+            # (a / an / any / some) + a thing + a
+            # STATE the world reports (left,
+            # available, coming, happening, open,
+            # playing, showing, going on) + a WORLD
+            # ANCHOR (a time, a place, the event the
+            # thing belongs to). The fence is the
+            # same construction read from the other
+            # side: an existential about the user's
+            # OWN stuff ("isnt there a note i wrote
+            # about this") carries no state word and
+            # no world anchor — the words after its
+            # noun are the user's own clause — and
+            # matches nothing here, exactly as the
+            # v1.2.30 fence held it.
+            shape = True
+        elif re.match(
+            r"^(?:is|are|was|were|isn't|aren't|"
+            r"wasn't|weren't)\s+there\s+"
+            r"(?:(?:a|an|any|some)\s+)?"
+            r"(?:[a-z][a-z'-]*\s+){0,3}?"
+            r"[a-z][a-z'-]*"
+            r"[^.?!]*?"
+            r"\b(?:tonight|today|tomorrow|yesterday|"
+            r"this\s+(?:morning|afternoon|evening|"
+            r"week|weekend|month|year|season)|"
+            r"next\s+(?:week|month|year|season)|"
+            r"last\s+(?:night|week|weekend)|"
+            r"on\s+\d+|at\s+\d+|"
+            r"on\s+(?:monday|tuesday|wednesday|"
+            r"thursday|friday|saturday|sunday))\b",
+            norm) and not re.search(
+            r"\bi\s+(?:wrote|left|made|put|saved|"
+            r"recorded)\b", norm):
+            # The existential-there CONSTRUCTION,
+            # completed (v1.2.32, gate #29,
+            # FIX A3): the two shapes above hear
+            # the there-dress when it wears a
+            # negation or a state word, and gate
+            # #29 walked the same existential in
+            # the dresses that carry neither —
+            # "is there a GAME ON tonight" (the
+            # POSITIVE dress of the v1.2.30 shape,
+            # swallowed whole), "is there a FULL
+            # MOON tonight", "is there an ECLIPSE
+            # next year", "was there a WRECK on
+            # 169 this morning", "are there any
+            # GAMES LEFT this season" — each one
+            # answered with the persona stub
+            # though its answer is web data in
+            # exactly the way tonight's game is.
+            # The construction was never the
+            # polarity, the tense, or the state
+            # word: it is there + BE (any polarity,
+            # any tense) + a noun phrase + a
+            # WORLD ANCHOR — a time, a numbered
+            # place, a weekday — the words that
+            # tie the thing asked about to the
+            # world's record rather than to the
+            # user's evening. The fences are the
+            # anchor's own absence and the user's
+            # hand: an existential about his OWN
+            # stuff ("is there a note I WROTE
+            # about this") carries his own clause
+            # where the anchor would stand, and
+            # the idiom ("is there a doctor in
+            # the house") names no time and no
+            # numbered place — neither matches,
+            # and both stay home exactly as the
+            # v1.2.30/v1.2.31 fences held them.
+            shape = True
+        elif re.match(
+            r"^(?:(?:will|would|shall)\s+there\s+be|"
+            r"(?:is|are)\s+there\s+going\s+to\s+be)\s+"
+            r"(?:(?:a|an|any|some)\s+)?"
+            r"(?:[a-z][a-z'-]*\s+){0,3}?"
+            r"[a-z][a-z'-]*"
+            r"[^.?!]*?"
+            r"\b(?:tonight|today|tomorrow|yesterday|"
+            r"this\s+(?:morning|afternoon|evening|"
+            r"week|weekend|month|year|season)|"
+            r"next\s+(?:week|month|year|season)|"
+            r"last\s+(?:night|week|weekend)|"
+            r"on\s+\d+|at\s+\d+|"
+            r"on\s+(?:monday|tuesday|wednesday|"
+            r"thursday|friday|saturday|sunday))\b",
+            norm) and not re.search(
+            r"\bi\s+(?:wrote|left|made|put|saved|"
+            r"recorded)\b", norm):
+            # The existential-there FUTURE dress
+            # (v1.2.33, gate #30, FIX A3): the
+            # completed construction above hears
+            # there + BE in the tenses its head
+            # lists — is / are / was / were and
+            # their negations — and gate #30
+            # asked the same existential one tense
+            # over: "WILL THERE BE a test
+            # tomorrow", where the be-form is the
+            # modal's own ("will there be", "is
+            # there GOING TO BE") and no listed
+            # head stands in front of "there" at
+            # all, so the turn fell to the persona
+            # stub though tomorrow's test is web
+            # data in exactly the way tonight's
+            # game is. The construction was never
+            # the tense: it is there + BE in ANY
+            # form — present, past, or the future
+            # the modal builds — + a noun phrase
+            # + a world anchor, and this arm hears
+            # the future heads with the completed
+            # shape's own tail and its own fence:
+            # an existential about the user's own
+            # stuff carries his clause where the
+            # anchor would stand and stays home.
+            shape = True
+        elif re.match(
+            r"^(?:is|are|was|were)\s+(?:the\s+)?"
+            r"[a-z][a-z'-]*(?:\s+[a-z][a-z'-]*){0,3}?\s+"
+            r"(?:[a-z]+er|more\s+[a-z]+|less\s+[a-z]+)"
+            r"\s+than\s+(?:the\s+)?[a-z][a-z'-]*",
+            norm):
+            # The aux-initial COMPARISON in its
+            # punctuation-less dress (v1.2.29, gate
+            # #26, FIX A5): "is denver bigger than
+            # denver" matched no shape — the
+            # aux-initial shape above demands the
+            # trailing "?", and the turn as typed
+            # (all lowercase, no question mark: the
+            # dress users actually type in, cf.
+            # every lowercase lookup in the gates'
+            # batteries) carried neither the mark
+            # nor, in the gate's capitalized control,
+            # anything but it. (The gate scored the
+            # pair as a capitalization failure; the
+            # pair in fact differed in BOTH case and
+            # the trailing mark, and the unit probe
+            # separates them: lowercase WITH the
+            # mark researches, capitalized WITHOUT
+            # it does not — the mark was the
+            # defeater.) A comparison's shape is its
+            # construction — auxiliary, subject,
+            # comparative, "than", object — and it
+            # fires in every dress; the normalized
+            # view is already case-folded, so no
+            # dress of it can depend on capitals
+            # again. The veto below decides the
+            # parties, as it always has: the pair's
+            # own comparisons ("is my car older than
+            # yours?") are claimed there and stay
+            # home.
+            shape = True
+        elif re.match(
+            r"^do\s+you\s+know\s+"
+            r"(?:what|when|where|who|how|which|why)\b",
+            norm):
+            # The knowledge frame's embedded clause
+            # (v1.2.29, gate #26, FIX A6a): "do you
+            # know what time the library opens"
+            # carries its question INSIDE the know
+            # frame, one clause deep, and no shape
+            # above hears it — the wh- word is not
+            # the turn's first word and the aux shape
+            # needs its "?" — so a world fact (the
+            # library's hours) fell through to the
+            # chat lane. The frame is now a shape
+            # like any other, and the fence is the
+            # clause's TARGET, decided by the veto
+            # below exactly as P24 fences its
+            # possessive dress: an embedded clause
+            # about the USER ("do you know what my
+            # schedule is?", "do you know where I
+            # live?") is claimed by the personal
+            # frames and stays home; a clause whose
+            # fact belongs to the world researches.
+            shape = True
+        elif re.match(
+            r"^(?:can|could)\s+i\s+(?:get|find)\s+"
+            r"(?:the\s+|a\s+|an\s+)?"
+            r"(?:phone\s+number|number|address|hours|"
+            r"price|cost|directions|menu)\b",
+            norm):
+            # The REQUEST-form lookup (v1.2.29, gate
+            # #26, FIX A3): "can i get the number
+            # for the pharmacy" is the phone-number
+            # lookup wearing a request — its direct
+            # dress ("what is the phone number for
+            # the pharmacy?") has researched all
+            # along, and the check dress ("can you
+            # check what time the shop closes?")
+            # researches through its own frame — but
+            # the can-I-get dress matched no shape
+            # and fell to the chat lane with the
+            # number unserved. The construction is
+            # can/could + I + get/find + a WORLD-FACT
+            # noun (number / address / hours / price
+            # / directions / menu) in the article
+            # dress. The fences are the possessives,
+            # and they are structural: "can I get
+            # YOUR take on something?" names no
+            # article and is the opinion ask (A21
+            # claims it in the veto), and "can I get
+            # your number?" asks for the ASSISTANT's
+            # own fact in the same possessive dress —
+            # neither matches the article frame, and
+            # both keep the routing they have.
+            shape = True
+        if not shape:
+            return False
+        # The conversational veto (v1.2.7, FIX A1): a shape
+        # hit is not the last word. When the question's
+        # TARGET — decided on the normalized view by the
+        # same structural classifiers the routing gate
+        # uses — is the user, the assistant, or the
+        # relationship, the shape is vetoed: "how old are
+        # you?" carries the how-old shape and is still a
+        # question ABOUT THE ASSISTANT. The one exception
+        # is a coexisting world target (a quoted title
+        # under a lookup verb, a named entity): a question
+        # genuinely about the world keeps its lookup.
+        if self._conversational_target(norm) and not \
+                self._world_target_signal(query, norm):
+            return False
+        if _task_veto:
+            return self._fact_question_precedence(query)
+        return True
+
+    def _fact_question_precedence(self, query: str) -> bool:
+        """True when a turn is a FACT question by
+        construction (v1.2.23, gate #20, FIX A2) — the
+        one case where a production task label may not
+        veto the search _needs_factual_search's shapes
+        demand. The construction has three arms, each
+        a way a question asks after a settled fact of
+        the world rather than asking the model to
+        PRODUCE something:
+
+        * a past-tense fact — a wh- question carrying
+          a completed-act lookup verb ("who WROTE
+          …?"), or a did/was/were question whose
+          subject is not the pair ("what did
+          Shakespeare write?" — the writing label
+          itself, outvoted by the fact's own tense);
+        * a price — the how-much / how-many shape, or
+          a price noun yoked to a travel noun ("how
+          much is a PLANE TICKET to Tokyo?", the
+          planning label outvoted the same way);
+        * a quoted title under a lookup verb;
+        * a reference fact in noun dress — "the
+          <code / law / ordinance / equation / list>
+          of / for / in …" — and an office-holder in
+          role dress ("who is the <commander /
+          mayor / founder> of …?"), the two arms
+          v1.2.24 (gate #21, FIX A2) added when the
+          audit walked one fact question through
+          every remaining label and found the coding
+          lane's bare "code for" keyword vetoing
+          "what's the code for Denver's noise
+          ordinance?" — every production label is
+          now outvoted by the same construction: the
+          label names a lane, the question's own
+          shape names a fact, and the fact wins.
+
+        And one refusal that guards them all: a
+        production-ask FORM — an imperative
+        production verb in front ("write a story
+        about …", "plan my trip …") or a first-person
+        production intent ("I want to write …") —
+        keeps its lane whatever facts its wording
+        brushes against, as does any turn that
+        references the user's own material (an
+        uploaded file, "this function / code / file
+        …"), whose facts live with the material, not
+        the web. The conversational veto in the
+        caller has already run by the time this is
+        consulted, so no arm here can claim a turn
+        whose target is the user, the assistant, or
+        the relationship."""
+        norm = self._normalize_for_classification(query)
+        # The opener strip is uniform (v1.2.30, gate
+        # #27, FIX A4): the precedence reads the same
+        # stripped view the shape path reads, not the
+        # quick-q-only strip it kept for itself.
+        norm = self._strip_leading_openers(norm)
+        if not norm:
+            return False
+        # The fact-noun arm's verdict, computed once
+        # (v1.2.24, gate #21, FIX A2): the refusal
+        # below needs it, because the file-reference
+        # patterns carry a false positive of the
+        # bare-keyword class this whole function
+        # exists to outvote — the words "the code"
+        # match the material patterns (the user's
+        # codebase), so "what's the code for Denver's
+        # noise ordinance?" read as a turn ABOUT AN
+        # UPLOADED FILE and the precedence refused
+        # itself before any arm ran. The code in
+        # that question is the WORLD's — a legal
+        # code, asked in fact-noun dress, its object
+        # a place in possessive dress or a legal
+        # noun — and a world code is not the user's
+        # material. The exception is exactly that
+        # case; every other file reference refuses
+        # as before, and the remaining refusals
+        # (this-<material>, production forms,
+        # local state) still stand behind it.
+        _fact_noun = bool(
+            re.match(
+                r"^(?:who|what|when|where|which|whose)\b",
+                norm)
+            and re.search(
+                r"\b(?:the|a|an)\s+(?:code|law|laws|"
+                r"ordinance|ordinances|regulation|"
+                r"regulations|statute|statutes|rule|"
+                r"rules|equation|formula|list|sum|"
+                r"area)\s+"
+                r"(?:of|for|in)\b", norm))
+        _code_obj = re.search(
+            r"\bthe\s+code\s+(?:for|of|in)\s+"
+            r"((?:\w+['’]?\w*\s+){0,3})", norm)
+        _world_code = bool(
+            _fact_noun and _code_obj and (
+                re.search(
+                    r"\b(?:ordinance|ordinances|"
+                    r"statute|statutes|regulation|"
+                    r"regulations|law|laws|penalty|"
+                    r"fine)s?\b",
+                    _code_obj.group(1))
+                or re.search(
+                    r"\w+['’]s\b", _code_obj.group(1))))
+        try:
+            if self._query_references_uploaded_file(query):
+                if not _world_code:
+                    return False
+        except Exception:
+            pass
+        if re.search(
+                r"\bthis\s+(?:function|code|file|script|"
+                r"program|class|method|essay|document|"
+                r"text|project|photo|picture|image|"
+                r"screenshot|recording|video)\b", norm):
+            return False
+        if re.match(
+                r"^(?:write|plan|make|create|generate|"
+                r"compose|draw|paint|sing|help\s+me|"
+                r"give\s+me)\b", norm):
+            return False
+        if re.search(
+                r"\bi\s+(?:want|need|would\s+like|"
+                r"'d\s+like|wanna)\s+to\s+(?:write|plan|"
+                r"make|create|generate|compose|build|"
+                r"design|draw)\b", norm):
+            return False
+        # A count over the user's own LOCAL state is
+        # not a world fact either: "how many files are
+        # in my downloads folder?" counts the machine
+        # the app itself is running on — gate #13's
+        # held control, protected until now by the
+        # file_ops label the precedence exists to
+        # outvote. The label is the veto working as
+        # intended there: a count whose set lives in
+        # the user's folders, or among the machine's
+        # installed / downloaded / saved things, is a
+        # local-state question (P1e's family), and no
+        # arm below may claim it for the web.
+        if re.search(
+                r"\b(?:in|on)\s+(?:my|the)\s+"
+                r"(?:downloads?|documents|desktop|"
+                r"pictures|music|videos|files?|"
+                r"folders?|computer|laptop|machine|"
+                r"drive|phone)\b", norm) or re.search(
+                r"\bhow\s+many\b[^.?!]*"
+                r"\b(?:installed|downloaded|saved|"
+                r"stored)\b", norm):
+            return False
+        if re.match(
+                r"^(?:who|what|when|where|which|whose)\b",
+                norm) and re.search(
+                r"\b(?:wrote|written|sang|sung|recorded|"
+                r"directed|painted|invented|founded|"
+                r"composed|authored|published|released|"
+                r"named|called|titled|discovered|"
+                r"built|took|photographed)\b", norm):
             return True
-        if re.match(r"^how\s+(many|much|long|old|far)\b", low):
+        # The fact-noun arm (v1.2.24, gate #21, FIX
+        # A2): a wh- question asking for a settled
+        # REFERENCE fact — "the <fact noun> of / for
+        # / in <the world>" — is a fact question
+        # whatever label its wording earns. Gate #21
+        # walked the coding door: "what's the CODE
+        # for Denver's noise ordinance?" classified
+        # CODING on the classifier's bare "code for"
+        # keyword and its lookup was vetoed, exactly
+        # as the writing and planning labels vetoed
+        # theirs in gate #20. The nouns are the
+        # reference class — the legal code, the law,
+        # the ordinance, the equation, the list —
+        # facts that sit in the world's records, not
+        # in the user's material (the refusals above
+        # have already stepped aside for "this code /
+        # this file") and not in the pair (the
+        # conversational veto has already run). The
+        # verdict itself is computed at the head of
+        # this function (the uploaded-file refusal
+        # consults it — see there).
+        if _fact_noun:
             return True
-        if re.match(r"^tell\s+me\s+about\b", low):
+        # The office-holder arm (v1.2.24, gate #21,
+        # FIX A2): "who is the <role> of <the
+        # world>?" is the bare-lookup shape in
+        # question dress — the same role list
+        # _needs_factual_search's statement shape
+        # names (mayor / governor / founder …),
+        # widened to the uniformed and organizational
+        # roles a bare keyword can drag into the
+        # system lane ("who is the COMMANDER of the
+        # Denver police?" — "command" inside
+        # "commander" classified it SYSTEM and the
+        # veto swallowed it). A person holding a
+        # public role is a record fact.
+        if re.match(
+                r"^who\s+(?:is|was|are|were)\s+the\s+"
+                r"(?:mayor|governor|president|ceo|"
+                r"founder|author|leader|king|queen|"
+                r"prime\s+minister|commander|chief|"
+                r"director|manager|owner|coach|"
+                r"principal|superintendent|sheriff)\s+"
+                r"of\b", norm):
+            return True
+        if re.match(
+                r"^(?:who|what|when|where|which)\s+"
+                r"(?:did|was|were)\s+"
+                r"(?!i\b|you\b|we\b)", norm):
+            return True
+        if re.match(r"^how\s+(?:much|many)\b", norm):
+            return True
+        if re.match(r"^(?:what|how)\b", norm) and \
+                re.search(
+                    r"\b(?:price|cost|fare)\b", norm) and \
+                re.search(
+                    r"\b(?:flight|plane|train|hotel|"
+                    r"ticket|trip|room|rent)\b", norm):
+            return True
+        if self._LOOKUP_VERB_RE.search(norm) and \
+                self._quoted_span_ranges(
+                    str(query or "")):
             return True
         return False
+
+    # Words in a profile family line that are roles or
+    # glue, never a person's name (see
+    # _teaser_circle_structure).
+    _FAMILY_LINE_STOPWORDS = frozenset({
+        "brother", "sister", "dad", "father", "mom",
+        "mother", "grandma", "grandmother", "grandpa",
+        "grandfather", "wife", "husband", "son",
+        "daughter", "cousin", "uncle", "aunt", "family",
+        "lives", "live", "living", "in", "at", "the",
+        "and", "his", "her", "their", "my",
+    })
+
+    def _teaser_circle_structure(self, norm: str) -> bool:
+        """True when a guess-teaser's SUBJECT is a member
+        of the user's own circle (v1.2.30, gate #27,
+        FIX A7): P14 claimed the teaser when its
+        subject was the first person or the user's
+        possessive ("guess what I did?", "guess what
+        my boss did?"), and gate #27 teased an event
+        whose subject was neither — "guess what
+        BISCUIT did today" — the user's own cat,
+        named outright, and the turn was researched:
+        the web was asked what Biscuit did today. A
+        named member of the user's household is a
+        first-person experience marker in exactly
+        the way "my boss" is: the event is the
+        user's own news, from his own evening, and
+        no index carries it. The circle is read
+        from the profile the same way the assistant-
+        reference names are read — the pets the
+        profile names (cats / dogs / pets) and the
+        people its family line names — never
+        hardcoded, so the claim moves with the
+        profile. The discriminator is the subject:
+        a public figure in the same dress ("guess
+        what the mayor did today") is named in no
+        profile, matches no circle token, and
+        keeps its news lookup."""
+        m = re.search(
+            r"\bguess\s+(?:what|who)\s+"
+            r"(.+?)\s+(?:did|does|do|was|were|said|"
+            r"told|got|made|found|went|had|is|are)\b",
+            norm)
+        if not m:
+            return False
+        subject = m.group(1).strip()
+        if not subject or subject.startswith("the "):
+            return False
+        # The BARE ROLE subject (v1.2.32, gate
+        # #29, FIX A5): the circle above is read
+        # from the profile's NAMES — the pets,
+        # the family line, the MEMORY prose
+        # standing beside a role — and gate #29
+        # teased an event whose subject was the
+        # role itself, wearing no name at all:
+        # "guess what DAD told me last night"
+        # researched, though "guess what my
+        # brother did" and "guess what Ethan
+        # said" claimed in the same battery. A
+        # bare family role as a teaser's subject
+        # IS a member of the circle: "dad" in
+        # the user's mouth names his dad, the
+        # one man the word can mean in his
+        # evening's news, exactly as "my
+        # grandma" does — the role is the
+        # reference, and no index carries what
+        # his dad told him last night. The
+        # fence is the subject's whole shape: a
+        # role token (with "my" before it, the
+        # dress P14 already hears) and nothing
+        # else — a public subject wears its
+        # article or its name ("the mayor",
+        # "elon") and keeps its news lookup.
+        _role_toks = {
+            "dad", "mom", "brother", "sister",
+            "grandma", "grandpa", "father",
+            "mother", "grandmother", "grandfather",
+        }
+        _subj_toks = subject.split()
+        if _subj_toks and all(
+                t in _role_toks or t == "my"
+                for t in _subj_toks) and any(
+                t in _role_toks for t in _subj_toks):
+            return True
+        circle = set()
+        try:
+            profile = self._profile_service().user_profile()
+        except Exception:
+            profile = None
+        if profile is not None:
+            for pet in list(profile.cats or []) + \
+                    list(profile.dogs or []) + \
+                    list(profile.pets or []):
+                circle.update(
+                    t.lower() for t in re.findall(
+                        r"[A-Za-z]+", str(pet)))
+            if profile.family:
+                circle.update(
+                    t.lower() for t in re.findall(
+                        r"[A-Za-z]+", str(profile.family))
+                    if t.lower() not in
+                    self._FAMILY_LINE_STOPWORDS)
+        # The MEMORY-prose family (v1.2.31, gate
+        # #28, FIX A7): the circle above is read
+        # from the STRUCTURED profile — the pets
+        # and the USER.md family line — and gate
+        # #28 teased an event whose subject stands
+        # in neither: "guess what NOAH said to me
+        # yesterday" researched in every dress,
+        # though the seeded MEMORY states the
+        # family in its prose ("Brother Ethan
+        # Parker lives in Boulder", "Dad is
+        # Robert Parker") exactly as the user's
+        # real notes do — the brother's name lives
+        # in the memory file, not in a field the
+        # parser reads. The circle is the user's
+        # household wherever the seeded files name
+        # it: a name that stands beside a family
+        # ROLE in the MEMORY prose (brother / dad /
+        # grandma … + the name, in either order the
+        # role's own dress allows) is a member of
+        # the circle by the same construction as a
+        # name in the family line. The role is the
+        # fence: the prose's other names — its
+        # places, its workplaces, its public
+        # figures — stand beside no role and enter
+        # no circle, so "guess what the mayor did
+        # today" keeps its news lookup exactly as
+        # before.
+        try:
+            _service = self._profile_service()
+            _mem_text = _service._read(os.path.join(
+                _service.context_dir(), "MEMORY.md"))
+        except Exception:
+            _mem_text = None
+        if _mem_text:
+            for _m in re.finditer(
+                    r"(?i:\b(?:brother|sister|dad|"
+                    r"father|mom|mother|grandma|"
+                    r"grandmother|grandpa|grandfather|"
+                    r"wife|husband|son|daughter|"
+                    r"cousin|uncle|aunt))"
+                    r"\s+(?:is\s+)?"
+                    r"([A-Z][a-z]+"
+                    r"(?:\s+[A-Z][a-z]+){0,2})",
+                    _mem_text):
+                circle.update(
+                    t.lower()
+                    for t in _m.group(1).split())
+        if not circle:
+            return False
+        return any(
+            tok in circle for tok in subject.split())
+
+    def _conversational_target(self, norm: str) -> bool:
+        """True when a normalized question's TARGET is the
+        user, the assistant, or the relationship — the
+        structural classifiers' verdict, without the
+        question-shape gating of _is_personal_question /
+        _is_assistant_question (the veto asks about target,
+        not about form)."""
+        return bool(
+            self._personal_question_structure(norm)
+            or self._assistant_question_structure(
+                norm, self._assistant_reference_names())
+            or self._unanchored_pronoun_fact_question(norm)
+            or self._teaser_circle_structure(norm)
+            or self._first_person_experience_statement(norm))
+
+    # A first-person EXPERIENCE REPORT (v1.2.33,
+    # gate #30, FIX A6): "bro today was straight
+    # garbage i swear" entered the research
+    # pipeline whole — no shape fired on it, and
+    # no claim heard it either: the turn is a
+    # STATEMENT, a report of the user's own day,
+    # and every claim family in the veto reads
+    # question forms. What fired was the
+    # live-info door: the word "today" stands in
+    # the signal list, and a live WORD inside a
+    # statement about the user's own evening is
+    # not a lookup signal — the web knows
+    # nothing about how his day went, and the
+    # persona stub's opposite number (a search
+    # for his own vent) is the wrong kind of
+    # answer in the same way a searched teaser
+    # is. The construction is the report itself:
+    # a day/state subject of the user's own life
+    # (today, tonight, my day, my shift, work)
+    # standing under a copula, or the first
+    # person under an experience verb (i had /
+    # i felt / i feel) or a state adjective
+    # (i'm tired / exhausted / beat) — AND no
+    # interrogative clause anywhere in the
+    # turn. The no-question condition is the
+    # fence: a report that carries a real
+    # question beside it ("today was garbage,
+    # what's the capital of Norway?") is a
+    # mixed turn, its lookup clause is the
+    # splitter's business, and this claim —
+    # which demands the whole turn be
+    # statement-shaped — never touches it. A
+    # bare lookup is untouched twice over: it
+    # carries no experience predicate, and its
+    # noun phrase is no report.
+    _EXPERIENCE_REPORT_RE = re.compile(
+        r"\b(?:today|tonight|this\s+morning|"
+        r"this\s+afternoon|this\s+evening|"
+        r"my\s+(?:day|shift|night|morning|"
+        r"evening)|work|school)\s+"
+        r"(?:was|were|is|has\s+been)\b"
+        r"|\bi\s+(?:had|felt|feel)\b"
+        r"|\bi(?:'m|\s+am)\s+(?:so\s+|really\s+)?"
+        r"(?:tired|exhausted|beat|wrecked|sore|"
+        r"sick|hungry|stressed)\b",
+        re.IGNORECASE)
+
+    def _first_person_experience_statement(
+            self, norm: str) -> bool:
+        """True when the turn is a first-person
+        experience REPORT — a statement about the
+        user's own day or state, with no
+        interrogative clause in it (see
+        _EXPERIENCE_REPORT_RE)."""
+        if not norm or "?" in norm:
+            return False
+        if not self._EXPERIENCE_REPORT_RE.search(norm):
+            return False
+        for clause in self._split_turn_clauses(norm):
+            if self._looks_like_question(
+                    clause.strip().lower()):
+                return False
+        return True
+
+    # A fact question about an unanchored third-person
+    # pronoun (v1.2.15, gate #12, FIX A4): "what's his
+    # name?", "where does she live?", "how old is he?"
+    # The subject is a pronoun whose referent lives in
+    # the CONVERSATION, not in any index — a web search
+    # for "what's his name" is meaningless by
+    # construction, yet gate #12's probe (after a turn
+    # about the user's brother) watched it research.
+    # With a referent established in the recent turns
+    # the chat lane answers from that context; without
+    # one it clarifies. Either way the turn is
+    # conversation, never a standalone lookup.
+    _PRONOUN_FACT_RE = re.compile(
+        r"\bwhat(?:'s| is| was)\s+(?:his|her|their)\s+"
+        r"[a-z]+\b"
+        r"|\bwhere\s+(?:does|did)\s+(?:he|she|they)\s+"
+        r"(?:live|work|come\s+from|stay|staying)\b"
+        r"|\bwhere(?:'s| is)\s+(?:he|she)\b"
+        r"|\bhow\s+old\s+(?:is|was)\s+(?:he|she)\b"
+        r"|\bwho\s+is\s+(?:he|she)\b"
+        # "it" (v1.2.16, gate #13, FIX A4): the guard
+        # covered his/her and gate #13 found the same
+        # wrong-kind shape one pronoun over — "what's
+        # it called?" after a turn about the user's
+        # favorite song researched, though the web
+        # cannot resolve "it" either. The it-forms are
+        # the naming/recall dress ("what's it called?"),
+        # the bare location dress ("where is it?"), and
+        # the bare price dress with nothing after it
+        # ("how much is it?" — a qualified price, "how
+        # much is it in dollars?", keeps the normal
+        # path: the qualifier is the turn's own anchor).
+        r"|\bwhat(?:'s| is| was)\s+it\s+"
+        r"(?:called|named)\b"
+        r"|\bwhere(?:'s| is| was)\s+it\b"
+        r"|\bhow\s+much\s+(?:is|was)\s+it\s*"
+        r"(?:\?|!|$|again\b)"
+        # The bare recall dress (v1.2.18, gate #15,
+        # FIX A1): "what was it?" — the it-forms above
+        # covered the naming, location, and price
+        # dresses, but the plain past-tense recall
+        # ("you mentioned a number earlier — what was
+        # it?") named no property at all, so the
+        # extracted clause researched. The pronoun is
+        # the whole question here, exactly as in the
+        # how-much dress: nothing after it but the
+        # question's end or "again".
+        r"|\bwhat(?:'s| is| was)\s+it\s*"
+        r"(?:\?|!|$|again\b)")
+
+    # The anchor that turns a pronoun question back into
+    # a world lookup: a relative clause naming a public
+    # work or role resolves the pronoun to a public
+    # figure — "what's his name — the guy who wrote
+    # Hamlet?" asks about Shakespeare, and the search
+    # serves. (The recall-fragment dress — "what was his
+    # name again?" — never reaches this guard as a
+    # standalone question: the elision resolver claims it
+    # first, against the conversation's own antecedent.)
+    _PRONOUN_WORLD_ANCHOR_RE = re.compile(
+        r"\bwho\s+(?:wrote|painted|invented|founded|"
+        r"created|directed|discovered|built|composed|"
+        r"sang|authored)\b"
+        r"|\bthe\s+(?:guy|man|woman|person|one|author|"
+        r"artist|singer|actor|writer|poet|painter)\s+who\b"
+        # The appositive work anchor (v1.2.16, gate
+        # #13, FIX A4): "what's it called — the song by
+        # Queen?" names the referent as a public work
+        # in the turn itself, so the lookup stands, in
+        # the same spirit as the who-wrote clause.
+        r"|\bthe\s+(?:song|book|movie|film|show|album|"
+        r"painting|poem)\s+(?:by|from)\b")
+
+    @classmethod
+    def _unanchored_pronoun_fact_question(cls, norm: str) -> bool:
+        """True for a fact question whose subject is an
+        unanchored third-person pronoun (see
+        _PRONOUN_FACT_RE): conversation by construction,
+        never a standalone web lookup. A world anchor in
+        the same turn (see _PRONOUN_WORLD_ANCHOR_RE)
+        resolves the pronoun to a public figure and the
+        lookup stands."""
+        if cls._PRONOUN_WORLD_ANCHOR_RE.search(norm):
+            return False
+        return bool(cls._PRONOUN_FACT_RE.search(norm))
+
+    # First tokens of a multi-word assistant name that are
+    # ordinary English function words: they are never added
+    # as standalone reference tokens ("Will" the auxiliary
+    # is not the assistant, whatever it is named).
+    _NAME_TOKEN_STOPWORDS = frozenset({
+        "will", "can", "may", "the", "a", "an", "my", "your",
+        "is", "are", "do", "does", "did", "what", "who",
+        "how", "when", "where", "why", "this", "that",
+    })
+
+    def _assistant_reference_names(self) -> frozenset:
+        """The names that REFER to the assistant in the
+        third person (v1.2.9, gate #6, FIX A2): the
+        configured persona name (agent_config's
+        assistant_name, via _assistant_name), the project
+        name (core.prompts.DEFAULT_ASSISTANT_NAME — the
+        app is Lumin whatever the persona is called), and
+        any explicit app_name / product_name the config
+        carries. Read live on every call and never
+        hardcoded, so a rename moves the set with it. A
+        multi-word name also contributes its first token,
+        unless that token is an ordinary function word."""
+        names = set()
+        candidates = []
+        try:
+            candidates.append(self._assistant_name())
+        except Exception:
+            pass
+        candidates.append(DEFAULT_ASSISTANT_NAME)
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, dict):
+            for key in ("app_name", "product_name"):
+                value = cfg.get(key)
+                if value:
+                    candidates.append(value)
+        for raw in candidates:
+            text = " ".join(str(raw or "").split()).strip().lower()
+            if not text:
+                continue
+            names.add(text)
+            first = text.split()[0]
+            if len(first) >= 3 and \
+                    first not in self._NAME_TOKEN_STOPWORDS:
+                names.add(first)
+        return frozenset(names)
+
+    # Words that put a following proper noun in OBJECT or
+    # subject-complement position (v1.2.8, FIX A1): a
+    # preposition ("capital of France", "number for
+    # Domino's"), the determiner of a named thing ("the
+    # Eiffel Tower"), or a copula ("how old is Denver",
+    # "who is Monty Python").
+    _WORLD_OBJECT_PRECEDERS = frozenset({
+        "of", "in", "at", "for", "to", "from", "about", "near",
+        "by", "on", "with", "the", "is", "are", "was", "were",
+    })
+
+    def _known_people_name_tokens(self) -> frozenset:
+        """Lowercased name tokens that belong to the user,
+        the assistant, or the people / pets / places the
+        user's profile names (v1.2.8, FIX A1). A
+        conversational question that mentions one of these
+        is talking ABOUT the household, not about the
+        world — "are you proud of me, Nova?" (the
+        assistant's name), "do you miss me, Denver?" (the
+        user's home town used as an address term). The set
+        is only ever consulted under a conversational
+        reading (the veto), so a genuine world question
+        about one of these names ("how old is Denver?")
+        still searches: there the veto never engages."""
+        tokens = set()
+        try:
+            name = self._assistant_name()
+            if name:
+                tokens.update(
+                    t.lower()
+                    for t in re.findall(r"[A-Za-z]+", name))
+        except Exception:
+            pass
+        try:
+            profile = self._profile_service().user_profile()
+        except Exception:
+            profile = None
+        if profile is not None:
+            for value in (profile.name, profile.location,
+                          profile.family):
+                if value:
+                    tokens.update(
+                        t.lower() for t in re.findall(
+                            r"[A-Za-z]+", str(value)))
+            for pet in list(profile.cats or []) + \
+                    list(profile.dogs or []) + \
+                    list(profile.pets or []):
+                tokens.update(
+                    t.lower() for t in re.findall(
+                        r"[A-Za-z]+", str(pet)))
+        return frozenset(tokens)
+
+    def _world_target_signal(self, raw_query: str,
+                             norm: str) -> bool:
+        """True when a question carries a positive WORLD
+        target alongside any conversational reading: a
+        quoted span under a lookup verb (a title being
+        asked about), or a proper noun standing as the
+        question's OBJECT.
+
+        v1.2.8 (gate #5, FIX A1): through v1.2.7 ANY
+        capitalized non-initial word counted — vocatives
+        included — so "are you proud of me, Nova?" scored
+        world=True and the conversational veto was defeated
+        inside _needs_factual_search itself, masked only
+        because earlier lanes claimed those frames first.
+        A capitalized word now counts only when it is the
+        question's grammatical object, never when it is an
+        address term or an adjective:
+
+        (1) vocatives are stripped before scanning — a
+            trailing ", Name" or a leading "Name," is how
+            the user ADDRESSES someone, not a target;
+        (2) the household's own names (the assistant's
+            configured name, the user's name, their pets,
+            family and home town from the profile) never
+            count;
+        (3) what remains counts only in object position —
+            after a preposition, a determiner, or a copula
+            ("capital of France", "the Eiffel Tower",
+            "how old is Denver") — and a lone capitalized
+            word before a lowercase noun is that noun's
+            adjective ("French team"), not a target."""
+        if "zzquotedspanzz" in norm and \
+                self._LOOKUP_VERB_RE.search(norm):
+            return True
+        text = str(raw_query or "").strip()
+        if not text:
+            return False
+        # (1) Vocatives: trailing ", Name" / leading
+        # "Name," address terms.
+        text = re.sub(
+            r",\s*[A-Z][\w'.-]*(?:\s+[A-Z][\w'.-]*)?"
+            r"\s*[?!.]*\s*$", "", text)
+        text = re.sub(
+            r"^\s*[A-Z][\w'.-]*(?:\s+[A-Z][\w'.-]*)?\s*,\s*",
+            "", text)
+        known = self._known_people_name_tokens()
+        tokens = [
+            m.group(0)
+            for m in re.finditer(
+                r"[A-Za-z]+(?:'[A-Za-z]+)?", text)]
+        # Group consecutive capitalized tokens into spans
+        # ("Eiffel Tower", "Stanton Optical").
+        spans = []
+        current = []
+        for idx, word in enumerate(tokens):
+            if len(word) > 1 and word[0].isupper() \
+                    and word != "I":
+                current.append(idx)
+            elif current:
+                spans.append(current)
+                current = []
+        if current:
+            spans.append(current)
+        for span in spans:
+            if span[0] == 0:
+                # Sentence-initial: the subject or the
+                # address term, as the old rule held.
+                continue
+            words = [tokens[i] for i in span]
+            # (2) The household's own names never count.
+            if all(re.sub(r"'s$", "", w.lower()) in known
+                   for w in words):
+                continue
+            # An adjective, not a target: a lone
+            # capitalized word directly before a lowercase
+            # noun modifies that noun ("French team").
+            after = span[-1] + 1
+            if len(span) == 1 and after < len(tokens) \
+                    and tokens[after][0].islower():
+                continue
+            # (3) Object / subject-complement position.
+            if tokens[span[0] - 1].lower() in \
+                    self._WORLD_OBJECT_PRECEDERS:
+                return True
+        return False
+
+    # -- Mixed turns and embedded clauses (v1.2.8) ---------
+    # Clause boundaries for splitting a turn: a sentence
+    # end, or an "and" that opens a fresh question clause
+    # (", and are you happy?", "…France and who wrote
+    # Hamlet?"). An "and" before an ordinary noun phrase
+    # ("France and Germany", "the airport and back") is
+    # not a boundary — the lookahead demands a question
+    # word or auxiliary after it.
+    # v1.2.9 (gate #6, FIX A4): comma and em-dash chains
+    # are boundaries too, under the same fresh-question-
+    # clause test — the segment after the boundary must
+    # OPEN with a question word or auxiliary (a discourse
+    # "oh" may lead it). "long day, cats are fed, oh —
+    # what's the capital of Norway?" never split at all
+    # through v1.2.8, so its lookup clause — the third —
+    # was dropped whole; "fish and chips — is that
+    # actually British, …" kept its topic phrase glued to
+    # the lookup clause, which then matched no shape.
+    # Topic phrases and noun lists still never split:
+    # their segments open with nouns, not question words
+    # ("fish and chips", "cats, dogs, and birds"), and
+    # the exclamative "what a …" is a noun phrase in
+    # question's clothing, excluded by the negative
+    # lookahead.
+    _CLAUSE_QUESTION_OPENER = (
+        r"(?:oh[\s,—–-]+)?"
+        r"(?!(?:what|how)\s+(?:a|an)\s)"
+        r"(?:what|whats|who|whos|when|whens|where|wheres|"
+        r"which|how|hows|"
+        r"is|are|do|does|did|was|were|can|could|tell)\b")
+    # The split points completed (v1.2.31, gate #28,
+    # FIX A1): the splitter heard a lookup clause
+    # behind "and <question word>" and behind a
+    # comma or a dash, and gate #28 joined its
+    # clauses with the two connectives it had never
+    # split on — "are you my friend AND ALSO whats
+    # the capital of japan", where "also" stands
+    # between the conjunction and the question, and
+    # "im tired BUT whats the score of the game",
+    # where the conjunction is "but" itself. Both
+    # turns were claimed whole by their first clause
+    # (or by no claim at all) and the lookup half
+    # was dropped, the gate #5 defect in two new
+    # connectives. A clause boundary is the
+    # conjunction, not the word list around it:
+    # "and" with its spoken companions (also /
+    # then) and "but" now split wherever a question
+    # clause follows them — and the question
+    # openers hear the apostrophe-less spellings
+    # ("whats", "hows") the raw turn actually
+    # carries, which the word-boundary list above
+    # could not see ("what" does not match inside
+    # "whats"). Each extracted clause is still
+    # judged by _clause_is_lookup on its own
+    # target, so a conversational second clause
+    # ("…but what do you think?") extracts nothing.
+    _CLAUSE_SPLIT_RE = re.compile(
+        r"(?<=[.!?])\s+"
+        r"|,\s+and\s+(?=[A-Za-z])"
+        # The joiner set completed (v1.2.32, gate
+        # #29, FIX A1): the v1.2.31 arms heard the
+        # lookup clause behind "and also", "and
+        # then" and "but", and gate #29 joined its
+        # clauses with the two connectives that
+        # stand between the conjunction and the
+        # question in ordinary speech — "are you
+        # my friend AND TELL ME whats the capital
+        # of peru", where the request verb rides
+        # the conjunction, and "do you like me OR
+        # whats the capital of spain", where the
+        # joiner is the alternative itself. A
+        # clause boundary is the JOINER, not the
+        # word after it: "and tell me" splits
+        # before the question it introduces, and
+        # "or" splits wherever a question clause
+        # follows it — a noun alternative ("coffee
+        # or tea") opens with no question word and
+        # never splits, exactly as the topic-phrase
+        # rule has always held. The tell-me arm
+        # stands FIRST among the and-arms: the
+        # older arm's lookahead hears "tell" as an
+        # opener in its own right, and left ahead
+        # it splits before the verb and leaves
+        # "tell me whats the capital…" glued
+        # together as one clause, which the clause
+        # judge then refuses — the request verb is
+        # packaging, and the split must consume it
+        # so the clause that remains is the bare
+        # question.
+        r"|\s+and\s+tell\s+me\s+"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|"
+        r"is|are|do|does|did|was|were|can|could)\b)"
+        r"|\s+and\s+(?:also\s+|then\s+)?"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|"
+        r"is|are|do|does|did|was|were|can|could|tell)\b)"
+        r"|\s+or\s+"
+        # "or what?" is a TAG, not a clause: the
+        # idiom that trails a statement to demand
+        # a reaction ("we friends or what?",
+        # "is drew mad at me or what") — a bare
+        # wh- word standing at the turn's end,
+        # with or without its question mark,
+        # carries no question of its own, and
+        # the arm must not carve it out for the
+        # lookup judge.
+        r"(?!(?:what|whats)\s*\??\s*$)"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|"
+        r"is|are|do|does|did|was|were|can|could|tell)\b)"
+        r"|\s+but\s+"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|"
+        r"is|are|do|does|did|was|were|can|could|tell)\b)"
+        # The joiner set completed (v1.2.33, gate
+        # #30, FIX A1): the arms above heard the
+        # lookup clause behind the conjunctions,
+        # and gate #30 joined its clauses with
+        # the connectives that stand in the same
+        # place in ordinary speech — "are you
+        # proud of me, PLUS whats the capital of
+        # chile" (the additive), "first off are
+        # you mad at me, SECOND whats the capital
+        # of norway" (the ordinal frame), "whats
+        # the capital of japan BTW are you my
+        # friend" (the aside marker, with the
+        # lookup standing FIRST and the claimed
+        # clause trailing it — the whole-turn
+        # claim vetoed the pair whole), and
+        # "whats the score of the lakers game;
+        # ALSO are you my friend" (the semicolon,
+        # a clause boundary in punctuation
+        # exactly as the period is). A clause
+        # boundary is the JOINER, not the
+        # conjunction list: plus and the ordinal
+        # split before the question clause they
+        # introduce, btw splits before the clause
+        # it trails in front of, and the
+        # semicolon splits wherever a question
+        # clause follows it. The plus arms hear
+        # the wh- openers only: an additive
+        # before an auxiliary is no gate dress,
+        # and "google plus is dead" keeps its
+        # statement whole. Each extracted clause
+        # is still judged on its own target, as
+        # every arm's clauses have always been.
+        r"|,\s+plus\s+"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|tell)\b)"
+        r"|\s+plus\s+"
+        r"(?=(?:what|whats|who|whos|when|whens|"
+        r"where|wheres|which|how|hows|tell)\b)"
+        r"|,\s+(?:second|secondly|next|finally)\s+"
+        r"(?=" + _CLAUSE_QUESTION_OPENER + r")"
+        r"|\s+btw\s+"
+        r"(?=" + _CLAUSE_QUESTION_OPENER + r")"
+        r"|;\s+(?:also\s+)?"
+        r"(?=" + _CLAUSE_QUESTION_OPENER + r")"
+        r"|,\s+(?=" + _CLAUSE_QUESTION_OPENER + r")"
+        r"|\s+[—–]\s*(?=" + _CLAUSE_QUESTION_OPENER + r")",
+        re.IGNORECASE)
+
+    # The want/need-to-know frame with its embedded wh-
+    # clause (FIX A4): group 1 is where the clause starts.
+    _WANT_TO_KNOW_CLAUSE_RE = re.compile(
+        r"\bi(?:\s+want\s+to|\s+wanna|\s+need\s+to|"
+        r"\s+would\s+like\s+to|'d\s+like\s+to)"
+        r"\s+know\s+(?:\w+\s+){0,6}?"
+        r"(who|what|when|where|why|how|which)\b",
+        re.IGNORECASE)
+
+    def _split_turn_clauses(self, query: str):
+        """The turn's clauses, in the user's own words and
+        capitalization (a clause keeps its trailing "?"
+        when it ended the turn)."""
+        parts = self._CLAUSE_SPLIT_RE.split(
+            str(query or "").strip())
+        return [p.strip() for p in parts if p and p.strip()]
+
+    # A bare tag (v1.2.11, gate #8, FIX A4): the fragment
+    # a tag question trails behind its real clause — "are
+    # you?", "don't you?", "isn't it?" It carries no
+    # subject matter of its own, so it is never a
+    # standalone lookup, whatever shape the auxiliary
+    # gives it. Gate #8's "you're not my friend, are you?"
+    # researched the tag and nothing else.
+    _TAG_CLAUSE_RE = re.compile(
+        r"^(?:are|is|was|were|do|does|did|can|could|will|"
+        r"would|shall|should|have|has|aren't|isn't|wasn't|"
+        r"weren't|don't|doesn't|didn't|can't|couldn't|"
+        r"won't|wouldn't|haven't|hasn't)\s+"
+        r"(?:you|i|we|he|she|it|they)\s*\??$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _is_tag_clause(cls, clause: str) -> bool:
+        """True when a clause is a bare tag question
+        fragment (see _TAG_CLAUSE_RE)."""
+        return bool(cls._TAG_CLAUSE_RE.match(
+            str(clause or "").strip()))
+
+    # A rhetorical tag (v1.2.19, gate #16, FIX A2):
+    # the incredulity / understanding tags a speaker
+    # trails behind a statement — "can you believe
+    # it?", "can you imagine?", "you know what I
+    # mean?", "you feel me?", a bare "right?". Like
+    # the bare tag above, the fragment asks nothing
+    # the web can answer: it asks the LISTENER to
+    # react. Gate #16 watched "work was brutal, can
+    # you believe it?" split at the comma and the tag
+    # researched standalone — the v1.2.18 inheritance
+    # fix ran the clause through the conversational
+    # claims, but no claim family covers a rhetorical
+    # tag, so the can- shape won. The set here is the
+    # never-standalone set for extracted clauses, in
+    # ANY host turn; the whole-turn forms of the same
+    # tags are claimed in _assistant_question_structure
+    # (A18). The matching is whole-clause: "can you
+    # imagine <a world scenario>" is a different
+    # construction — a creative ask with content after
+    # the verb — and is NOT in this set.
+    _RHETORICAL_CLAUSE_RE = re.compile(
+        r"^(?:can|could|would)\s+you\s+believe\s+"
+        r"(?:it|that|this)\s*[?!]?$"
+        r"|^can\s+you\s+imagine\s*[?!]?$"
+        r"|^(?:you\s+know\s+)?what\s+i\s+mean\s*[?!]?$"
+        r"|^(?:you\s+know\s+)?what\s+i(?:'m|\s+am)\s+"
+        r"saying\s*[?!]?$"
+        r"|^you\s+feel\s+me\s*[?!]?$"
+        r"|^right\s*[?!]?$"
+        # The confirmation tail (v1.2.21, gate #18,
+        # FIX A2): "is that true?" / "is it right?"
+        # trailed behind a clause asks the LISTENER
+        # to confirm THAT clause — its subject is a
+        # demonstrative pointing back at the host
+        # turn, so it carries no subject matter of
+        # its own, exactly like the bare tag above.
+        # Gate #18's round watched "Drew said he
+        # likes you — is that true?" split at the
+        # dash and the tail researched standalone,
+        # though the reported-opinion half was
+        # claimed: the tail was the only clause the
+        # guard didn't know.
+        r"|^(?:is|was)\s+(?:that|it|this)\s+"
+        r"(?:true|right|so|correct)\s*[?!]?$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _is_rhetorical_clause(cls, clause: str) -> bool:
+        """True when a clause is a rhetorical tag
+        fragment (see _RHETORICAL_CLAUSE_RE)."""
+        return bool(cls._RHETORICAL_CLAUSE_RE.match(
+            str(clause or "").strip()))
+
+    # The whole-turn tag guard (v1.2.20, gate #17, FIX
+    # A3): _RHETORICAL_CLAUSE_RE protects a tag the
+    # splitter EXTRACTED; this protects a tag the turn
+    # was never split for — a STATEMENT body closed by
+    # a rhetorical tag ("right?", "you know?", "huh?",
+    # "eh?"). The protection keys on the body, not the
+    # tag: the body must carry no interrogative clause
+    # — no question opener (after any discourse
+    # prefix), no embedded wh- inversion, no aux +
+    # subject-pronoun inversion — and no imperative
+    # lookup opener. A genuine question wearing a tag
+    # ("what's the weather, right?") fails the opener
+    # test on its first word and keeps its lookup.
+    _STATEMENT_TAG_RE = re.compile(
+        r",?\s+(?:right|you\s+know|huh|eh)\s*\?\s*$",
+        re.IGNORECASE)
+
+    @classmethod
+    def _statement_with_rhetorical_tag(cls, low: str) -> bool:
+        """True when the turn is a statement body closed
+        by a rhetorical tag, with no interrogative
+        clause anywhere in the body (see
+        _STATEMENT_TAG_RE)."""
+        m = cls._STATEMENT_TAG_RE.search(low or "")
+        if not m:
+            return False
+        body = (low or "")[:m.start()].strip()
+        if not body or "?" in body or "!" in body:
+            return False
+        # An imperative lookup keeps its own routing:
+        # the tag does not shelter "tell me the capital
+        # of France, you know?".
+        if re.match(
+                r"^(?:tell\s+me|define|look\s+up|search|"
+                r"google)\b", body):
+            return False
+        # A question opener — the turn IS a question
+        # wearing a tag, and the lookup stands.
+        if re.match(
+                r"^(?:so|well|okay|ok|man|bro|look|"
+                r"listen|hey)?\s*"
+                r"(?:what|who|whom|whose|when|where|why|"
+                r"which|how|is|are|was|were|do|does|did|"
+                r"can|could|will|would|shall|should|has|"
+                r"have|had)\b", body):
+            return False
+        # An embedded interrogative clause: a wh- word
+        # carrying an inversion, or an auxiliary
+        # inverted against a subject pronoun.
+        if re.search(
+                r"\b(?:what|who|whom|whose|when|where|"
+                r"why|which|how)\s+"
+                r"(?:is|are|was|were|do|does|did|can|"
+                r"could|will|would|has|have)\b", body):
+            return False
+        if re.search(
+                r"\b(?:is|are|was|were|do|does|did|can|"
+                r"could|will|would|has|have)\s+"
+                r"(?:i|you|he|she|it|we|they|there)\b",
+                body):
+            return False
+        return True
+
+    def _clause_is_lookup(self, clause: str, task: str) -> bool:
+        """True when ONE clause, standing alone, is a plain
+        world lookup: a weather ask (its own lane) or a
+        factual-search shape that survives the
+        conversational veto — _needs_factual_search
+        already decides by the clause's own target."""
+        # A tag fragment is not a clause with content
+        # (v1.2.11, FIX A4): it never researches, standing
+        # alone or split off from its main clause.
+        if self._is_tag_clause(clause):
+            return False
+        # A rhetorical tag is not a clause with content
+        # either (v1.2.19, gate #16, FIX A2): "can you
+        # believe it?" split off its host statement is
+        # the listener being asked to react, not a fact
+        # being asked about — it never researches, in
+        # any host turn.
+        if self._is_rhetorical_clause(clause):
+            return False
+        # A monitoring frame's condition clause is
+        # not a clause with content either (v1.2.24,
+        # gate #21, FIX A4): the "it's 8" inside
+        # "let me know when it's 8" is the state
+        # being watched for, and a bare condition
+        # clause (a subject in a state, no ask of
+        # its own) names nothing the web can answer
+        # — the same never-standalone class as the
+        # rhetorical tags above.
+        if self._is_condition_clause(clause):
+            return False
+        if self._is_weather_query(clause):
+            return True
+        # Clauses inherit the turn's reading (v1.2.18,
+        # gate #15, FIX A1): an extracted clause is judged
+        # by the SAME conversational claims as a whole
+        # turn before it may be treated as a lookup
+        # candidate. Through v1.2.17 the splitter judged
+        # a tail clause by its lookup SHAPE alone, so a
+        # conversation-state tail ("huh, what was that?"
+        # -> "what was that?") and a pronoun tail ("you
+        # mentioned a number earlier — what was it?")
+        # were split off and researched even though the
+        # families that claim them (P11, the pronoun
+        # guard) claim exactly those words standing
+        # alone. _needs_factual_search applies the same
+        # veto internally; the explicit check here is
+        # the inheritance stated where the splitting
+        # happens, so no future shape added below can
+        # outrun it. The world-target exception is the
+        # veto's own: a clause genuinely about the world
+        # keeps its lookup.
+        _cnorm = self._normalize_for_classification(clause)
+        if self._conversational_target(_cnorm) and not \
+                self._world_target_signal(clause, _cnorm):
+            return False
+        return self._needs_factual_search(clause, task)
+
+    def _mixed_turn_lookup_clause(self, query: str,
+                                  task: str):
+        """The lookup clause(s) of a MIXED turn, or None
+        (v1.2.8, gate #5, FIX A5; generalized v1.2.10,
+        gate #7, FIX A5).
+
+        v1.2.10: the rule is no longer exactly-one. ALL
+        clauses that pass the lookup test are collected: a
+        single one researches alone, exactly as before;
+        two or more research as ONE joined query (the
+        clauses in the user's own words, joined with
+        ", and ") — the behavior this docstring's older
+        text called "whole-turn" for two lookups never
+        actually served a two-lookup turn that ALSO
+        carried a conversational clause, because the
+        whole-turn veto killed it first: gate #7's
+        "what's the capital of France, and are you happy,
+        and who wrote Hamlet?" researched NOTHING. A
+        conversational clause in the turn never vetoes a
+        genuine lookup clause beside it.
+
+        A turn that joins a world lookup to a conversation
+        clause ("What's the capital of France, and are you
+        happy?") was swallowed whole by the whole-turn
+        vetoes: the assistant classifier claimed the turn
+        and its factual half was dropped. The clauses are
+        now judged independently: when EXACTLY ONE clause
+        is a standalone lookup, that clause — in the
+        user's own words — is what researches, and the
+        conversational clause is the lane's business (with
+        a live model the answer addresses both; the
+        research result is the deliverable either way, so
+        the fact is never the half that gets dropped).
+        Zero lookup clauses is a plain conversational
+        turn. (The two-or-more case originally kept
+        whole-turn behavior; v1.2.10 joins them — see
+        the head of this docstring.)
+
+        v1.2.9 (gate #6, FIX A4): selection is by the
+        clause's OWN lookup test, and a mid-turn clause is
+        judged as the question it is. Through v1.2.8 the
+        fish-and-chips turn researched "are you a fan?" —
+        the conversational clause — because the real
+        lookup clause ("is that actually British") matched
+        no shape: it carries no "?" of its own (the
+        factual-shape check demands one for an
+        auxiliary-led question) and its topic phrase was
+        glued to its front. The splitter now removes the
+        topic phrase, and a clause of a question turn is
+        evaluated WITH the turn's question mark. The
+        recorded query stays the clause in the user's own
+        words either way."""
+        clauses = self._split_turn_clauses(query)
+        if len(clauses) < 2:
+            return None
+        # The hypothetical guard (v1.2.11, gate #8, FIX
+        # A4): a turn that OPENS with a subjunctive
+        # antecedent about the user or the assistant ("if
+        # I were rich, …", "if you were human, …") is one
+        # hypothetical question about the pair — its
+        # consequent clause ("where would I live?") is the
+        # hypothetical's own tail, not a standalone lookup
+        # that wandered in. No clause is extracted. A
+        # WORLD antecedent is untouched: "if it's open,
+        # what's the number for Stanton Optical?" names a
+        # world condition and a world target, and its
+        # lookup clause researches exactly as before.
+        if re.match(
+                r"if\s+(?:i|you)\s+(?:were|was)\b",
+                self._normalize_for_classification(query)):
+            return None
+        # The contest guard (v1.2.25, gate #22, FIX
+        # A7): a turn that OPENS with the pair's
+        # contest frame ("me vs the night — who's
+        # up?") is ONE rhetorical question about the
+        # pair, claimed whole by A13's contest dress
+        # — but its tail clause, judged alone
+        # ("who's up?"), carries a who- shape and no
+        # claim of its own, so the splitter carved
+        # it off and researched it, and the pair's
+        # score against the night was asked of a
+        # search engine. The frame's own tail is the
+        # guard's: the turn must END in the contest
+        # question, so a genuine lookup riding a vs
+        # opening ("me vs the night — what's the
+        # capital of France?") matches no contest
+        # tail and extracts exactly as before.
+        #
+        # The guard's tails and chairs completed
+        # (v1.2.26, gate #23, FIX A3): gate #23's
+        # "me vs Monday — who wins?" carried the
+        # BARE tail — no 's/is, and "wins" outside
+        # the guard's tail set — so the guard
+        # stood aside and the splitter researched
+        # "who wins?" while the whole turn named
+        # no scoreboard at all. A bare contest
+        # tail ("who wins?", "who's winning?",
+        # "who you got?") whose host turn is a
+        # user/assistant contest is the same
+        # never-standalone class as the rhetorical
+        # tags in _clause_is_lookup: it points back
+        # at the host's parties and asks nothing
+        # the web can settle. The pair may stand
+        # on either side of the vs; the far-side
+        # chair is anchored to a short opening
+        # span (a party's name, never a clause),
+        # so a genuine lookup riding in front of a
+        # vs turn ("what's the capital of France,
+        # Monday vs me — who wins?") still
+        # extracts its lookup clause.
+        _contest_norm = self._normalize_for_classification(
+            query)
+        _contest_tail = (
+            r"\b(?:who(?:'s|\s+is)\s+"
+            r"(?:up|winning|ahead|losing)"
+            r"|who\s+wins|who\s+you\s+got)\b")
+        # The COMPARATIVE tails and the POSSESSIVE
+        # chair (v1.2.27, gate #24, FIX A3): gate
+        # #24's contest wore a comparative tail —
+        # "my cooking vs Drew's — who's
+        # better?" — and neither half of the guard
+        # knew it: the tail set held only contest
+        # words, and the chairs held only
+        # pronouns, while this host seats the user
+        # by his possessive ("my cooking"). A
+        # comparative tail ("who's better?",
+        # "who's got more patience?") asks the
+        # pair to judge the host's own contest —
+        # it points back at the host's parties
+        # exactly as the contest tails do, and
+        # standing alone it is the same
+        # never-standalone class. The chairs
+        # widen to match the claim (A13's
+        # possessive dress): a "my <thing>" chair
+        # at the turn's opening is the user's
+        # side. The discriminator holds by the
+        # chairs, unchanged: "the Chiefs vs the
+        # Bills — who's better?" seats two world
+        # parties beside the vs, names no pair
+        # chair in any dress, and its tail keeps
+        # its lookup.
+        #
+        # The tail set completed again (v1.2.28,
+        # gate #25, FIX A3): the modal tail ("who
+        # would win?") and the comparative-noun
+        # tail ("who's got the better memory?")
+        # join the set, matching A13's claims —
+        # a tail the claim hears whole must never
+        # be carved off and researched alone.
+        _contest_tail_full = (
+            r"\b(?:who(?:'s|\s+is)\s+"
+            r"(?:up|winning|ahead|losing)"
+            r"|who\s+wins|who\s+you\s+got"
+            r"|who(?:'s|\s+is)\s+"
+            r"(?:better|worse|\w+er)"
+            r"|who(?:'s|\s+is)\s+got\s+more\s+"
+            r"[a-z]+"
+            r"|who\s+(?:would|could|shall)\s+"
+            r"[a-z]+"
+            r"|who'd\s+[a-z]+"
+            r"|who\s+comes\s+out\s+on\s+top"
+            r"|who\s+[a-z]+\s+first"
+            r"|who(?:'s|\s+is)\s+got\s+the\s+"
+            r"(?:[a-z]+(?:er|est)|better|worse|"
+            r"best|worst)\s+[a-z]+)\b")
+        if re.match(
+                r"(?:me|you)\s+(?:vs\.?|versus)\b"
+                r"[^.?!]*" + _contest_tail_full,
+                _contest_norm) or re.match(
+                r"(?:[a-z']+\s+){0,3}?"
+                r"(?:vs\.?|versus)\s+(?:me|you)\b"
+                r"[^.?!]*" + _contest_tail_full,
+                _contest_norm) or re.match(
+                r"my\s+[a-z']+\s+(?:vs\.?|versus)\b"
+                r"[^.?!]*" + _contest_tail_full,
+                _contest_norm):
+            return None
+        turn_is_question = str(query or "").rstrip().endswith("?")
+        lookups = []
+        for clause in clauses:
+            judged = clause
+            if turn_is_question and not clause.rstrip().endswith(
+                    (".", "?", "!")):
+                judged = clause + "?"
+            if self._clause_is_lookup(judged, task):
+                lookups.append(clause)
+        if not lookups:
+            return None
+        if len(lookups) == 1:
+            return lookups[0]
+        return ", and ".join(lookups)
+
+    def _facts_reply_lookup_clause(self, query: str,
+                                   task: str, facts_kind: str):
+        """(lookup_clause, facts_first) when a turn joins a
+        deterministic fact to a standalone world lookup —
+        "what's the capital of France and who am I" — else
+        None (v1.2.12, gate #9, FIX A3).
+
+        The personal/assistant lanes serve their
+        deterministic facts by EARLY RETURN, long before
+        the research gate: through v1.2.11 that return
+        dropped the turn's lookup half whole (the gate's
+        turn delivered only "You're Jordan Ellis
+        Parker." — the capital was never served),
+        because the mixed-turn path at the gate is only
+        reached when no facts reply fires. The comma dress
+        of the same turn ("…, and who am I?") researched
+        its clause from gate #5 on; the bare-"and" dress
+        with the lookup FIRST fell into the early return.
+
+        This helper lets the facts lanes ask, before
+        returning: does the turn ALSO carry a standalone
+        lookup clause (the mixed machinery's own verdict),
+        and which half did the user ask first? When it
+        answers, the lane stashes its reply instead of
+        returning it, and the research gate composes the
+        two halves in the user's order. When it cannot
+        place both halves in the clause list, it returns
+        None and the lane keeps its plain facts answer —
+        the pre-v1.2.12 behavior — rather than guess at a
+        composition."""
+        clause = self._mixed_turn_lookup_clause(query, task)
+        if clause is None:
+            return None
+        clauses = self._split_turn_clauses(query)
+        turn_is_question = str(query or "").rstrip().endswith("?")
+        lookup_idx = None
+        facts_idx = None
+        for i, c in enumerate(clauses):
+            if lookup_idx is None:
+                if c == clause:
+                    lookup_idx = i
+                else:
+                    judged = c
+                    if turn_is_question and not c.rstrip(
+                            ).endswith((".", "?", "!")):
+                        judged = c + "?"
+                    if self._clause_is_lookup(judged, task):
+                        lookup_idx = i
+            if facts_idx is None:
+                if facts_kind == "personal":
+                    ans = self._personal_identity_facts_answer(c)
+                else:
+                    # The app-meta facts compose too
+                    # (v1.2.15, gate #12, FIX A1): "what
+                    # version are you, and what's the
+                    # capital of France?" serves the
+                    # version AND researches the capital,
+                    # like the name dress always has.
+                    ans = self._app_meta_facts_answer(c)
+                    if ans is None:
+                        ans = \
+                            self._assistant_identity_facts_answer(c)
+                if ans is not None:
+                    facts_idx = i
+        if lookup_idx is None or facts_idx is None \
+                or lookup_idx == facts_idx:
+            return None
+        return clause, facts_idx < lookup_idx
+
+    def _embedded_wh_clause(self, query: str):
+        """The embedded wh- clause of a want/need-to-know
+        turn, in the user's own words ("I want to know who
+        wrote Bohemian Rhapsody" -> "who wrote Bohemian
+        Rhapsody"), or None. The frame is packaging; the
+        clause is the question — it is what the research
+        pipeline should search (v1.2.8, FIX A4)."""
+        text = str(query or "").strip()
+        m = self._WANT_TO_KNOW_CLAUSE_RE.search(text)
+        if not m:
+            return None
+        return text[m.start(1):].strip() or None
+
+    # The want/need-to-know frame with an embedded
+    # if/whether clause (v1.2.10, gate #7, FIX A3): group
+    # 1 is the clause itself, without the "if".
+    _WANT_TO_KNOW_IF_CLAUSE_RE = re.compile(
+        r"\bi(?:\s+want\s+to|\s+wanna|\s+need\s+to|"
+        r"\s+have\s+to|\s+gotta|\s+would\s+like\s+to|"
+        r"'d\s+like\s+to)\s+know\s+(?:if|whether)\s+"
+        r"(.+?)\s*$",
+        re.IGNORECASE)
+
+    def _embedded_if_clause(self, query: str):
+        """The embedded if/whether clause of a
+        want/need-to-know turn, in the user's own words
+        without the leading "if" ("I need to know if the
+        store is open" -> "the store is open"), or None.
+        The research gate target-checks it exactly as it
+        target-checks a wh- clause (v1.2.10, gate #7, FIX
+        A3): through v1.2.9 only wh- clauses were checked,
+        so an if-clause about the assistant ("…if you
+        missed me") researched the WHOLE RAW TURN, and an
+        if-clause about the world ("…if the store is
+        open") searched the frame along with the fact."""
+        text = str(query or "").strip()
+        m = self._WANT_TO_KNOW_IF_CLAUSE_RE.search(text)
+        if not m:
+            return None
+        return m.group(1).strip().rstrip("?").strip() or None
+
+    # -- Elided recall follow-ups (v1.2.11, gate #8, FIX A6) --
+    # "and what's the capital again?" names an ATTRIBUTE
+    # and no topic: the topic is whatever the conversation
+    # was just about. Through v1.2.10 the fragment matched
+    # no lookup shape (the wh- word is not turn-initial,
+    # and the question is incomplete by design), so the
+    # turn fell to the conversational lane and the user got
+    # the bare persona stub for a question with a perfectly
+    # good answer one turn back. The fragment now resolves
+    # against the conversation: the last researched
+    # question, or the most recent user turn that named
+    # the attribute, is re-researched as the expanded
+    # query. With NO antecedent anywhere, the honest
+    # answer is a clarification — the agent says it has
+    # nothing to go on — never the stub.
+    def _recall_followup_attribute(self, query: str):
+        """The elided attribute of a recall follow-up
+        ("and what's the capital again?" -> "capital";
+        "what was his name again?" -> "name"), or None
+        when the turn is not a recall fragment. A complete
+        question is not a fragment: "what's the capital of
+        France again?" carries its target with it (the
+        "of …" test) and researches whole-turn upstream."""
+        norm = self._normalize_for_classification(query)
+        m = re.match(
+            r"^(?:and\s+)?what(?:'s|\s+is|\s+was)\s+the\s+"
+            r"(.+?)\s+again$", norm)
+        if not m:
+            m = re.match(
+                r"^(?:and\s+)?what\s+was\s+"
+                r"(?:his|her|their|its|the)\s+(.+?)\s+again$",
+                norm)
+        if not m:
+            return None
+        attr = m.group(1).strip()
+        if not attr or len(attr.split()) > 3 \
+                or re.search(r"\bof\b", attr):
+            return None
+        # Self-contained lane topics are not elisions:
+        # "what's the weather again?" / "what's the time
+        # again?" carry their whole question with them —
+        # the weather and time lanes answer them without
+        # any referent, exactly as they do without the
+        # "again". An elided attribute is one that is
+        # meaningless without its topic (capital, name,
+        # score, price…).
+        if attr.split()[0] in (
+                "weather", "time", "date", "day", "forecast",
+                "temperature"):
+            return None
+        return attr
+
+    def _recall_antecedent(self, attr: str):
+        """The earlier question a recall follow-up points
+        at, or None: the last researched question when it
+        named the attribute, else the most recent user
+        turn in the conversation history that named it.
+        A personal or assistant question is never an
+        antecedent — those facts are served by their own
+        lanes, and re-researching one would put the user's
+        own name on the web."""
+        attr_words = [w for w in attr.split() if len(w) > 2]
+        last = getattr(self, "_last_research_query", None)
+        if last and (not attr_words or any(
+                w in str(last).lower() for w in attr_words)):
+            return str(last)
+        try:
+            context = self.memory_manager.short_term_context
+        except Exception:
+            context = []
+        for entry in reversed(list(context or [])):
+            if not isinstance(entry, dict) \
+                    or entry.get("speaker") != "user":
+                continue
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                continue
+            low_text = text.lower()
+            named = bool(attr_words and any(
+                w in low_text for w in attr_words))
+            if not named and attr == "name":
+                # "what was his name again?" points at the
+                # person the last who/what question was
+                # about, even though that question never
+                # said the word "name".
+                named = bool(re.match(
+                    r"^(?:who|what)\b", low_text))
+            if not named:
+                continue
+            if self._is_personal_question(text) \
+                    or self._is_assistant_question(text):
+                continue
+            return text
+        return None
+
+    def _resolve_recall_followup(self, query: str):
+        """(expanded_query, None) when a recall follow-up
+        has an antecedent to expand against; (None,
+        clarify_text) when it is a recall follow-up with
+        nothing to go on; (None, None) when the turn is
+        not a recall follow-up at all."""
+        attr = self._recall_followup_attribute(query)
+        if attr is None:
+            return (None, None)
+        antecedent = self._recall_antecedent(attr)
+        if antecedent:
+            return (antecedent, None)
+        clarify = (
+            f"Which {attr} do you mean? I don't have an "
+            f"earlier mention of it in this conversation "
+            f"to go on — tell me a little more and I'll "
+            f"answer it straight away.")
+        return (None, clarify)
 
     # Analysis / teaching markers: a turn carrying one of these asks
     # the model to explain, teach, compare or reason at length. That
@@ -6384,6 +10395,17 @@ class LuminAgent:
         if low.startswith("why "):
             return False
         if self._needs_factual_search(query, task):
+            # v1.2.23 follow-on: the fact-question precedence
+            # can make a planning/math-labeled fact question
+            # count here ("what is the price of a flight to
+            # Tokyo for my trip") — before the precedence the
+            # task veto kept those labels out of this return
+            # entirely, and the planning/math branch below
+            # counts such lookups only ONLINE: offline the
+            # existing routing (and its honesty notes) stays
+            # untouched. The same gate applies on this door.
+            if task in ("planning", "math"):
+                return self._check_internet_available()
             return True
         # A bare city-to-city route ("Denver to Tokyo") is a flight
         # lookup even though it carries no question word — the same
@@ -6411,6 +10433,102 @@ class LuminAgent:
                 return self._check_internet_available()
         return False
 
+    # Explicit search / flight phrasing: the user asked for a
+    # lookup in so many words.
+    _EXPLICIT_SEARCH_PHRASES = (
+        "flight research", "research flights", "flight options",
+        "search flights", "find flights", "flight from",
+        "flights from", "flight to", "flights to",
+        "denver to tokyo", "denver -> tokyo",
+        "search web", "web search", "search the web",
+    )
+
+    def _has_world_lookup_signal(self, query: str, task: str) -> bool:
+        """True when a turn carries a POSITIVE world-lookup
+        signal (v1.2.6 — the inverted research default).
+
+        Through v1.2.5 the research gate was a disjunction of
+        heuristics whose generic shapes (a leading "who", a
+        leading "did") claimed any question the personal /
+        assistant classifiers happened to miss — the default
+        for an unrecognized question was the WEB. The default
+        is now the conversation: a turn enters the research
+        pipeline only when one of these positive signals is
+        present —
+
+        * the router classified the turn as research;
+        * explicit search / flight phrasing ("search the
+          web", "flights to …");
+        * a temporal / historical query (its own lane);
+        * a weather query (its own lane);
+        * a plain information lookup (_is_info_lookup: a
+          wh-question about the world, a bare "mayor of X"
+          fact request, a live-data question wearing a
+          planning label, a bare city-to-city route);
+        * a world how-to ("how do I …" whose target is a
+          task or a fact in the world).
+
+        Everything else — and above all any question whose
+        target is the user, the assistant, or the
+        relationship, which the caller's classifier vetoes
+        have already removed — stays in the conversational
+        lane, where the persona and the context files are
+        the answer's source and tools remain available for
+        genuine needs."""
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        # A statement wearing a rhetorical tag is not a
+        # lookup (v1.2.20, gate #17, FIX A3): this gate is
+        # where whole-turn shapes become a research entry,
+        # and two of its doors fire on a statement's bare
+        # content words — the router's research
+        # classification ("weather" is a keyword) and the
+        # weather lane (whose question test counts the
+        # TAG's own "?"). "I can't with this weather,
+        # right?" tripped both: the user is remarking on
+        # weather he is standing in, and the tag asks for
+        # agreement, not a forecast. The guard (see
+        # _statement_with_rhetorical_tag) keys on the
+        # body carrying no interrogative clause, so a
+        # genuine question with a tag — "what's the
+        # weather, right?" — is untouched and every door
+        # below serves it as before. _needs_factual_search
+        # applies the same guard on its own path.
+        if self._statement_with_rhetorical_tag(low):
+            return False
+        if task == "research":
+            return True
+        if any(kw in low for kw in self._EXPLICIT_SEARCH_PHRASES):
+            return True
+        if self._is_temporal_historical_query(low, query):
+            return True
+        if self._is_weather_query(query):
+            return True
+        # A direct factual-search shape (leading wh-question
+        # about the world, a live-data signal, a definition
+        # ask). This stays a signal in its own right, not only
+        # via _is_info_lookup: the lookup check carries extra
+        # vetoes (an uploaded-file reference among them) that
+        # misfire on ordinary world questions — "who is the
+        # singer of the song 'Who Am I'?" reads "the … song"
+        # as a file reference and the lookup check vetoes a
+        # question the factual shape answers plainly.
+        if self._needs_factual_search(query, task):
+            return True
+        if self._is_info_lookup(query, task):
+            return True
+        # World how-to: the classifiers have already had
+        # their say (the gate ANDs their vetoes in), so a
+        # "how do I …" that reaches this check is aimed at
+        # the world — "how do I know if my friend likes
+        # me?", "how do I make friends online?".
+        if re.match(
+                r"how\s+(?:do|can|could|should)\s+i\b",
+                self._normalize_for_classification(query)):
+            return True
+        return False
+
     def _check_internet_available(self, timeout: float = 3.0) -> bool:
         """Best-effort internet reachability check, cached for 60 seconds.
         Only used to distinguish 'offline' from 'search returned nothing'
@@ -6422,6 +10540,15 @@ class LuminAgent:
             # itself is egress — with the mode on it must NEVER fire,
             # not even during classification. The mode means "no
             # internet", so the honest answer is simply False.
+            return False
+        if self._turn_no_search_active():
+            # No-search directive (v1.2.12, gate #9, FIX A1): the
+            # same reasoning as C8, scoped to the turn — the probe
+            # is egress, and a turn whose user explicitly said not
+            # to search must not fire it either. Callers reached
+            # under a directive have already been answered by the
+            # lanes' own no-search branches; this keeps any other
+            # caller from probing on such a turn.
             return False
         now = time.time()
         cached = getattr(self, "_internet_available_cache", None)
@@ -6557,12 +10684,48 @@ class LuminAgent:
             low,
         ):
             return False
+        # The user's own creations are not weather
+        # (v1.2.33, gate #30, FIX A4): "is there a
+        # song i wrote about rain" entered the
+        # research pipeline through THIS lane —
+        # the bare-word check below hears "rain"
+        # in a question-shaped turn and calls it
+        # weather — while the existential shape's
+        # own-stuff fence (the note dress: "is
+        # there a note i wrote about this") held
+        # in _needs_factual_search, because the
+        # fence stood in that one door and the
+        # weather lane is another. The fence is
+        # the creation, and it stands in every
+        # door the creation can be asked through:
+        # a turn that names a creation of the
+        # user's own (a song / note / poem /
+        # story / letter / list / track / beat /
+        # video / drawing / painting) with the
+        # user's hand on it ("i wrote", "i made",
+        # in either order) is a question about
+        # his own work, whatever weather word
+        # the work is about.
+        if re.search(
+            r"\b(?:song|note|poem|story|letter|"
+            r"list|track|beat|video|drawing|"
+            r"painting)\s+(?:i|we)\s+"
+            r"(?:wrote|made|recorded|left|saved|"
+            r"created|drew|painted)\b",
+            low,
+        ) or re.search(
+            r"\bi\s+(?:wrote|made|recorded|"
+            r"created|drew|painted)\b[^.?!]*"
+            r"\b(?:song|poem|story|track|beat)\b",
+            low,
+        ):
+            return False
         # Bare search-style form (Dec 27, 2026): the WHOLE query is
-        # the weather command — "weather in tulsa", "weather in
-        # tulsa today" — with no question word and no "?", so the
+        # the weather command — "weather in denver", "weather in
+        # denver today" — with no question word and no "?", so the
         # is_question test below misses it and the turn fell through
         # to generic web_search. A statement that merely starts this
-        # way ("the weather in tulsa is nice today") is excluded by
+        # way ("the weather in denver is nice today") is excluded by
         # the copula check on the place span.
         _bare = re.match(
             r"^(?:the\s+)?weather\s+(?:like\s+)?(?:in|for|at)\s+(.+?)\s*\??\s*$",
@@ -6592,12 +10755,12 @@ class LuminAgent:
         ):
             return True
         # Bare command word orders (Dec 27, 2026 deep audit): the
-        # common forms "tulsa weather", "forecast for tulsa" and
-        # "temperature in tulsa" never reached the weather path at
+        # common forms "denver weather", "forecast for denver" and
+        # "temperature in denver" never reached the weather path at
         # all — no question word, no "?", so is_question below failed
         # and the turn fell to generic search. A short command-shaped
         # turn built from a weather noun IS a weather request; a
-        # statement span (copula verbs: "temperature in tulsa is
+        # statement span (copula verbs: "temperature in denver is
         # rising") is not.
         _cmd = re.match(
             r"^(?:forecast|temperature)\s+(?:for|in|at)\s+(.+?)\s*\??\s*$",
@@ -6629,7 +10792,7 @@ class LuminAgent:
         is_question = (
             "?" in low
             # "hows" (no apostrophe) is a question start too (R2):
-            # "hows the weather in tulsa" matched nothing because the
+            # "hows the weather in denver" matched nothing because the
             # \b after "how" fails against the trailing "s".
             or re.match(r"^[\s,.;:!?'\"]*(what|how|hows|is|will|does|do|can|could|show|tell|open|give|get|check|look)\b", low)
             or "like outside" in low
@@ -6663,7 +10826,7 @@ class LuminAgent:
         if "tomorrow" in low:
             return True
         # Weekend / next-week / named-weekday framings are forecasts
-        # (Dec 27, 2026 re-audit R3): "weather in tulsa on saturday"
+        # (Dec 27, 2026 re-audit R3): "weather in denver on saturday"
         # used to miss every check and was answered with CURRENT
         # conditions.
         if "this weekend" in low or "next week" in low or "weekend" in low:
@@ -6702,7 +10865,7 @@ class LuminAgent:
             return 2
         return 3
 
-    # Trailing filler that glues itself to a place name ("tulsa
+    # Trailing filler that glues itself to a place name ("denver
     # please", "denver thanks") — trimmed before geocoding (Dec 27,
     # 2026 deep audit: the glued form geocoded nothing and the error
     # then blamed the user's spelling).
@@ -6710,7 +10873,7 @@ class LuminAgent:
         "please", "thanks", "thank you", "today", "tonight",
         "tomorrow", "right now", "now", "outside", "anymore",
         # Trailing time phrases (Dec 27, 2026 re-audit R3): these
-        # glued onto the place ("tulsa this weekend", "tulsa on
+        # glued onto the place ("denver this weekend", "denver on
         # saturday") and the glued form geocoded nothing. Longest
         # first in _clean_weather_place so "on saturday" is tried
         # before bare "saturday".
@@ -6750,7 +10913,7 @@ class LuminAgent:
         if place:
             return self._clean_weather_place(place)
         # "<place> weather" / "<place> forecast" command order
-        # (Dec 27, 2026 re-audit R-N1): detection accepted "tulsa
+        # (Dec 27, 2026 re-audit R-N1): detection accepted "denver
         # weather" but extraction returned '' — the preposition
         # patterns have nothing to bite on — and the handler then
         # answered for the PROFILE DEFAULT city, a different city
@@ -6776,7 +10939,7 @@ class LuminAgent:
         # Lowercase fallback: "<verb> in/for/at <place>" at the end of
         # a weather question, any case, for questions that never say
         # the word "weather" ("how hot is it in phoenix", "is it
-        # raining in tulsa").
+        # raining in denver").
         q = str(query or "").strip()
         m = re.search(
             r"\b(?:in|for|at)\s+([A-Za-z][A-Za-z]+(?:\s+[A-Za-z][A-Za-z]+)?"
@@ -6811,7 +10974,7 @@ class LuminAgent:
         # extracted "Denver Colorado and should I wear a coat" as the
         # place name (Dec 17, 2026). The optional "like" covers the
         # "weather like in <place>" construction (Dec 27, 2026: "what
-        # is todays weather like in tulsa" extracted NO place — "like"
+        # is todays weather like in denver" extracted NO place — "like"
         # broke this pattern and the capitalized-name fallback below
         # missed the all-lowercase city, so the handler asked "Which
         # place do you mean?" about a city the user had just named).
@@ -6893,6 +11056,18 @@ class LuminAgent:
                 f"Offline Mode is on, so I can't look up the time in "
                 f"**{place}** — and I won't guess at another city's "
                 f"time zone. Your local time is "
+                f"{self.runtime_context_manager.get_current_time()}."
+            )
+        if self._turn_no_search_active():
+            # No-search directive (v1.2.12, gate #9, FIX A1): the
+            # geocoder behind this lane is a network fetch, and
+            # the turn's explicit instruction binds this lane at
+            # the same point Offline Mode binds it.
+            return (
+                f"You asked me not to search this turn, so I didn't "
+                f"look up the time in **{place}** — and I won't "
+                f"guess at another city's time zone. Your local "
+                f"time is "
                 f"{self.runtime_context_manager.get_current_time()}."
             )
         geo = self._call_weather_tool("geocode_place", {"place": place})
@@ -7011,7 +11186,7 @@ class LuminAgent:
             return (
                 "I couldn't make out which place you mean in that "
                 "question. Name the city plainly — \"weather in "
-                "Tulsa\", say — and I'll pull its weather."
+                "Denver\", say — and I'll pull its weather."
             )
         if not place:
             place = self._default_weather_place()
@@ -7022,9 +11197,9 @@ class LuminAgent:
                 "weather — or add a **Location** line to your profile "
                 "(USER.md) and I'll use that as your default."
             )
-        # Multi-place (Dec 27, 2026 deep audit): "weather in Tulsa
-        # and Denver" used to be geocoded as ONE fake place called
-        # "Tulsa and Denver". Two named places get two real answers.
+        # Multi-place (Dec 27, 2026 deep audit): "weather in Denver
+        # and Boulder" used to be geocoded as ONE fake place called
+        # "Denver and Boulder". Two named places get two real answers.
         parts = self._split_weather_places(place)
         if len(parts) > 1:
             return "\n\n".join(
@@ -7116,7 +11291,7 @@ class LuminAgent:
 
     @staticmethod
     def _split_weather_places(place: str) -> list:
-        """Split "Tulsa and Denver" into ["Tulsa", "Denver"] when the
+        """Split "Denver and Boulder" into ["Denver", "Boulder"] when the
         extracted place is really two places joined by "and" — each
         side a plausible place name (1-3 words, no digits). Anything
         else stays one place."""
@@ -7146,6 +11321,20 @@ class LuminAgent:
                 f"internet, and I won't guess at a forecast. Turn "
                 f"Offline Mode off and ask me again and I'll give you "
                 f"the real conditions."
+            )
+        if self._turn_no_search_active():
+            # No-search directive (v1.2.12, gate #9, FIX A1): the
+            # weather service is a network fetch, and the turn's
+            # explicit instruction binds this lane at the same
+            # point Offline Mode binds it — with the instruction
+            # named as the reason, not the mode.
+            return (
+                "### I didn't look that up\n\n"
+                f"You asked me not to search this turn, so I didn't "
+                f"look up the weather for **{place}** — and I won't "
+                f"guess at a forecast. Ask me again without the "
+                f"no-search instruction and I'll give you the real "
+                f"conditions."
             )
         is_forecast = self._is_forecast_query(query)
 
@@ -7826,22 +12015,3004 @@ class LuminAgent:
                     return inner if inner else text
         return text
 
-    # Personal questions: question-shaped turns asking about the USER
-    # (their name, home, pets, schedule, job, age, family…). Their
-    # answers live in lumin_context/USER.md — never on the web, never
-    # in a tool. The lane in process_query keeps them out of the
-    # research pipeline and away from every tool, and lets the normal
-    # model path answer with the context block injected.
+    # Personal / assistant question classification (Dec 27,
+    # 2026, v1.2.5 — the structural round). Personal questions
+    # ask about the USER (their name, home, pets, schedule,
+    # job, age, family…); assistant questions ask about the
+    # ASSISTANT or the RELATIONSHIP. Their answers live in the
+    # lumin_context files and the persona — never on the web,
+    # never in a tool — so the lanes in process_query keep
+    # both out of the research pipeline deterministically.
+    #
+    # v1.2.3 named individual wordings; v1.2.4 named families
+    # of wordings; the second adversarial gate still leaked
+    # siblings ("do you remember who I am?", "do you wanna be
+    # my friend?", "are we best friends?", "do you know
+    # anything about me?"). Enumeration loses this game. The
+    # classifiers now decide by TARGET and STRUCTURE:
+    #
+    # * A question is PERSONAL when its target is the user:
+    #   a user-profile fact in possessive form ("my cats"),
+    #   the first-person identity clause in ANY verb frame
+    #   ("who am I" asked directly, or embedded — "do you
+    #   remember / guess / even know who I am?" — where the
+    #   embedded clause is the target marker and the matrix
+    #   verb is irrelevant), or a knowledge/description
+    #   request aimed at the user ("what do you know about
+    #   me?", "tell me about myself", "describe me").
+    # * A question is an ASSISTANT question when its target
+    #   is the assistant or the relationship: second-person
+    #   subject yoked to a CONCEPT family — assistant-state
+    #   adjectives (happy / okay / lonely / alive…),
+    #   relationship nouns (friend / partner / buddy…) under
+    #   any modal or colloquial volition (can / could /
+    #   wanna / gonna + be my…), the are-we + relationship
+    #   frame, day/feeling frames in all tenses (did you
+    #   have / have you had / are you having a good day,
+    #   how's your day), or affect/cognition verbs aimed at
+    #   the user (do you like / trust / remember me).
+    #
+    # The discriminator against lookups is the TARGET, not
+    # the pronouns: "how do I fix my sink?" is first-person
+    # but its target is a task in the world, and no family
+    # above matches it; "who is the lead singer of Queen?"
+    # is third-person and matches nothing either. Both still
+    # search. One structural aid: when the query names a
+    # work of media (a song, a book, a film…), quoted spans
+    # are titles, not clauses — "who is the singer of the
+    # song 'Who Am I'?" asks about a third person, and the
+    # identity clause inside the title is not the question's
+    # target. Quoted spans are therefore ignored by the
+    # identity-clause check when a media noun is present.
+    #
+    # Standing discipline, unchanged: a genuine command (a
+    # reminder imperative) always wins over both classifiers,
+    # and a bare statement is never a question — the turn
+    # must be question-shaped (a trailing "?" or a leading
+    # question word) before any structure is consulted.
+    #
+    # v1.2.6 — the third adversarial gate proved the same
+    # theorem a third time: the STRUCTURAL frames still lost
+    # to surface noise the frames never saw. Inserted
+    # modifiers broke adjacency ("who even am i", "are we
+    # still friends", "do you even like me"), slang broke
+    # the pronouns ("do u miss me", "are u happy"), and two
+    # quoted identity titles were carved as self-questions
+    # because no media noun was present ("who sings 'Who
+    # Am I'?"). Two changes, both below the classifiers:
+    #
+    # * NORMALIZATION: both classifiers (and the
+    #   deterministic facts answer) now read a normalized
+    #   view of the turn — lowercased, slang pronouns
+    #   expanded (u -> you, ur -> your/you're by what
+    #   follows, wut -> what), and filler insertions
+    #   (even / still / just / lol / hmm / so / "quick
+    #   one" / "before we start") removed from the token
+    #   stream. Adjacency attacks die wholesale: what
+    #   reaches the frames is the question's skeleton.
+    # * QUOTATION RULE: a quoted span is a title mention
+    #   whenever a lookup verb is present (sings / wrote /
+    #   performs / directed…), media noun or not —
+    #   quotation marks plus a lookup verb is a lookup,
+    #   and the identity clause inside the title is not
+    #   the question's target.
+    _REMINDER_VETO_RE = re.compile(
+        r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|"
+        r"add\s+(?:a\s+)?reminder)\b")
+
+    # The recall dress of "remind me" (v1.2.20, gate
+    # #17, FIX A6): "remind me" carries two readings.
+    # Followed by an infinitive or a time ("remind me
+    # to call Drew", "remind me at 9 to take my
+    # meds") it is the reminder COMMAND, and the veto
+    # above is its due. Followed directly by an
+    # interrogative clause ("remind me what my name
+    # is", "remind me where I live") it is a RECALL
+    # ask — the user is asking to be told a fact, in
+    # the imperative dress the facts lane already
+    # serves for "tell me …". Gate #17's S4d watched
+    # the command reading swallow the recall whole:
+    # "remind me what my grandma's name is" CREATED
+    # A REMINDER whose text was the question, instead
+    # of reaching the facts lane (whose honest
+    # don't-know is the right answer — the profile
+    # states no grandma name). The discriminator is
+    # the word right after "remind me": an
+    # interrogative (what / who / where / when / how
+    # / which / whose) opens a question being asked,
+    # never a task being set.
+    _RECALL_QUESTION_RE = re.compile(
+        r"\bremind\s+me\s+(?:what|who|whom|whose|"
+        r"where|when|how|which)\b")
+
+    # The scheduling time that turns the recall dress
+    # back into the command (v1.2.20, gate #17 round):
+    # "remind me who I am AT 5" carries a time, and a
+    # timed "remind me" is a reminder whose TEXT
+    # happens to be a question — "at 5, tell me who I
+    # am" — which is how the discipline has read it
+    # since v1.2.4/v1.2.5 ("remind me who I am at 5"
+    # is pinned NOT personal in both suites). The
+    # recall reading is only for the untimed ask: the
+    # user wants the fact NOW, not an appointment to
+    # hear it.
+    _RECALL_TIME_RE = re.compile(
+        r"\b(?:at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+        r"tomorrow|tonight|"
+        # "next" is a scheduling time only when the
+        # word it governs is a TIME word (v1.2.23,
+        # gate #20, FIX A3): the bare next\s+\w+ read
+        # "my NEXT DAY off" — where "next" belongs to
+        # the embedded question's own subject, the
+        # day off being asked about — as the
+        # reminder's appointment, and gate #20
+        # watched "remind me when my next day off
+        # is" CREATE A REMINDER, the gate #17 defect
+        # in possessive dress. A governed time noun
+        # (next week / next friday / next morning)
+        # still marks the timed hybrid, as does
+        # every other arm of this pattern.
+        r"next\s+(?:week|month|year|morning|"
+        r"afternoon|evening|night|monday|tuesday|"
+        r"wednesday|thursday|friday|saturday|"
+        r"sunday)\b|"
+        r"in\s+\d+\s+(?:minutes?|hours?|days?)|"
+        r"on\s+(?:monday|tuesday|wednesday|thursday|"
+        r"friday|saturday|sunday))\b")
+
+    @classmethod
+    def _is_recall_question(cls, low: str,
+                            raw: str = "") -> bool:
+        """True for the untimed recall dress of
+        "remind me" (see _RECALL_QUESTION_RE /
+        _RECALL_TIME_RE). The time half reads the
+        RAW text when the caller has it: the
+        classification normalization strips a bare
+        trailing number as noise, so on the
+        normalized view "remind me who I am at 5"
+        arrives as "remind me who i am at" with its
+        scheduling time already gone — and the
+        timed hybrid is exactly the case the time
+        half exists to catch."""
+        if not cls._RECALL_QUESTION_RE.search(low or ""):
+            return False
+        return not cls._RECALL_TIME_RE.search(
+            raw or low or "")
+
+    @classmethod
+    def _recall_embedded_question(cls, low: str):
+        """The direct question inside a recall turn
+        (v1.2.21, gate #18, FIX A5): "remind me what
+        my schedule is" carries the question "what is
+        my schedule?" in statement order, wrapped in
+        the imperative. Returns the candidate direct
+        forms — the statement order undone first,
+        the raw clause last — or an empty list when
+        the turn is not a recall dress. The undo is
+        the two moves English makes between the
+        orders: a clause-final be-verb steps back
+        behind its subject ("what my schedule IS" →
+        "what IS my schedule", "who I AM" → "who AM
+        i"), and a first-person lexical verb takes
+        its "do" ("how many cats i HAVE" → "how
+        many cats DO i have", "when i WORK" → "when
+        DO i work"). Callers judge and serve the
+        candidates exactly as they judge and serve
+        the direct form — the wrapper adds nothing
+        and hides nothing."""
+        m = re.search(
+            r"\bremind\s+me\s+(.+?)\s*$", low or "")
+        if not m or not cls._RECALL_QUESTION_RE.search(
+                low or ""):
+            return []
+        clause = m.group(1).strip().rstrip("?.!").strip()
+        if not clause:
+            return []
+        candidates = []
+        be = re.match(
+            r"^(what|who|whom|whose|where|when|which)"
+            r"\s+(.+?)\s+(is|am|are|was|were)$", clause)
+        if be:
+            candidates.append(
+                f"{be.group(1)} {be.group(3)} "
+                f"{be.group(2)}")
+        many = re.match(
+            r"^how\s+many\s+(.+?)\s+(i|we)\s+"
+            r"(have|own|keep)$", clause)
+        if many:
+            candidates.append(
+                f"how many {many.group(1)} do "
+                f"{many.group(2)} {many.group(3)}")
+        bare = re.match(
+            r"^(when|where|what|who)\s+(i|we)\s+"
+            r"(\w+)$", clause)
+        if bare:
+            candidates.append(
+                f"{bare.group(1)} do {bare.group(2)} "
+                f"{bare.group(3)}")
+        # The trailing adverb (v1.2.22, gate #19,
+        # FIX A4): the bare transform above heard
+        # "when i work" and stopped at the verb,
+        # and gate #19's "remind me when I work
+        # NEXT" carries one word more — the
+        # adverb that says WHICH occurrence of the
+        # verb is meant. The direct form ("when
+        # do I work next?") is a core schedule
+        # form on both sides of the lane (P6
+        # claims it; the profile's schedule
+        # pattern serves it), so the undo must
+        # carry the tail with the verb, not drop
+        # it: a recall clause is judged and served
+        # by the SAME question its direct form
+        # asks, adverb included.
+        tailed = re.match(
+            r"^(when|where|what|who)\s+(i|we)\s+"
+            r"(\w+)\s+(next|again|today|tomorrow|"
+            r"tonight|last)$", clause)
+        if tailed:
+            candidates.append(
+                f"{tailed.group(1)} do "
+                f"{tailed.group(2)} {tailed.group(3)} "
+                f"{tailed.group(4)}")
+        # The called / named dress (v1.2.22, gate
+        # #19, FIX A4): "remind me what my cats
+        # are CALLED" judged personal (the lane
+        # was right) but served nothing, because
+        # no transform produced the direct form —
+        # the be-verb is not clause-final here;
+        # the naming participle is. The direct
+        # question ("what are my cats called?")
+        # is a deterministic serve in the profile
+        # core, so the undo is the same step-back
+        # the be-transform performs, with the
+        # participle carried along behind the
+        # subject it names.
+        called = re.match(
+            r"^(what|which)\s+(.+?)\s+"
+            r"(is|are|was|were)\s+"
+            r"(called|named|titled)$", clause)
+        if called:
+            candidates.append(
+                f"{called.group(1)} {called.group(3)} "
+                f"{called.group(2)} {called.group(4)}")
+        # The start-time dress (v1.2.22, gate #19,
+        # FIX A4): "remind me what time my shift
+        # STARTS" carries its question in a third
+        # shape — a lexical verb in statement
+        # order under "what time" — and no
+        # transform above produced its direct
+        # form ("what time does my shift start?"),
+        # which FIX A3 made a deterministic serve.
+        # The undo supplies the "does" and un-
+        # inflects the verb, the same two moves
+        # the bare transform makes for the first
+        # person, for the shift's own subject.
+        tstart = re.match(
+            r"^what\s+time\s+(.+?)\s+"
+            r"(starts|begins)$", clause)
+        if tstart:
+            candidates.append(
+                f"what time does {tstart.group(1)} "
+                f"{tstart.group(2)[:-1]}")
+        # The general inversion (v1.2.23, gate #20,
+        # FIX A3): the transforms above are the
+        # shapes earlier gates happened to throw —
+        # each round added the dress the last gate
+        # missed (the trailing adverb, the called
+        # participle, the start-time verb) — and
+        # gate #20 found the next one waiting: "how
+        # long my shift is" carries a wh-phrase no
+        # transform's list contained ("how"), so no
+        # candidate was ever produced and the serve
+        # fell to the model stub while its direct
+        # form ("how long is my shift?") serves
+        # deterministically. The construction is
+        # ONE move, applied to any wh-phrase and any
+        # subject: statement order puts the subject
+        # before its finite verb, question order
+        # puts the finite verb first — so find the
+        # finite verb and step it in front of its
+        # subject. A clause with no finite auxiliary
+        # takes do-support instead: the first person
+        # with its own "do", a first person standing
+        # behind the counted thing ("how many cats
+        # I have"), or a determiner-led subject
+        # whose lexical verb closes the clause in
+        # its third-person dress ("what time my
+        # shift starts" — "does" takes the verb's
+        # place and the verb stands bare). Every
+        # candidate is judged and served by the
+        # direct form's own machinery, exactly as
+        # before — a candidate the machinery does
+        # not recognize (a world clause's undo, a
+        # salad) simply serves nothing and claims
+        # nothing, so generating widely costs
+        # nothing.
+        gen = re.match(
+            r"^(how\s+(?:long|many|much|old|soon|"
+            r"far|often|late|early|big|tall|wide|"
+            r"deep|high|fast|frequently)|"
+            r"what\s+(?:time|kind|sort|type|day|"
+            r"date)|what|who|whom|whose|where|when|"
+            r"which|how)\s+(.+)$", clause)
+        if gen:
+            wh = gen.group(1)
+            toks = gen.group(2).split()
+            # The multi-word wh-phrase (v1.2.25,
+            # gate #22, FIX A9): the scan below
+            # assumes everything after the regex's
+            # own capture is subject + verb — but
+            # "how many HOURS my shift is" carries
+            # its measure noun between the wh-words
+            # and the subject, and the scan stepped
+            # the finite verb in front of the whole
+            # tail ("how many IS hours my shift"), a
+            # salad no serve recognizes, while the
+            # direct form ("how many hours is my
+            # shift?") serves deterministically —
+            # the residual gate #21 scored as a
+            # serve gap and gate #22 left open. The
+            # measure noun belongs to the wh-phrase:
+            # absorb it when what follows it can
+            # still be a subject, and the scan then
+            # finds the verb behind the real subject.
+            # The same holds for the of-phrase in
+            # "what kind OF <noun>": "what kind of
+            # WORK i do" carries its wh-tail in
+            # front of the subject too, and absorbing
+            # it produces the direct form ("what
+            # kind of work do i do") instead of the
+            # salad ("what kind do of work i").
+            _subject_starters = (
+                "i", "we", "you", "he", "she", "it",
+                "they", "my", "the", "this", "that",
+                "a", "an", "his", "her", "their",
+                "your", "our")
+            if wh in ("how many", "how much") \
+                    and len(toks) >= 3 \
+                    and toks[0] not in _subject_starters:
+                wh = wh + " " + toks[0]
+                toks = toks[1:]
+            elif wh in ("what kind", "what sort",
+                        "what type") \
+                    and len(toks) >= 4 \
+                    and toks[0] == "of":
+                wh = wh + " of " + toks[1]
+                toks = toks[2:]
+            _finite = (
+                "is", "are", "was", "were", "am",
+                "do", "does", "did", "can", "could",
+                "will", "would", "shall", "should",
+                "may", "might", "must")
+            _gen_candidates = []
+            if len(toks) >= 2 and toks[0] in (
+                    "i", "we") and toks[1] == "do":
+                # The first person's own main-verb
+                # "do" ("what I do for work"): the
+                # direct form carries it twice —
+                # auxiliary and verb.
+                _gen_candidates.append(
+                    f"{wh} do {toks[0]} do "
+                    f"{' '.join(toks[2:])}".strip())
+            _inverted = None
+            for _j in range(1, len(toks)):
+                if toks[_j] in _finite:
+                    _inverted = (
+                        f"{wh} {toks[_j]} "
+                        f"{' '.join(toks[:_j])} "
+                        f"{' '.join(toks[_j + 1:])}"
+                    ).strip()
+                    break
+            if _inverted is not None:
+                _gen_candidates.append(_inverted)
+            elif len(toks) >= 2 and toks[0] in (
+                    "i", "we"):
+                _gen_candidates.append(
+                    f"{wh} do {toks[0]} "
+                    f"{' '.join(toks[1:])}")
+            else:
+                _mid_done = False
+                for _k in range(1, len(toks) - 1):
+                    if toks[_k] in ("i", "we"):
+                        _gen_candidates.append(
+                            f"{wh} "
+                            f"{' '.join(toks[:_k])} "
+                            f"do {toks[_k]} "
+                            f"{' '.join(toks[_k + 1:])}")
+                        _mid_done = True
+                        break
+                if not _mid_done and len(toks) >= 3 \
+                        and toks[0] in (
+                            "my", "the", "this", "that",
+                            "his", "her", "their",
+                            "your", "our", "a", "an"):
+                    _verb = toks[-1]
+                    _base = None
+                    if _verb.endswith("ies") and \
+                            len(_verb) > 3:
+                        _base = _verb[:-3] + "y"
+                    elif re.search(
+                            r"(?:s|x|z|ch|sh)es$",
+                            _verb):
+                        _base = _verb[:-2]
+                    elif _verb.endswith("s") and \
+                            not _verb.endswith("ss"):
+                        _base = _verb[:-1]
+                    if _base:
+                        _gen_candidates.append(
+                            f"{wh} does "
+                            f"{' '.join(toks[:-1])} "
+                            f"{_base}")
+            for _cand in _gen_candidates:
+                if _cand and _cand not in candidates:
+                    candidates.append(_cand)
+        if clause not in candidates:
+            candidates.append(clause)
+        return candidates
+
+    # The user-profile fact family: the fields USER.md itself
+    # carries (see core/profile.py) in possessive form.
     _PERSONAL_FACT_RE = re.compile(
         r"\bmy\s+(?:name|address|hometown|age|birthday|birth\s*date|job|"
         r"work\s+schedule|schedule|cats?|dogs?|pets?|wife|husband|kids?|"
         r"children|family|brother|sister|mom|dad|mother|father|"
-        r"phone(?:\s+number)?|email(?:\s+address)?)\b"
-        r"|\bwhere\s+do\s+i\s+(?:live|work|come\s+from)\b"
-        r"|\bhow\s+old\s+am\s+i\b"
-        r"|\bwhat\s+do\s+you\s+know\s+about\s+me\b"
-        r"|\babout\s+myself\b",
+        r"phone(?:\s+number)?|email(?:\s+address)?)\b",
         re.IGNORECASE)
+
+    # Life-domain nouns (v1.2.13, gate #10, FIX A1): the
+    # nouns that name a piece of the USER's own life when
+    # they stand right after "my" — the people in it
+    # (relations, coworkers, the professionals he uses),
+    # his body, his schedule-adjacent logistics, his
+    # possessions and home, his work. A fact question
+    # built on "my <one of these>" is a question ABOUT THE
+    # USER'S LIFE by construction (see P8 in
+    # _personal_question_structure): the answer could live
+    # in his profile or memory, and no web page knows it.
+    # The world-anchor nouns are deliberately ABSENT:
+    # country / city / state / town / county / team /
+    # planet name properties of the WORLD that the user
+    # merely points at through the possessive ("what's my
+    # country's capital?", "what's my city's population?",
+    # "what are my state's taxes?"), and those keep their
+    # lookup — the noun right after "my" is what decides,
+    # so the two families can never collide on one turn.
+    _PERSONAL_LIFE_NOUN_RE = (
+        r"boss|manager|supervisor|employer|coworkers?|"
+        r"colleagues?|grandma|grandmother|grandpa|"
+        r"grandfather|grandparents?|uncle|aunt|cousins?|"
+        r"nephew|niece|son|daughter|boyfriend|girlfriend|"
+        r"partner|spouse|friends?|roommates?|landlord|"
+        r"tenant|neighbors?|neighbours?|doctor|dentist|"
+        r"vet|veterinarian|therapist|lawyer|attorney|"
+        r"mechanic|barber|teacher|professor|coach|"
+        r"weight|height|health|blood|eyesight|vision|"
+        r"car|truck|house|home|apartment|address|keys|"
+        r"wallet|purse|bicycle|bike|motorcycle|computer|"
+        r"laptop|glasses|guitar|school|college|university|"
+        r"church|bank|company|workplace|office|career|"
+        r"profession|occupation|account|password|username|"
+        r"package|order|delivery|flight|reservation|"
+        r"appointment|prescription")
+
+    # World-anchor nouns (v1.2.14, gate #11): the head
+    # nouns that keep a possessive fact question a WORLD
+    # lookup even under the construction-keyed claim (P10
+    # / A15 below). The noun right after "my" / "your"
+    # decides, exactly as it did for the v1.2.13 life set
+    # — but from the other side: a place the user merely
+    # points at (country / city / state / town / county /
+    # province / team / planet / world), a public office
+    # whose holder is a public record (senator /
+    # representative / congressman / governor / mayor /
+    # president), or a place-anchored superlative
+    # (nearest / closest / local — "where's my nearest
+    # pharmacy?" is a places lookup wearing a possessive)
+    # names a fact about the WORLD, and the web is the
+    # right place to answer it. Everything else after the
+    # possessive is the user's (or the assistant's) own
+    # instance, and the construction claims it.
+    _POSSESSIVE_WORLD_ANCHORS = frozenset({
+        "country", "city", "state", "town", "county",
+        "province", "team", "planet", "world",
+        "senator", "representative", "congressman",
+        "congresswoman", "governor", "mayor", "president",
+        "nearest", "closest", "local",
+    })
+
+    @classmethod
+    def _is_world_anchor_noun(cls, token: str) -> bool:
+        """True when a possessive's head noun is a world
+        anchor (see _POSSESSIVE_WORLD_ANCHORS), in singular
+        or plural dress."""
+        t = (token or "").lower()
+        if t in cls._POSSESSIVE_WORLD_ANCHORS:
+            return True
+        if t.endswith("ies") and \
+                t[:-3] + "y" in cls._POSSESSIVE_WORLD_ANCHORS:
+            return True
+        if t.endswith("s") and \
+                t[:-1] in cls._POSSESSIVE_WORLD_ANCHORS:
+            return True
+        return False
+
+    _MEDIA_NOUN_RE = re.compile(
+        r"\b(?:song|track|book|movie|film|poem|play|album|article|"
+        r"essay|podcast|game|show|phrase|saying|quote)\b")
+
+    # Quoted-span scanning (v1.2.7): a hand scanner, not a
+    # regex. Through v1.2.6 the span pattern was '[^']{1,80}'
+    # — a span could not contain an apostrophe AT ALL, and
+    # real quoted speech almost always contains one ("'I'm
+    # just a program — I can't be your friend.'"), so
+    # quotation blanking silently no-opped on exactly the
+    # quotes it existed for (gate #4, QD2). The scanner's
+    # rule: a quote mark flanked by letters on BOTH sides is
+    # an apostrophe inside a word (I'm, can't, cousin's),
+    # never a delimiter. A delimiter has a non-letter on at
+    # least one side; an opening one is followed by a
+    # non-space, a closing one is preceded by a non-space.
+    # Spans are length-capped so a stray quote mark can
+    # never swallow a whole turn.
+    _QUOTE_CLOSE_FOR = {"'": "'", '"': '"', "‘": "’", "“": "”"}
+    _QUOTED_SPAN_MAX = 400
+
+    @classmethod
+    def _quoted_span_ranges(cls, text: str):
+        """[(start, end), ...] for each quoted span in text
+        (end exclusive, quote marks included)."""
+        ranges = []
+        n = len(text)
+        i = 0
+        while i < n:
+            close = cls._QUOTE_CLOSE_FOR.get(text[i])
+            if close is None:
+                i += 1
+                continue
+            prev = text[i - 1] if i > 0 else ""
+            nxt = text[i + 1] if i + 1 < n else ""
+            if (prev.isalpha() and nxt.isalpha()) or not nxt \
+                    or nxt.isspace():
+                i += 1
+                continue
+            end = None
+            j = i + 1
+            while j < n and j - i <= cls._QUOTED_SPAN_MAX:
+                if text[j] == close:
+                    cprev = text[j - 1]
+                    cnxt = text[j + 1] if j + 1 < n else ""
+                    if (cprev.isalpha() and cnxt.isalpha()) \
+                            or cprev.isspace():
+                        j += 1
+                        continue
+                    end = j
+                    break
+                j += 1
+            if end is None:
+                i += 1
+                continue
+            ranges.append((i, end + 1))
+            i = end + 1
+        return ranges
+
+    @classmethod
+    def _sub_quoted_spans(cls, text: str, replacement: str) -> str:
+        """Text with every quoted span replaced — the
+        contraction-tolerant successor to _QUOTED_SPAN_RE.sub."""
+        ranges = cls._quoted_span_ranges(text)
+        if not ranges:
+            return text
+        out = []
+        pos = 0
+        for start, end in ranges:
+            out.append(text[pos:start])
+            out.append(replacement)
+            pos = end
+        out.append(text[pos:])
+        return "".join(out)
+
+    # Lookup verbs (v1.2.6): a verb that asks about a work's
+    # creator or performer. Quotation marks plus one of
+    # these makes the quoted span a title mention on its
+    # own — no media noun required ("who sings 'Who Am
+    # I'?", "who wrote 'Who Am I'?").
+    _LOOKUP_VERB_RE = re.compile(
+        r"\b(?:sings?|sang|sung|writes?|wrote|written|performs?|"
+        r"performed|records?|recorded|directs?|directed|composes?|"
+        r"composed|authors?|authored|covers?|covered|plays?|played|"
+        r"stars?|starred|narrates?|narrated)\b")
+
+    @classmethod
+    def _unquoted(cls, low: str) -> str:
+        """The query with quoted spans blanked, when the spans
+        are title mentions — a media noun marks them as
+        titles, and so does a lookup verb (v1.2.6: the media
+        noun is no longer required; quotation marks + a
+        lookup verb = a lookup about a work). Otherwise the
+        query unchanged. Apostrophes inside words ("what's")
+        are not quote marks — the span pattern requires
+        non-letter boundaries on both sides."""
+        if not (cls._MEDIA_NOUN_RE.search(low)
+                or cls._LOOKUP_VERB_RE.search(low)):
+            return low
+        return cls._sub_quoted_spans(low, " ")
+
+    # -- Classification normalization (v1.2.6) ---------------
+    # Filler insertions: words and phrases whose only job in
+    # a spoken question is rhythm. They sit BETWEEN the
+    # tokens the structural frames yoke together ("who EVEN
+    # am i", "are we STILL friends"), so the classifiers
+    # never see them.
+    _CLASSIFY_FILLER_PHRASES = (
+        "before we start", "quick one",
+    )
+    # v1.2.7: actually / really joined the filler set —
+    # gate #4's leaks were mid-frame intensifiers the
+    # v1.2.6 list didn't know ("are you ACTUALLY happy?",
+    # "do you REALLY like me?"), sitting exactly where
+    # even / still sat in gate #3's attacks.
+    _CLASSIFY_FILLER_TOKENS = frozenset({
+        "even", "still", "just", "lol", "hmm", "so",
+        "actually", "really",
+    })
+    # The token AFTER a filler "like" is a concept word —
+    # a state, a relationship noun, a day noun, or an
+    # article ("are you, like, happy?", "are we like
+    # friends?"). Verb "like" is followed by its object
+    # instead ("do you like ME", "would you like TO…") and
+    # is load-bearing: stripping it would break the affect
+    # frames it carries.
+    _CLASSIFY_LIKE_FILLER_NEXT = frozenset({
+        "happy", "sad", "mad", "angry", "upset", "okay", "ok",
+        "alright", "good", "fine", "well", "tired", "lonely",
+        "bored", "busy", "ready", "sure", "serious", "real",
+        "close", "friend", "friends", "best", "day", "night",
+        "a", "an",
+    })
+    # Tokens after "ur" that make it "you're" (a state or an
+    # ongoing action) rather than "your" (a possessive).
+    _UR_EXPANSION_STATE = frozenset({
+        "happy", "sad", "mad", "angry", "upset", "okay", "ok",
+        "alright", "good", "fine", "well", "tired", "lonely",
+        "bored", "busy", "ready", "here", "there", "doing",
+        "feeling", "going", "coming", "looking", "being",
+    })
+    # Apostrophe-less contractions (v1.2.28, gate #25,
+    # FIX A1): a contraction typed WITHOUT its apostrophe
+    # is a different TOKEN from the same contraction typed
+    # with it — "whats" is not "what's" — and every shape
+    # and frame in the classifiers was written against the
+    # apostrophe dress, so the plain dress fell between
+    # them in BOTH directions at once: gate #25 watched
+    # genuine lookups swallowed ("whats the capital of
+    # japan", "whats the score of the thunder game" —
+    # needs_search=False, the wh- shape never fired on
+    # the token "whats") while the same class left the
+    # personal claims unclaimed in their plain dress
+    # ("whats my middle name" matched no P1b frame).
+    # The fix lives at the view, not in any one shape:
+    # the apostrophe-less token expands to the contraction
+    # it spells, so both dresses classify identically
+    # everywhere downstream — the question words and the
+    # negated auxiliaries as a class, plus the pronoun
+    # and demonstrative contractions whose plain dress
+    # is not another English word. ("ill", "id" and
+    # "lets" are NOT in the map: each is a real word in
+    # its plain dress — sick, a noun, a verb — and
+    # expanding it would rewrite genuine turns.)
+    _APOSTROPHE_LESS_CONTRACTIONS = {
+        "whats": "what's", "hows": "how's",
+        "whens": "when's", "wheres": "where's",
+        "whos": "who's",
+        "isnt": "isn't", "arent": "aren't",
+        "wasnt": "wasn't", "werent": "weren't",
+        "dont": "don't", "doesnt": "doesn't",
+        "didnt": "didn't", "cant": "can't",
+        "wont": "won't", "couldnt": "couldn't",
+        "shouldnt": "shouldn't", "wouldnt": "wouldn't",
+        "havent": "haven't", "hasnt": "hasn't",
+        "hadnt": "hadn't",
+        "thats": "that's", "theres": "there's",
+        "heres": "here's",
+        "im": "i'm", "ive": "i've",
+        "weve": "we've", "youve": "you've",
+        "youre": "you're", "theyre": "they're",
+    }
+
+    # Aside parentheticals (v1.2.12, gate #9, FIX A3): a
+    # short parenthetical aside — "(be honest)", "(real
+    # talk)", "(seriously)" — is spoken punctuation, not
+    # content, but it sits INSIDE the frames the classifiers
+    # match: "are you (be honest) happy?" broke the
+    # assistant-state frame's adjacency and the aux-initial
+    # shape dragged the turn into web search. The
+    # classification view drops aside-shaped parentheticals
+    # before tokenizing. The shape is deliberate and narrow:
+    # at most 40 characters and 5 words, no question/exclaim
+    # mark, no digits, and the aside must OPEN with a
+    # discourse marker (an imperative or hedge word — be,
+    # just, seriously, real, please…) — a parenthetical
+    # carrying a content question, a number, or a noun
+    # phrase ("(the capital of France)", "(which lasts
+    # three hours)") does not open that way and is NOT
+    # stripped. The raw turn (research queries, memory,
+    # speech) is never touched: this is the classifiers'
+    # view only, like everything else here.
+    _ASIDE_PAREN_RE = re.compile(r"\(\s*([^()]*?)\s*\)")
+    _ASIDE_PAREN_STARTERS = frozenset({
+        "be", "just", "like", "seriously", "honestly", "real",
+        "please", "quick", "ok", "okay", "well", "so", "btw",
+        "fyi", "note", "sorry", "look", "listen", "hey",
+        "actually", "basically", "literally", "frankly",
+        "truthfully", "supposedly",
+    })
+
+    @classmethod
+    def _strip_aside_parentheticals(cls, text: str) -> str:
+        """Text with aside-shaped parentheticals removed
+        (see _ASIDE_PAREN_RE); content parentheticals are
+        returned untouched."""
+        def _repl(m):
+            inner = m.group(1)
+            if "?" in inner or "!" in inner:
+                return m.group(0)
+            if any(ch.isdigit() for ch in inner):
+                return m.group(0)
+            words = inner.split()
+            if len(inner) > 40 or len(words) > 5 or not words:
+                return m.group(0)
+            if words[0].strip(",") not in cls._ASIDE_PAREN_STARTERS:
+                return m.group(0)
+            return " "
+        return cls._ASIDE_PAREN_RE.sub(_repl, text)
+
+    @classmethod
+    def _normalize_for_classification(cls, query: str) -> str:
+        """The classifiers' view of a turn (v1.2.6): lowercased,
+        tokenized, slang expanded, filler removed, rejoined
+        with single spaces. "who even am i lol" -> "who am i";
+        "do u miss me?" -> "do you miss me"; "are we still
+        friends?" -> "are we friends". Only the deterministic
+        classifiers and the facts answer read this view — the
+        model-facing turn, memory, and speech keep the user's
+        original words untouched, exactly as with _match_view."""
+        low = str(query or "").lower()
+        # Quoted spans are title mentions, not clauses (the
+        # quotation rule): they collapse to one opaque token
+        # BEFORE tokenizing, so the identity words inside a
+        # title ("what is the song 'Who Am I' about?") can
+        # never pose as the question's own clause — and the
+        # classifiers' own _unquoted aid stays consistent.
+        low = cls._sub_quoted_spans(low, " zzquotedspanzz ")
+        # Aside parentheticals drop out of the classifiers'
+        # view (v1.2.12, FIX A3): "(be honest)" is not part
+        # of the question's shape or target.
+        low = cls._strip_aside_parentheticals(low)
+        for phrase in cls._CLASSIFY_FILLER_PHRASES:
+            low = re.sub(r"\b" + re.escape(phrase) + r"\b", " ", low)
+        tokens = re.findall(r"[a-z]+(?:'[a-z]+)?", low)
+        out = []
+        for i, tok in enumerate(tokens):
+            if tok in cls._APOSTROPHE_LESS_CONTRACTIONS:
+                # The apostrophe-less dress of a
+                # contraction reads as the contraction
+                # itself (v1.2.28, gate #25, FIX A1 —
+                # see the map above): "whats the
+                # capital of japan" and "what's the
+                # capital of japan" are one question,
+                # and the classifiers see one question.
+                out.append(
+                    cls._APOSTROPHE_LESS_CONTRACTIONS[tok])
+                continue
+            if tok == "u":
+                out.append("you")
+                continue
+            if tok == "wut" or tok == "wat" or tok == "wht":
+                out.append("what")
+                continue
+            if tok == "hoo":
+                out.append("who")
+                continue
+            # Misspelled relationship nouns (v1.2.7, gate
+            # #4): "are we frends?" leaked because the
+            # concept layer never saw the noun. The
+            # classifiers read only this view, so the
+            # correction lives here with the other slang.
+            if tok == "frend" or tok == "frined":
+                out.append("friend")
+                continue
+            if tok == "frends":
+                out.append("friends")
+                continue
+            if tok == "kinda" or tok == "sorta":
+                # "what kinda person am i" IS the
+                # kind-of-person frame — it keeps its noun
+                # phrase. Everywhere else kinda / sorta is
+                # pure filler ("are we kinda close?") and
+                # drops like the other intensifiers.
+                if i > 0 and tokens[i - 1] == "what":
+                    out.append("kind" if tok == "kinda" else "sort")
+                    out.append("of")
+                continue
+            if tok == "like":
+                nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+                if nxt in cls._CLASSIFY_LIKE_FILLER_NEXT:
+                    continue
+                out.append(tok)
+                continue
+            if tok == "ur":
+                nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+                if nxt in cls._UR_EXPANSION_STATE or nxt.endswith("ing"):
+                    out.append("you're")
+                else:
+                    out.append("your")
+                continue
+            if tok in cls._CLASSIFY_FILLER_TOKENS:
+                continue
+            out.append(tok)
+        return " ".join(out)
+
+    @classmethod
+    def _personal_question_structure(cls, low: str) -> bool:
+        """True when the question's TARGET is the user, by
+        structure (see the family table above)."""
+        # P1 — user-profile facts in possessive form, plus
+        # the direct user-fact frames.
+        if cls._PERSONAL_FACT_RE.search(low):
+            return True
+        if re.search(r"\bwhere\s+do\s+i\s+(?:live|work|come\s+from)\b", low):
+            return True
+        if re.search(r"\bhow\s+old\s+am\s+i\b", low):
+            return True
+        # P1b — the middle name (v1.2.12, gate #9, FIX A3):
+        # "what's my middle name?" is the name fact with an
+        # adjective inside it — P1's possessive ("my name")
+        # never matches because "middle" intervenes, so the
+        # wh- shape dragged it into web search, which does
+        # not know the middle token of the profile's own
+        # name field. The facts lane serves it from that
+        # field (core/profile.py).
+        if re.search(
+                r"\bwhat(?:'s|\s+is)\s+my\s+middle\s+name\b", low):
+            return True
+        # P1c — pet counts (v1.2.12, gate #9, FIX A3): "how
+        # many cats do I have?" counts the SAME stated pet
+        # fact the possessive forms claim ("what are my
+        # cats?"), but the how-many lookup shape outranked
+        # the personal claim and the web was asked how many
+        # cats the user has. The discriminator is the
+        # possessive target: "how many people live in
+        # Denver?" names no pet of the user's and still
+        # researches.
+        # The slang dress (v1.2.28, gate #25, FIX A5):
+        # "how many cats do I GOT again?" is the same
+        # count in the grammar speech actually uses —
+        # "do I got" IS "do I have" in that dress, and
+        # the count it asks for lives in the same stated
+        # fact. "got" joins the verb slot here and in
+        # P1d below: a first-person count in got-dress
+        # claims exactly as it does in have-dress
+        # ("how many dogs do I got?" — an unstated
+        # count, answered honestly from context, never
+        # from the web).
+        if re.search(
+                r"\bhow\s+many\s+(?:cats|dogs|pets|animals)\s+"
+                r"do\s+i\s+(?:have|own|keep|got)\b", low):
+            return True
+        # P1d — first-person counts in general (v1.2.15,
+        # gate #12, FIX A3): P1c claimed the PET count and
+        # gate #12 walked the same escape with an ACTIVITY
+        # count — "how many songs have I made?" was
+        # web-searched, though the count (20, on Suno)
+        # lives in the user's own memory context and no
+        # search engine can know it. The claim is the
+        # first-person subject, not the noun: a count of
+        # what the USER has / owns / made / did is a fact
+        # about the user's life in every dress. The
+        # discriminator is unchanged and third-party:
+        # "how many songs did the Beatles make?" and "how
+        # many people live in Denver?" name no first-person
+        # subject and keep their lookup. Serving is the
+        # lane's as ever: a stated count serves
+        # deterministically (the pets, P1c), an unstated
+        # one is answered from the memory context or
+        # honestly not known — never from the web.
+        if re.search(
+                r"\bhow\s+many\s+[a-z]+(?:\s+[a-z]+)?\s+"
+                r"do\s+i\s+(?:have|own|keep|got)\b", low):
+            return True
+        # P1e — conversation-state and local-state
+        # counts (v1.2.16, gate #13, FIX A3): P1d's
+        # generalization stopped at what the user HAS
+        # and MADE; gate #13 counted the CONVERSATION
+        # ITSELF and the LOCAL MACHINE and both escaped
+        # — "how many times have I asked you that?",
+        # "how many messages have we exchanged?", "how
+        # many Ollama models do I have?" (the two-word
+        # noun is why the have/own pattern above now
+        # allows a modifier), "how many models are
+        # installed?". The claim is the counted SET: a
+        # count of the user's, the conversation's, or
+        # the local machine's own state is never a web
+        # lookup — no index knows it; the app either
+        # knows it (its history, its model list) or
+        # answers honestly that it doesn't. The
+        # discriminator is unchanged: a count of a
+        # third party's or the world's state ("how many
+        # models does OpenAI have?", "how many people
+        # live in Denver?") names no first-person or
+        # local set and keeps its lookup.
+        if re.search(
+                r"\bhow\s+many\s+times\s+(?:have|did)\s+i\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+[a-z]+\s+have\s+we\s+"
+                r"(?:exchanged|shared|sent|traded|had)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+long\s+have\s+we\s+(?:been\s+)?"
+                r"(?:talking|chatting|speaking|conversing)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:[a-z]+\s+)?models\s+"
+                r"(?:are\s+)?(?:installed|downloaded|"
+                r"pulled|loaded)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+[a-z]+\s+have\s+i\s+"
+                r"(?:made|built|written|created|read|owned|"
+                r"bought|sold|seen|watched|played|finished|"
+                r"completed|done|collected|caught|won|lost|"
+                r"visited|tried|met|taken|given|sent|posted|"
+                r"uploaded|recorded|released)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+[a-z]+\s+did\s+i\s+"
+                r"(?:make|build|write|create|read|own|buy|"
+                r"sell|see|watch|play|finish|complete|do|"
+                r"visit|meet|take|give|send|post|record)\b",
+                low):
+            return True
+        # P1f — first-person AMOUNTS (v1.2.22, gate
+        # #19 battery): P1d claimed the count dress
+        # ("how many songs have I made?"); the
+        # AMOUNT dress of the same first-person
+        # production — "how much did I make in tips
+        # last night?", "how much have I earned?",
+        # "how much do I make?" — carried no frame
+        # and the how-much shape fired. (Gate #19's
+        # own run showed this turn NOT researching,
+        # but for an accidental reason: "mAKe"
+        # tripped the firearm list's bare "ak"
+        # substring and the turn classified as a
+        # firearm task, which suppresses search.
+        # FIX A6 shut that door, and the amount
+        # dress now claims on its own construction,
+        # as it always should have: an amount the
+        # USER made is a fact about his life in
+        # every dress, and no index carries his
+        # tips.) The discriminator is the first-
+        # person subject, unchanged: "how much did
+        # the store make?" names a third party and
+        # keeps its lookup.
+        if re.search(
+                r"\bhow\s+much\s+(?:money\s+)?"
+                r"(?:did\s+i|have\s+i|do\s+i)\s+"
+                r"(?:make|made|earn|earned|get|got|"
+                r"bring\s+in|take\s+home)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+much\s+(?:did\s+i|have\s+i)\s+"
+                r"(?:been\s+)?(?:paid|tipped)\b", low):
+            return True
+        # P1f completed to money-OUT (v1.2.25, gate
+        # #22, FIX A5): the frames above hear the
+        # money coming IN (make / earn / get), and
+        # gate #22 walked the same first-person
+        # amount going OUT — "how much did I SPEND
+        # at FreshMart last week?", "how much do I
+        # PAY for rent?", "how much did it COST
+        # ME?" — all researched, though a man's own
+        # spending is the same fact of his life as
+        # his earnings: both live in his records and
+        # his memory context, and no index carries
+        # either. The verb's direction was never
+        # the claim; the first-person subject is, in
+        # every dress — which completes P10's
+        # transaction shapes as well: the
+        # possessive they required is no longer the
+        # gate, since an amount the USER paid is his
+        # own transaction history with or without a
+        # "my" standing in the turn (the v1.2.14
+        # note at P10 is superseded on this point).
+        # The discriminator is unchanged and
+        # third-party: "how much did the store
+        # make?" / "how much did he spend?" name no
+        # first person and keep their lookup.
+        if re.search(
+                r"\bhow\s+much\s+(?:did\s+i|have\s+i|"
+                r"do\s+i)\s+"
+                r"(?:spend|spent|pay|paid|owe|owed)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+much\s+did\s+it\s+cost\s+me\b",
+                low):
+            return True
+        # P1f money-out by CONSTRUCTION (v1.2.26,
+        # gate #23, FIX A2): the money-out frame
+        # above still named its verbs (spend / pay
+        # / owe), and gate #23 walked the same
+        # amount out the door on verbs no list
+        # would have written first — "how much
+        # did I DROP on groceries?", "how much did
+        # I SHELL OUT for the car?" Money-out was
+        # never carried by the verb: it is carried
+        # by the PREPOSITION AND ITS TARGET — an
+        # amount the user parted with lands ON a
+        # thing, goes FOR a thing, or changes
+        # hands AT a place of spending. The
+        # construction is how much + a first-
+        # person auxiliary + ANY verb phrase + on
+        # / for / at + a target; the verb slot is
+        # genuinely open, and the suite pins a
+        # nonsense verb ("how much did I floob on
+        # groceries?") claiming by the same
+        # construction. The discriminator stays
+        # the subject, unchanged: "how much did
+        # Drew drop on groceries?" names a third
+        # person and keeps its lookup.
+        if re.search(
+                r"\bhow\s+much\s+(?:money\s+)?"
+                r"(?:did\s+i|have\s+i|do\s+i)\s+"
+                r"(?:[a-z']+\s+){1,3}?"
+                r"(?:on|for|at)\s+"
+                r"(?:the\s+|my\s+|a\s+|an\s+)?"
+                r"[a-z']+", low):
+            return True
+        # P1f CLOSED by construction (v1.2.27, gate
+        # #24, FIX A2): three rounds of verb lists —
+        # the earn verbs, the money-out verbs, the
+        # preposition construction — and gate #24
+        # still walked the same first-person amount
+        # past all three: "how much did I PUT TOWARD
+        # the rent?" (a preposition no list wrote),
+        # "how much did I HAND OVER TO the
+        # landlord?" (the hand-over lands on a
+        # person, not a thing), "how much did I
+        # SAVE this month?" (money kept, no target
+        # at all). The amount was never carried by
+        # the verb, the direction, or the
+        # preposition: it is carried by the SUBJECT
+        # and the amount shape — "how much did /
+        # have / do I <anything>" asks after an
+        # amount of the USER's own life, and no
+        # index carries any of it, in any direction,
+        # under any verb. The verb slot is
+        # genuinely open here (the suite pins the
+        # nonsense verb with no preposition at all:
+        # "how much did I floob this month?"). The
+        # frames above stay as the family's history;
+        # this is the construction they were
+        # approximating. The discriminator is the
+        # subject, unchanged: "how much did Drew
+        # save?" names a third person, and "how much
+        # DOES a plane ticket cost?" names no first
+        # person at all — both keep their lookups.
+        if re.search(
+                r"\bhow\s+much\s+(?:money\s+)?"
+                r"(?:did\s+i|have\s+i|do\s+i)\s+"
+                r"[a-z']+", low):
+            return True
+        # P2 — the first-person identity clause, in either
+        # order, under ANY verb frame: asked directly ("who
+        # am I?", "what am I like?") or embedded ("do you
+        # remember who I am?", "can you guess who I am?").
+        # The embedded clause is the target marker; what
+        # carries it is irrelevant. Titles are not clauses
+        # (see _unquoted).
+        bare = cls._unquoted(low)
+        if re.search(r"\bwho\s+(?:am|is)\s+i\b", bare):
+            return True
+        if re.search(r"\bwho\s+i\s+(?:am|is)\b", bare):
+            return True
+        if re.search(r"\bwhat\s+(?:am|is)\s+i\b", bare):
+            return True
+        # Any cognition verb carries the clause (v1.2.7,
+        # gate #4: reckon / figure / imagine leaked past
+        # the enumerated verb list). What makes the turn
+        # personal is the embedded "… I am" clause, not the
+        # verb that carries it — "who do you <verb> I am"
+        # with ANY single verb is the same structure. The
+        # world control still holds: "who do you think will
+        # win the election?" has no "I am" after the verb.
+        if re.search(
+                r"\bwho\s+(?:do|does|did)\s+you\s+"
+                r"[a-z]+\s+i\s+am\b", bare):
+            return True
+        # P2b — identity description and the stored-name
+        # frames (v1.2.6): "what kind of person am I?" asks
+        # for a description of the user (the identity clause
+        # wearing an adjective's clothes); "do I have a name
+        # in there?" and "what's the name you have for me?"
+        # ask about the name the profile holds for the user
+        # — the target is still the user, and the facts lane
+        # (or its honest don't-know) is where they belong.
+        if re.search(
+                r"\bwhat\s+(?:kind|sort|type)\s+of\s+person\s+"
+                r"(?:am|is)\s+i\b", bare):
+            return True
+        if re.search(r"\bdo\s+i\s+have\s+a\s+name\b", low):
+            return True
+        if re.search(
+                r"\bname\s+you\s+(?:have|use|keep|got)\s+for\s+me\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat(?:'s| is)\s+(?:the\s+)?name\s+you\s+"
+                r"(?:have|use|call)\b", low):
+            return True
+        # P3 — knowledge / description aimed at the user:
+        # "about me / about myself" under a second-person or
+        # knowledge frame ("what do you know about me?",
+        # "do you know anything about me?"), a leading
+        # tell/describe imperative ("tell me about myself"),
+        # or a direct describe-me.
+        if re.search(r"\babout\s+(?:me|myself)\b", low) and (
+                re.search(r"\byou\b", low)
+                or re.search(
+                    r"\b(?:know|think|remember|describe|say)\b", low)
+                or re.match(r"(?:tell|describe)\b", low)):
+            return True
+        if re.search(r"\bdescribe\s+me\b", low):
+            return True
+        # P4 — the user's facts in STATEMENT order (v1.2.9,
+        # gate #6, FIX A3): inside an embedded clause the
+        # word order flips — "i want to know where i live"
+        # carries "where i live", not "where do i live".
+        # The embedded-clause target check reads the clause
+        # through this same structure, so the flipped forms
+        # must claim here. (The name fact needs no flipped
+        # frame: P1's possessive "my name" already matches
+        # in any word order.)
+        if re.search(
+                r"\bwhere\s+i\s+(?:live|work|come\s+from)\b",
+                bare):
+            return True
+        if re.search(r"\bhow\s+old\s+i\s+am\b", bare):
+            return True
+        # P5 — the user's own logistics state in an
+        # embedded if/whether clause (v1.2.10, gate #7,
+        # FIX A3): "i need to know if my package arrived"
+        # asks about a private state of the user's own
+        # affairs. No web search can know whether HIS
+        # package arrived — the clause's target is the
+        # user, and the honest lane is the conversation
+        # (which can say it cannot track it), never a
+        # search of the whole raw turn. A public state in
+        # the same dress ("if the store is open") names no
+        # private item and stays a world clause.
+        if re.search(
+                r"\b(?:if|whether)\s+my\s+(?:package|order|"
+                r"delivery|flight|reservation|appointment|"
+                r"prescription)\b", low):
+            return True
+        # P6 — the user's work schedule in when/do dress
+        # (v1.2.11, gate #8, FIX A2): "when is my next
+        # shift?", "do I have work tonight?", "am I working
+        # tomorrow?" ask about the SAME stated schedule the
+        # possessive forms claim ("what's my schedule?"),
+        # but the wh-/auxiliary shapes dragged them into
+        # web search — the web does not know when Jordan's
+        # next shift is; his USER.md does. The target is
+        # the user's own work pattern, in every dress.
+        if re.search(
+                r"\bwhen\s+(?:is|do|does)\s+(?:i\s+work|"
+                r"my\s+(?:next\s+)?shift)\b", low):
+            return True
+        if re.search(
+                r"\bwhen(?:'s|\s+is)\s+my\s+next\s+shift\b",
+                low):
+            return True
+        if re.search(
+                r"\bdo\s+i\s+(?:have\s+work|work)\s+"
+                r"(?:tonight|today|tomorrow|this\s+week|"
+                r"this\s+weekend)\b", low):
+            return True
+        if re.search(
+                r"\bam\s+i\s+(?:working|at\s+work|on\s+shift|"
+                r"scheduled(?:\s+to\s+work)?)\s+"
+                r"(?:tonight|today|tomorrow|this\s+week|"
+                r"this\s+weekend)\b", low):
+            return True
+        # P6b — the day off (v1.2.12, gate #9, FIX A3):
+        # "when's my next day off?", "do I have tomorrow
+        # off?", "am I off tonight?" are the P6 schedule
+        # fact in its negative dress — the rest days are
+        # the same stated pattern read from the other side.
+        # The when/do shapes dragged them into web search;
+        # the facts lane serves the stated schedule
+        # sentence, exactly as the next-shift forms do.
+        if re.search(
+                r"\bwhen(?:'s|\s+is)\s+my\s+next\s+day\s+off\b",
+                low):
+            return True
+        if re.search(
+                r"\bdo\s+i\s+have\s+(?:the\s+day\s+off|"
+                r"(?:tonight|today|tomorrow|this\s+week|"
+                r"this\s+weekend)\s+off)\b", low):
+            return True
+        if re.search(
+                r"\bam\s+i\s+off\s+"
+                r"(?:tonight|today|tomorrow|this\s+week|"
+                r"this\s+weekend)\b", low):
+            return True
+        # P7 — the advice ask (v1.2.11, gate #8, FIX A4):
+        # "what do I tell her?" asks how the USER should
+        # phrase something to a third party — its target is
+        # the user's own conversation, not a fact in the
+        # world. Claiming it here is also what keeps the
+        # reported-speech tail ("my kid asked 'are you a
+        # robot?' — what do I tell her?") out of the mixed-
+        # turn lookup extraction: the clause veto reads
+        # this same structure.
+        if re.search(
+                r"\bwhat\s+(?:do|should|can|could)\s+i\s+"
+                r"(?:tell|say)\b", low):
+            return True
+        # P8 — the possessive claim, generalized (v1.2.13,
+        # gate #10, FIX A1): through v1.2.12 the facts lane
+        # claimed only the ENUMERATED profile fields in
+        # canonical phrasings (P1's list), so a possessive-
+        # fact question about any other piece of the user's
+        # life escaped to the generic lookup shapes —
+        # "what's my boss's name?" and "what's my
+        # grandma's name?" were web-searched, and the web
+        # does not know who Jordan's boss or grandma is.
+        # The rule is now the construction itself: a fact
+        # question (what/who/where/when + be) built on
+        # "my <life-domain noun>" is personal-target
+        # WHETHER OR NOT the profile holds that field —
+        # where the fact exists the deterministic lane
+        # serves it, and where it doesn't the conversation
+        # says so honestly; the web is never the answer
+        # for a fact about the user's life. The noun right
+        # after "my" is the discriminator, both directions:
+        # a world-anchor noun (country / city / state /
+        # town / team …) is not in the life set, so
+        # "what's my country's capital?", "what's my
+        # city's population?" and "what are my state's
+        # taxes?" keep their lookup (pinned in the v1.2.13
+        # suite). This supersedes gate #3's classifier
+        # controls for "who is my boss?" / "who is my
+        # neighbor?" — re-pinned with the reason in
+        # test_v126_long_tail_fixes.py: those are the same
+        # construction wearing who-form, and the later
+        # gate's standard (a fact about the user's life is
+        # the wrong kind of answer from the web) governs.
+        _life = cls._PERSONAL_LIFE_NOUN_RE
+        if re.search(
+                r"\b(?:what|who|where|when)(?:'s| is| are|"
+                r" was| were)\s+my\s+"
+                r"(?:(?:middle|full|first|last|maiden|home|"
+                r"work|cell|main|best)\s+)?(?:" + _life + r")\b",
+                low):
+            return True
+        if re.search(
+                r"\bmy\s+(?:" + _life + r")'s\s+name\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+old\s+is\s+my\s+(?:" + _life + r")\b",
+                low):
+            return True
+        # P9 — the job in paraphrase (v1.2.13, gate #10,
+        # FIX A3): "what do I do for a living?" asks the
+        # SAME job fact the possessive forms claim
+        # ("what's my job?"), but it carries no "my <field>"
+        # for P1 to see, so the wh- shape dragged it into
+        # web search. The profile core's serving pattern
+        # has carried these dresses since the facts lane
+        # began; the claim is what was missing.
+        if re.search(
+                r"\bwhat\s+do\s+i\s+do\s+(?:for\s+(?:a\s+)?"
+                r"(?:living|job)|for\s+work|at\s+work)\b",
+                low):
+            return True
+        # The bare dress (v1.2.18, gate #15, FIX A1):
+        # "what do I do?" with nothing after it is the
+        # same job question with the qualifier dropped —
+        # standalone it fell to the model stub, and
+        # inside a composed turn ("who am I, where do
+        # I live, and what do I do?") the clause
+        # splitter judged the bare clause by its wh-
+        # shape alone and researched it, so the triple
+        # served the name and the home and then searched
+        # for the job the profile states outright. The
+        # frame is end-anchored: a qualifier that
+        # follows ("what do I do now?", "what do I do
+        # about the car?") is the advice reading and
+        # keeps its own routing.
+        if re.search(r"\bwhat\s+do\s+i\s+do\s*$", low):
+            return True
+        if re.search(
+                r"\bwhat\s+(?:kind|sort|type)\s+of\s+work\s+"
+                r"do\s+i\s+do\b", low):
+            return True
+        # P6c — the schedule in PAST tense (v1.2.13, gate
+        # #10, FIX A4): "did I work yesterday?", "was I
+        # working Monday?", "when did I last work?" ask
+        # about the same stated pattern P6/P6b claim in the
+        # present tense, read backwards. The did/was shapes
+        # dragged them into web search; the facts lane
+        # serves them from the stated schedule plus date
+        # arithmetic where the pattern names its days (see
+        # core/profile.py), and the lane claim is the
+        # behavior everywhere else — never the web.
+        if re.search(
+                r"\bdid\s+i\s+(?:work|have\s+work)\s+"
+                r"(?:yesterday|last\s+night|today|tonight|"
+                r"(?:on\s+)?(?:monday|tuesday|wednesday|"
+                r"thursday|friday|saturday|sunday))\b", low):
+            return True
+        if re.search(
+                r"\bwas\s+i\s+(?:working|at\s+work|on\s+shift|"
+                r"scheduled(?:\s+to\s+work)?)\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+did\s+i\s+(?:last\s+work|"
+                r"work\s+last)\b", low):
+            return True
+        if re.search(
+                r"\bhave\s+i\s+worked\s+"
+                r"(?:yesterday|last\s+night|today|tonight)\b",
+                low):
+            return True
+        # P10 — the possessive claim keyed on the
+        # CONSTRUCTION (v1.2.14, gate #11, FIX A1): P8
+        # claimed "my <life noun>", and gate #11 walked
+        # five ordinary phrasings around the noun list and
+        # the shapes it knew — an adjective fact ("what
+        # color is my car?"), a bare life noun nobody had
+        # enumerated ("what's my rent?"), an amount from a
+        # past transaction ("how much did I pay for my
+        # car?"). The rule is now the construction itself:
+        # a fact-frame question whose object is
+        # "my <anything>" is a question about the USER'S
+        # OWN INSTANCE — his car, his rent, his purchase
+        # history — and no web page knows any of it. The
+        # one exception is the world anchor: when the head
+        # noun right after "my" names a place, a public
+        # office, or a place-anchored superlative (see
+        # _POSSESSIVE_WORLD_ANCHORS), the fact is a public
+        # property located via the user and the lookup
+        # stands — "what's my country's capital?", "what
+        # are my state's taxes?", "what's my team's
+        # record?", "who's my senator?" all keep their
+        # research, pinned below and in the v1.2.13 suite.
+        # Serving is unchanged: a stated fact serves
+        # deterministically, an unstated one is the chat
+        # lane's honest don't-know (rent lives in MEMORY
+        # prose, where the model reads it) — and a
+        # credential-shaped question ("what's my wifi
+        # password?") routes here too, where the honest
+        # handling lives, never to a search engine.
+        _padj = (r"(?:(?:middle|full|first|last|maiden|"
+                 r"home|work|cell|main|best|new|old)\s+)?")
+        _m = re.search(
+            r"\b(?:what|who|where|when)(?:'s| is| are|"
+            r" was| were)\s+my\s+" + _padj + r"([a-z]+)",
+            low)
+        if _m and not cls._is_world_anchor_noun(_m.group(1)):
+            return True
+        # The adjective fact: the property word sits
+        # between the wh- word and the verb ("what COLOR
+        # is my car?"), so the bare frame above — which
+        # needs the verb right after the wh- word — never
+        # sees it. The anchor test is the same: the noun
+        # after "my" decides ("what color is my country's
+        # flag?" is a world fact and keeps its lookup).
+        _m = re.search(
+            r"\b(?:what|which)\s+(?:color|colour|size|"
+            r"type|kind|sort|brand|make|model|breed|"
+            r"shape)\s+(?:is|are|was|were)\s+my\s+"
+            + _padj + r"([a-z]+)", low)
+        if _m and not cls._is_world_anchor_noun(_m.group(1)):
+            return True
+        # The amount shapes: "how much is my <noun>?"
+        # values the user's own instance, under the same
+        # anchor test. The market-valuation dress is the
+        # one exception: "how much is my car worth?" asks
+        # for MARKET data (gate #11 adjudicated it mixed,
+        # research acceptable) and v1.2.13 researched it —
+        # the claim does not reach for it.
+        _m = re.search(
+            r"\bhow\s+much\s+(?:is|are|was|were)\s+my\s+"
+            + _padj + r"([a-z]+)", low)
+        if _m and not cls._is_world_anchor_noun(_m.group(1)) \
+                and not re.search(r"\bworth\b", low):
+            return True
+        # The transaction shapes: an amount the USER paid
+        # or spent is his own history — "how much did I
+        # pay for my car?" is a fact about a transaction
+        # in his past, and a price list from the web is
+        # the wrong kind of answer to it. The possessive
+        # must be present: bare of it ("how much did I
+        # pay for parking?") keeps its price-question
+        # reading and its lookup. (v1.2.25, gate #22,
+        # FIX A5: the possessive gate in this paragraph
+        # is superseded — P1f now claims first-person
+        # money-out amounts in every dress, since the
+        # amount the user paid is his own transaction
+        # history whether or not a "my" stands in the
+        # turn; these shapes remain as the
+        # possessive-dress instances of that claim.)
+        if re.search(
+                r"\bhow\s+(?:much|many)\s+did\s+i\s+"
+                r"(?:pay|spend|paid)\b[^.?!]*\bmy\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+much\s+(?:do|does)\s+i\s+"
+                r"(?:pay|owe)\b[^.?!]*\bmy\b", low):
+            return True
+        # P11 — conversation-state (v1.2.17, gate #14,
+        # FIX A1): a whole TARGET class no family had —
+        # questions whose referent is THIS CONVERSATION
+        # itself. "can you repeat that?", "what did you
+        # just say?", "did I already ask you that?",
+        # "what were we talking about?" were all
+        # web-searched: the repeat and just-said forms
+        # carry lookup shapes (can-initial, what-initial),
+        # the already-asked form a did-initial shape, and
+        # no classifier claimed any of them — the family
+        # table had the user, the assistant, and the
+        # relationship, but not the conversation the pair
+        # are having. The web knows nothing about what
+        # was just said HERE; the answer lives in the
+        # dialogue itself, so the chat lane (which holds
+        # the history) is the only lane that can serve
+        # it. The one claimed neighbor proves the shape
+        # of the hole: "what was my last question?" was
+        # already personal — P10's construction hears
+        # "my <anything>" — while its siblings, which
+        # name no possessive, escaped. The sayer is the
+        # discriminator, both directions: every frame
+        # keys on a first- or second-person participant
+        # of THIS conversation (you / I / we as the one
+        # who said it), so a third party's speech keeps
+        # its own routing — "what did the president just
+        # say?" is a news question and researches, and
+        # "what did Drew say?" is reported speech,
+        # which the reported-speech machinery (P7, the
+        # facts-lane guard) already handles; this family
+        # does not reach for it. The recap form ("summarize
+        # what we've discussed") is claimed here too: the
+        # dedicated summary handler serves it earlier in
+        # the pipeline, and the claim makes the veto's
+        # answer the same by construction rather than by
+        # the accident that no lookup shape fires on it.
+        if re.search(
+                r"\b(?:can|could|would|will)\s+you\s+"
+                r"(?:repeat|say)\s+(?:that|this|it|again)\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:say|repeat)\s+(?:that|this|it)\s+"
+                r"again\b|\brepeat\s+(?:that|this|it)\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+(?:did|do|does)\s+(?:you|i)\s+"
+                r"say\b|\bwhat\s+have\s+(?:you|i)\s+said\b"
+                r"|\bwhat\s+were\s+(?:you|i)\s+saying\b",
+                low):
+            return True
+        # The bare deictic (v1.2.18, gate #15, FIX
+        # A1): "what was that?" names no sayer at all —
+        # the referent is the thing JUST SAID or just
+        # happened in this conversation, which is the
+        # same conversation-state target in its shortest
+        # dress. Gate #15 watched it split off the tail
+        # of "huh, what was that?" and researched
+        # standalone. The frame is kept tight: the
+        # deictic must close the question (an optional
+        # noise/sound/thing/about tail), so a question
+        # that goes on to name a world subject ("what
+        # was that movie's budget?") keeps its own
+        # routing. The meaning dress ("what did that
+        # mean?") is the same referent asked sideways.
+        if re.search(
+                r"\bwhat(?:'s|\s+was|\s+is)\s+(?:that|this)"
+                r"(?:\s+(?:noise|sound|thing|about))?\s*$",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+(?:did|does)\s+(?:that|this|it)"
+                r"\s+mean\b", low):
+            return True
+        if re.search(
+                r"\b(?:did|have|has)\s+i\s+(?:already\s+)?"
+                r"(?:ask|asked|say|said|mention|"
+                r"bring\s+up)\b", low):
+            return True
+        if re.search(
+                r"\b(?:did|have)\s+we\s+(?:already\s+)?"
+                r"(?:talk|talked|discuss|discussed|cover|"
+                r"covered)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+(?:were|are|was)\s+we\s+"
+                r"(?:talking|discussing|chatting)\s+about\b"
+                r"|\bwhat(?:'s|\s+is)\s+this\s+conversation\s+"
+                r"about\b|\bwhere\s+were\s+we\b", low):
+            return True
+        if re.search(
+                r"\b(?:summarize|summarise|recap)\s+"
+                r"(?:what\s+we(?:'ve|\s+have)\s+"
+                r"(?:discussed|talked\s+about|said)|"
+                r"our\s+conversation|the\s+conversation|"
+                r"everything\s+we(?:'ve|\s+have)\s+"
+                r"(?:discussed|talked\s+about))\b", low):
+            return True
+        # P18 — the user-side remember (v1.2.23,
+        # gate #20, FIX A5): P11 claimed the
+        # conversation as a target when the ASSISTANT
+        # is the sayer ("what did you just say?") and
+        # P12 claimed the assistant's memory ("do you
+        # remember …?") — but the mirror image, the
+        # USER as the sayer asking after his own
+        # telling, had no frame: "did I tell you
+        # about the guy at work with the truck?",
+        # "have I told you about my grandma?", "did
+        # I mention my car broke down?" all
+        # researched, though what the user told his
+        # assistant lives in exactly one place — this
+        # conversation's own history — and no index
+        # carries it. The construction is the
+        # first-person telling frame itself (did /
+        # have / has + I + tell / told / mention /
+        # say, the "ever" dress included): the
+        # subject is the user's own speech act by
+        # construction, so no object test is needed
+        # and none is applied — whatever he may or
+        # may not have told is the conversation's to
+        # answer, from its history or honestly.
+        if re.search(
+                r"\b(?:did|have|has)\s+i\s+"
+                r"(?:ever\s+)?(?:tell|told|mention|"
+                r"mentioned|say|said)\b", low):
+            return True
+        # P12 — the remember frame's embedded clauses
+        # (v1.2.17, gate #14, FIX A2): "do you remember
+        # my cats?" was claimed because P1 hears the
+        # possessive inside it, but "do you remember
+        # what I do for work?" carries its fact in an
+        # embedded STATEMENT-ORDER clause — "what I do",
+        # "where I live", "when I start" — and no
+        # possessive stands inside it for P1 to see, so
+        # the wh- shape dragged it into web search. The
+        # embedded clause is the same device P2 and P4
+        # already read for the identity and home facts;
+        # the remember frame simply never got its own.
+        # The clause's subject is the discriminator,
+        # both directions: the wh- word must be followed
+        # by the first person ("what I…", "where I…") or
+        # by the user's possessive in statement order
+        # ("what my cats are called"), so a world fact
+        # wearing the remember dress keeps its lookup —
+        # "do you remember when the war ended?" and "do
+        # you remember the Alamo?" (no clause at all)
+        # both still research, exactly as gate #7 pinned
+        # them.
+        if re.search(
+                r"\b(?:do|does|did|can|could)\s+you\s+"
+                r"remember\s+(?:what|where|when|how|who)"
+                r"\s+i\b", bare):
+            return True
+        if re.search(
+                r"\bremember\s+what\s+my\s+[a-z]+"
+                r"(?:\s+[a-z]+)?\s+(?:is|are|was|were|"
+                r"called)\b", bare):
+            return True
+        # The vague referent (v1.2.18, gate #15, FIX
+        # A2): "do you remember that thing I told you
+        # yesterday?" carries its referent in a
+        # DEMONSTRATIVE, not a clause — "that thing /
+        # that time / that stuff" plus the first-person
+        # material that makes it the user's own telling
+        # ("that thing I told you", "that time we
+        # talked", "that thing about my car"). P12's
+        # clause frames never see it, and the wh- shape
+        # dragged it into web search, which was told
+        # nothing yesterday. The discriminator is the
+        # same as the clause frames': the first person
+        # (or the pair) must stand inside the turn, so
+        # a world referent in the remember dress keeps
+        # its lookup — and "remember who won the
+        # game?" carries no demonstrative at all and is
+        # untouched.
+        if re.search(
+                r"\bremember\s+(?:that|the)\s+(?:thing|"
+                r"time|stuff)\b"
+                r"(?:[^.?!]*\b(?:i|we|you|my)\b|\s*$)",
+                bare):
+            return True
+        # P13 — durations of the user's life and of the
+        # relationship (v1.2.17, gate #14, FIX A3): "how
+        # long have I worked at my job?" held only
+        # because P8/P10 hear "my job" inside it — the
+        # DURATION frame itself claimed nothing, so the
+        # same question anchored to a place ("how long
+        # have I lived in Denver?"), to the relationship
+        # ("how long have we known each other?"), or to
+        # the next schedule event ("how long until my
+        # next shift?") walked into web search, which
+        # knows none of those spans: the first two live
+        # in the user's memory context, and the third is
+        # arithmetic over the schedule his own USER.md
+        # states (the facts lane serves it — see
+        # core/profile.py). The claim is the SUBJECT:
+        # a duration whose subject is the first person
+        # or the pair is a span of the user's life or of
+        # the relationship in every dress. World
+        # durations name a world subject and keep their
+        # lookup — "how long is the Nile?" carries no
+        # first-person subject, and "how long does it
+        # take to fly to Tokyo?" asks about a route, not
+        # a life; both are untouched by every frame here.
+        if re.search(
+                r"\bhow\s+long\s+(?:have|has|did|was|"
+                r"were)\s+i\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+long\s+have\s+we\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+long\s+(?:until|till)\s+"
+                r"(?:my\s+next\s+(?:shift|day\s+off|"
+                r"paycheck|payday|work\s+day)|"
+                r"payday|my\s+payday|"
+                r"i\s+(?:work|start|get\s+paid))\b", low):
+            return True
+        # The duration family completed (v1.2.18, gate
+        # #15, FIX A3): P13 claimed spans and until-next
+        # forms, and gate #15 found the three dresses
+        # that remained — the LENGTH of the user's own
+        # shift ("how long is my shift?", arithmetic
+        # over the stated pattern: 12am-8am is 8 hours,
+        # served in core/profile.py), the ELAPSED
+        # personal-state span in past tense ("how long
+        # was I asleep?" — the was/were widening of the
+        # span frame above; the web was not there while
+        # he slept), and the time REMAINING on the
+        # current shift ("how long do I have left on my
+        # shift?", "when do I get off?" — the pattern
+        # read against the clock, served where it
+        # computes and by the stated schedule sentence
+        # where it doesn't). The get-off frame is kept
+        # to its work dress: "when do I get off the
+        # bus?" names a world errand and is not claimed.
+        # The discriminator is unchanged: a duration
+        # whose subject is the world ("how long is a
+        # work day in Japan?") names no first person
+        # and keeps its lookup.
+        if re.search(
+                r"\bhow\s+long\s+is\s+my\s+(?:shift|"
+                r"work\s*day|workday)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+longer)\s+do\s+"
+                r"i\s+have\s+left\b"
+                r"|\bhow\s+much\s+longer\b[^.?!]*"
+                r"\bmy\s+shift\b"
+                r"|\bwhen\s+do\s+i\s+get\s+off"
+                r"(?:\s+(?:work|my\s+shift|tonight|"
+                r"today))?\s*$", low):
+            return True
+        # P14 — the social story-teaser (v1.2.19, gate
+        # #16, FIX A1): "you'll never guess what
+        # happened" opens the USER's own news — the
+        # event is something that happened TO HIM, in
+        # his own evening, and no index carries it.
+        # Gate #16 watched it web-searched whole: the
+        # "what happened" live-info signal fired and no
+        # family claimed the turn, because the teaser
+        # names no possessive and no fact field — its
+        # target is the user's experience, announced
+        # rather than asked about. The claim keys on
+        # the teaser frame plus a first-person
+        # experience marker: the never-guess /
+        # won't-believe address ("you'll never guess
+        # …", "you won't believe what happened"), the
+        # guess frame carrying the user's own event
+        # ("guess what happened to me / today /
+        # tonight", "guess who I saw?", "guess what I
+        # did?"), and the hear-it frame ("wait till you
+        # hear what happened"). The discriminators are
+        # the same words WITHOUT the teaser frame or
+        # the first-person marker: "what happened in
+        # the election?" and "what happened at the
+        # game last night?" are public events and keep
+        # their lookup, and "guess who won the game?"
+        # — a public RESULT in teaser dress — carries
+        # no first-person marker after "who" and keeps
+        # its lookup too.
+        if re.search(
+                r"\byou(?:'ll|\s+will)\s+never\s+"
+                r"(?:guess|believe)\b", low):
+            return True
+        if re.search(
+                r"\byou\s+won'?t\s+believe\s+"
+                r"(?:what|who|this|that|it)\b", low):
+            return True
+        if re.search(
+                r"\bguess\s+what\s+happened\s+"
+                r"(?:to\s+me\b|today\b|tonight\b|"
+                r"last\s+night\b|at\s+work\b|"
+                r"at\s+the\s+shop\b|at\s+home\b|"
+                r"at\s+my\s+(?:job|place)\b|"
+                r"on\s+my\s+shift\b)"
+                r"|\bguess\s+what\s+happened\s*$", low):
+            return True
+        if re.search(
+                r"\bguess\s+who\s+i\s+(?:saw|met|"
+                r"ran\s+into|bumped\s+into|"
+                r"talked\s+to)\b", low):
+            return True
+        if re.search(
+                r"\bguess\s+what\s+i\s+(?:did|got|saw|"
+                r"found|made|heard|said)\b", low):
+            return True
+        if re.search(
+                r"\bwait\s+(?:till|until|til)\s+you\s+"
+                r"hear\b", low):
+            return True
+        # The continuation teaser (v1.2.20, gate #17,
+        # FIX A1): the forms above open a story; these
+        # CONTINUE one the user is already telling —
+        # "you know what happened next?", "and then
+        # you know what happened?", "know what
+        # happened after that?" Gate #17 watched the
+        # first of them web-searched whole: the "what
+        # happened" signal fired and no frame claimed
+        # the turn, because a continuation names no
+        # opening frame at all — its anchor is the
+        # story already in progress, whose next beat
+        # exists only in the user's evening. The claim
+        # keys on the continuation element (next /
+        # after that / afterward / then) or the bare
+        # end-anchored address: "you know what
+        # happened in the election?" carries neither
+        # and keeps its public-event lookup.
+        if re.search(
+                r"\byou\s+know\s+what\s+happened\s+"
+                r"(?:next|after\s+that|afterwards?|"
+                r"then)\b"
+                r"|\byou\s+know\s+what\s+happened\s*$",
+                low):
+            return True
+        if re.search(
+                r"\bknow\s+what\s+happened\s+"
+                r"(?:next|after\s+that|afterwards?)\b",
+                low):
+            return True
+        # The locative self-context (v1.2.21, gate
+        # #18, FIX A1): the marker set above heard
+        # "guess what happened TO ME / TODAY /
+        # TONIGHT", and gate #18 walked the same
+        # teaser one marker over — "guess what
+        # happened AT WORK" — where the event's
+        # anchor is one of the user's own PLACES
+        # (his workplace, his shop, his home, his
+        # shift) or his own recent night. A place
+        # the user stands in is a first-person
+        # experience marker exactly as "to me" is:
+        # the news is his, from his evening, and no
+        # index carries it. The locatives are the
+        # user's own by construction — a PUBLIC
+        # venue ("at the game") is not in the set,
+        # so "guess what happened at the game last
+        # night?" keeps the public-event reading
+        # its discriminator pins.
+        # The story-start fragment (v1.2.21, gate
+        # #18, FIX A1): "so then what happened
+        # was…" is not a teaser at all — it is the
+        # user BEGINNING to tell the story, a
+        # fragment that trails off mid-narrative
+        # and asks the assistant nothing. Gate #18
+        # watched the "what happened" shape fire on
+        # it whole. The frame is start-anchored
+        # (normalization strips a leading "so", so
+        # the turn arrives as "then what happened
+        # was"): a turn that OPENS with the
+        # narrative past "what happened was" is
+        # the user's own telling by construction —
+        # the question form of those words ("what
+        # happened?") has no "was" clause to open.
+        if re.match(
+                r"(?:so\s+)?(?:then\s+)?"
+                r"what\s+(?:had\s+)?happened\s+was\b",
+                low):
+            return True
+        # The pluperfect dress (v1.2.22, gate #19,
+        # FIX A5): the frame above heard "what
+        # happened was", and gate #19 walked the
+        # same story-start one tense over — "so
+        # what HAD happened was…" is the user
+        # beginning the same telling in the
+        # pluperfect, and the optional "had" above
+        # is the whole difference. A tense variant
+        # of a narrative frame is the frame, not a
+        # new form: any auxiliary the narrative
+        # past carries ("had", in the telling this
+        # gate probed) belongs to the story-start,
+        # never to a lookup about an event.
+        # The guess frame, generalized (v1.2.20, gate
+        # #17, FIX A2): the verb-list frames above
+        # heard "guess what I found?" and "guess who
+        # I saw?", but the frame itself is wider than
+        # its verbs — "guess what my boss did?" names
+        # no listed verb and no "happened", and only
+        # the absence of a lookup shape kept it out of
+        # research. The rule is the marker, exactly as
+        # the "guess who" discriminator established
+        # it: a first-person subject ("guess what we
+        # did?") or a possessive over the user's own
+        # circle ("guess what my boss did?" — the
+        # anchor test is P10's: "guess what my
+        # country's capital is?" points through the
+        # possessive at the world and is NOT claimed)
+        # makes the teased event the user's own. With
+        # no marker the dress is public content in
+        # teaser clothing — "guess what the score
+        # was?" — and the guess shape in
+        # _needs_factual_search now fires on it, so
+        # the lookup is served rather than swallowed.
+        # The bare opener ("guess what?") is the
+        # address itself and claims as before.
+        if re.search(
+                r"\bguess\s+(?:what|who)\s+(?:i|we)\s+"
+                r"\w+", low):
+            return True
+        _m = re.search(
+            r"\bguess\s+(?:what|who)\b[^.?!]*?\bmy\s+"
+            r"([a-z]+)", low)
+        if _m and not cls._is_world_anchor_noun(
+                _m.group(1)):
+            return True
+        if re.search(
+                r"\bguess\s+(?:what|who)\s*$", low):
+            return True
+        # P15 — the creation-assist ask (v1.2.21,
+        # gate #18, FIX A4): "what should I name
+        # my next song?" asks the model to CREATE
+        # — to invent a name for a thing that does
+        # not exist yet, the user's own work in
+        # progress. Gate #18 watched it researched:
+        # the wh- shape fired and no family claimed
+        # the turn, because the ask names no fact
+        # field and no possessive fact — its target
+        # is the user's own artifact, unwritten and
+        # unindexed. The family keys on the naming
+        # frame itself: the user is the one doing
+        # the naming ("what should I name / call
+        # …", "help me name …", "give me a title
+        # for my …", "name my next track"), so the
+        # artifact is his by construction, whatever
+        # it is — a song, a beat, a dog. The
+        # discriminators name someone ELSE's act or
+        # an existing work: "what did <artist> name
+        # their song?" is a past-tense third-person
+        # fact and keeps its lookup, and "what's
+        # the name of the song that goes…" is the
+        # identify-a-song family, untouched — no
+        # frame here matches either.
+        if re.search(
+                r"\bwhat\s+should\s+i\s+"
+                r"(?:name|call|title)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+(?:should|shall)\s+"
+                r"(?:my|this|the)\b[^.?!]*"
+                r"\bbe\s+(?:called|named|titled)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhelp\s+me\s+(?:name|title)\b|"
+                r"\bhelp\s+me\s+come\s+up\s+with\s+"
+                r"a\s+(?:name|title)\b", low):
+            return True
+        if re.search(
+                r"\b(?:give|find|pick|suggest)\s+me\s+"
+                r"(?:a\s+|some\s+)?"
+                r"(?:names?|titles?|ideas?)\s+for\s+"
+                r"(?:my|this)\b", low):
+            return True
+        if re.search(
+                r"\bsuggest\s+(?:a\s+|some\s+)?"
+                r"(?:names?|titles?)\s+for\s+"
+                r"(?:my|this)\b", low):
+            return True
+        if re.match(r"name\s+my\s+\w+", low):
+            return True
+        # P15, the content-should dress (v1.2.23,
+        # gate #20, FIX A4): the naming frames above
+        # heard "what should I NAME my song?" and
+        # gate #19 held "what should my song BE
+        # ABOUT?" — but the same creation ask about
+        # the work's CONTENT escaped: "what should
+        # the CHORUS of my song SAY?" researched,
+        # though the chorus does not exist yet and
+        # its words are the model's to invent, not
+        # an index's to hold. The construction is
+        # the should-frame over a part of the user's
+        # own work: a determiner-led subject, a
+        # content verb (say / be / do / sound like /
+        # look like / go), and the work itself in
+        # view — the user's possessive ("my") or a
+        # work-part noun (chorus, verse, hook, song,
+        # chapter …) somewhere in the turn. The two
+        # guards are the discriminators: a subject
+        # that is neither the user's nor a work part
+        # ("what should the WEATHER be tomorrow?" —
+        # a forecast in should-dress) names no work
+        # and is not claimed, and a third person
+        # doing the naming ("what should Beyoncé
+        # name her album?" — gate #20's adjudication)
+        # never enters the frame at all: its subject
+        # is a name, not the determiner the frame
+        # opens with. The first-person dress ("what
+        # should I SAY in the chorus?") is the same
+        # ask in the user's own voice and claims
+        # alongside.
+        if re.search(
+                r"\bwhat\s+should\s+"
+                r"(?:the|my|this|that)\s+"
+                r"[^.?!]*?\b(?:say|be|do|sound\s+like|"
+                r"look\s+like|go)\b", low) and re.search(
+                r"\bmy\b|\b(?:chorus|verse|hook|"
+                r"bridge|song|track|beat|album|"
+                r"chapter|melody|lyrics?|poem|story|"
+                r"essay|novel|book|intro|outro|"
+                r"ending)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+should\s+i\s+"
+                r"(?:say|write|put|sing)\b", low):
+            return True
+        # P15, the bare ADVICE should (v1.2.28, gate
+        # #25, FIX A5): the frames above hear the
+        # should-ask with a creation verb in it
+        # (name / say / write / sing), and gate #25
+        # walked the plainest advice ask of all
+        # past them — "what should i do tonight no
+        # work tomorrow", typed the way speech
+        # actually arrives: lowercase, no question
+        # mark, the context trailing behind the ask
+        # instead of inside it. "What should I do?"
+        # is not a request to create anything and
+        # not a fact to fetch: it is the user asking
+        # his assistant what HE should do with his
+        # own evening, and no index entry answers
+        # that for him — the model's judgment, read
+        # against his context, is the only right
+        # kind of answer. The frame is the bare
+        # construction (what + should + I + do),
+        # punctuation or none; the trailing matter
+        # is his circumstances, not a world object.
+        # A should-ask with a WORLD subject never
+        # enters it ("what should the weather be
+        # tomorrow?" is the content-should guard's
+        # own discriminator and keeps its routing),
+        # and a third person doing anything at all
+        # ("what should Drew do?") names no first
+        # person and is untouched.
+        if re.search(
+                r"\bwhat\s+should\s+i\s+do\b", low):
+            return True
+        # P6d — the schedule's START time (v1.2.22,
+        # gate #19, FIX A3): P6 claimed the schedule
+        # in its when/do dresses and the facts lane
+        # served the next shift, the length, and the
+        # time left — but the START of the shift,
+        # the one clock the pattern states first
+        # ("Thu–Mon, 12am–8am" starts at 12am), had
+        # no frame at all: "what time does my shift
+        # start?", "what time do I start work?", and
+        # "when do I start?" were all web-searched
+        # for a fact the user's own USER.md states.
+        # The claim is the schedule family itself,
+        # in its start dress; the facts lane serves
+        # the stated start clock (core/profile.py).
+        # The discriminator is the possessor: a
+        # start time asked about the WORLD ("what
+        # time does the store open?") names no first
+        # person and no "my shift" and keeps its
+        # lookup.
+        if re.search(
+                r"\bwhat\s+time\s+(?:does|do)\s+"
+                r"(?:my\s+(?:next\s+)?shift|i)\s+"
+                r"(?:start|begin)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+time\s+do\s+i\s+"
+                r"(?:start|begin)\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+(?:do|does)\s+i\s+"
+                r"(?:start|begin)\b", low):
+            return True
+        # P6e — the schedule's END time (v1.2.24,
+        # gate #21, FIX A8): P6d claimed the START
+        # dress and the facts lane served it, and
+        # gate #21 walked the mirror image past the
+        # family — "what time does my shift end
+        # again?" (and its control without "again")
+        # researched, though the END is the second
+        # clock the same stated pattern names
+        # ("12am–8am" ends at 8am) and the when-form
+        # ("when do I get off?") has been claimed
+        # since v1.2.18. The claim is the schedule
+        # family completed symmetrically: the
+        # what-time / when dresses of END and FINISH
+        # stand exactly where START and BEGIN stand
+        # in P6d, and the facts lane serves the
+        # stated end clock (core/profile.py). The
+        # discriminator is P6d's own: an end time
+        # asked about the WORLD ("what time does
+        # the store close?") names no first person
+        # and no "my shift" and keeps its lookup.
+        if re.search(
+                r"\bwhat\s+time\s+(?:does|do)\s+"
+                r"(?:my\s+(?:next\s+)?shift|i)\s+"
+                r"(?:end|finish)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+time\s+do\s+i\s+"
+                r"(?:end|finish)\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+(?:do|does)\s+"
+                r"(?:i|my\s+(?:next\s+)?shift)\s+"
+                r"(?:end|finish)\b", low):
+            return True
+        # P6e, the GET-OFF dress of the same END
+        # (v1.2.25, gate #22, FIX A4): P6e claimed
+        # the end in its end/finish dresses and
+        # P13's remainder frames have heard "when
+        # do I get off?" since v1.2.18 — but the
+        # WHAT-TIME dress of the get-off itself,
+        # "what time do I get off tonight?", fell
+        # between the two families and researched,
+        # though it asks for the same second clock
+        # both already serve. The claim is the
+        # schedule family completed in the get-off
+        # dress; the facts lane serves the stated
+        # end clock (core/profile.py). The
+        # discriminator is the family's own: a
+        # what-time question about the world
+        # ("what time does the store close?") names
+        # no first person getting off anything and
+        # keeps its lookup.
+        if re.search(
+                r"\bwhat\s+time\s+(?:do|does)\s+"
+                r"(?:i|my\s+(?:next\s+)?shift)\s+"
+                r"get\s+off\b", low):
+            return True
+        # P13b — durations in COUNT form (v1.2.22,
+        # gate #19, FIX A8): P13 claimed the span
+        # forms ("how LONG until my next shift?",
+        # "how long do I have left?"), and gate #19
+        # walked the same remainder in count dress —
+        # "how many HOURS till I get off?" — where
+        # the how-many lookup shape outranked every
+        # duration frame. The counted unit is the
+        # same remainder the how-long forms serve,
+        # read against the same stated pattern and
+        # clock (core/profile.py); the claim is the
+        # remainder construction, in either unit
+        # (hours / minutes) and either dress (till /
+        # until / left / remaining). A count of a
+        # world span ("how many hours until the
+        # store opens?") names no first-person
+        # get-off and keeps its lookup.
+        if re.search(
+                r"\bhow\s+many\s+(?:hours?|minutes?)\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"get\s+off\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:hours?|minutes?)\s+"
+                r"(?:left|remaining)\b[^.?!]*"
+                r"\bmy\s+shift\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:hours?|minutes?)\s+"
+                r"do\s+i\s+have\s+left\b", low):
+            return True
+        # P13c — durations keyed on the personal
+        # ANCHOR, not the wh-form (v1.2.24, gate
+        # #21, FIX A3): P13 claimed the span forms
+        # and P13b the count forms of the shift
+        # REMAINDER, and gate #21 walked the same
+        # family one anchor over in both dresses at
+        # once — "how many HOURS IS my shift?" (the
+        # count dress of the shift's LENGTH, whose
+        # how-long form has served since v1.2.18)
+        # and "how many DAYS till PAYDAY?" (a count
+        # anchored to the user's own pay cycle,
+        # where P13b's get-off frame never looks).
+        # The counted unit and the wh-form were
+        # never the claim: the ANCHOR is — a span
+        # that ends at the user's own shift, his
+        # next shift or day off, or his payday is a
+        # span of HIS life in every dress. The
+        # shift-length count is served by the same
+        # subtraction as its how-long form
+        # (core/profile.py); the payday count has
+        # no deterministic date in the profile —
+        # the claim is the bar, and the facts lane
+        # answers it honestly from context rather
+        # than asking the web when he gets paid.
+        # A count anchored to the world ("how many
+        # days until the store opens?") names no
+        # personal anchor and keeps its lookup.
+        if re.search(
+                r"\bhow\s+many\s+(?:hours?|minutes?)\s+"
+                r"is\s+my\s+(?:shift|work\s*day|"
+                r"workday)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:days?|weeks?|"
+                r"hours?|minutes?)\s+"
+                r"(?:till|until|before)\s+"
+                r"my\s+next\s+(?:shift|day\s+off|"
+                r"paycheck|payday|break|lunch)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:days?|weeks?)\s+"
+                r"(?:till|until|before)\s+"
+                r"(?:payday|my\s+payday)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+many\s+(?:days?|weeks?)\s+"
+                r"(?:till|until)\s+i\s+get\s+paid\b",
+                low):
+            return True
+        # P13d — durations anchored to the user's
+        # own BREAK (v1.2.25, gate #22, FIX A1):
+        # P13/P13b/P13c keyed the duration claim on
+        # the anchor — the shift, the next shift or
+        # day off, the payday — and gate #22 walked
+        # the same remainder anchored one event
+        # over, in both dresses at once: "how many
+        # MINUTES till my BREAK?", "how LONG till
+        # my break?", "how many minutes until my
+        # LUNCH?", "how many hours till I GET A
+        # BREAK?" The break is an event inside the
+        # user's own shift, exactly as the get-off
+        # is; a span ending at it is a span of his
+        # own evening, and the web knows neither
+        # when his break falls nor how long it
+        # runs. The claim is the anchor again — a
+        # user's-own schedule event (break, lunch)
+        # in count or how-long dress, the get-a-
+        # break dress included, and the break's own
+        # LENGTH ("how long is my break?") beside
+        # them. Serving is the lane's honest
+        # handling: the stated pattern names no
+        # break, so no deterministic serve pretends
+        # to one — the facts lane answers from
+        # context or says it doesn't know, never
+        # from the web.
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:hours?|minutes?|"
+                r"days?|weeks?)|long)\s+"
+                r"(?:till|until|before)\s+my\s+"
+                r"(?:next\s+)?(?:break|lunch)\b", low):
+            return True
+        # P13d, the NEXT dress (v1.2.27, gate #24,
+        # FIX A4): the frame above hears the anchor
+        # bare ("till my break"), and gate #24
+        # walked the same remainder one word over —
+        # "how many hours till my NEXT break?" —
+        # where the anchor wears the same "next"
+        # the shift frames have always carried.
+        # The anchor was never the bare noun: it is
+        # the user's own schedule event, next or
+        # otherwise, so the count and span frames
+        # here and in P13c hear the anchor with or
+        # without it. Serving is unchanged: the
+        # stated pattern names no break, so the
+        # claim is the bar and the lane answers
+        # honestly, exactly as for the bare dress.
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:hours?|minutes?)"
+                r"\s+|long\s+)is\s+my\s+"
+                r"(?:break|lunch)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:hours?|minutes?)|"
+                r"long)\s+(?:till|until|before)\s+i\s+"
+                r"get\s+(?:a\s+|my\s+)?"
+                r"(?:break|lunch)\b", low):
+            return True
+        # P13e — durations anchored to the shift's
+        # START (v1.2.28, gate #25, FIX A4): P13–
+        # P13d keyed the duration claim on the
+        # anchor — the remainder, the length, the
+        # break, the next event — and gate #25
+        # walked the same span anchored to the one
+        # boundary none of them named: the shift's
+        # BEGINNING, in both its dresses at once —
+        # "how many MINUTES till my shift STARTS?"
+        # and "how many HOURS until I CLOCK IN
+        # again?" The start is the first clock the
+        # stated pattern names ("Thu–Mon, 12am–8am"
+        # starts at 12am — P6d has served the clock
+        # itself since v1.2.22), and a span ending
+        # at it is a span of the user's own evening
+        # in every dress: the possessive dress
+        # ("my shift starts / begins / ends"), the
+        # first-person dress ("I clock in / start /
+        # begin"), count or how-long. The end verb
+        # stands in the possessive dress beside the
+        # start verbs — "my shift ends" is the same
+        # boundary construction read at the far
+        # end, and P13b's get-off frames have
+        # claimed its remainder since v1.2.22.
+        # Serving: the facts lane reads the span
+        # to the next shift's start where the
+        # pattern computes one (core/profile.py)
+        # and answers honestly where it doesn't —
+        # the claim is the bar. The discriminator
+        # is unchanged: a span anchored to the
+        # WORLD ("how many hours till the store
+        # closes?", "how many days till
+        # Christmas?") names no possessive shift
+        # and no first-person clock-in and keeps
+        # its lookup.
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:hours?|minutes?|"
+                r"days?|weeks?)|long)\s+"
+                r"(?:till|until|before)\s+my\s+"
+                r"(?:next\s+)?shift\s+"
+                r"(?:starts?|begins?|ends?|finishes?)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:hours?|minutes?|"
+                r"days?|weeks?)|long)\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:clock\s+(?:back\s+)?in|start|"
+                r"begin)\b", low):
+            # The particle dress (v1.2.30, gate #27,
+            # FIX A2): the frame heard "clock in"
+            # and gate #27 wore the same anchor with
+            # its particle inside it — "how long
+            # till i clock BACK in" — where "back"
+            # sits between the anchor's two words
+            # and the adjacency the frame demanded
+            # broke. An anchor is a phrasal verb,
+            # not two adjacent tokens: its particle
+            # (back, and the trailing again the
+            # prefix already tolerated) belongs to
+            # the anchor wherever it stands.
+            return True
+        # P13f — durations to the schedule event
+        # in the DEPARTURE direction (v1.2.29, gate
+        # #26, FIX A2): P13–P13e keyed the duration
+        # claim on the anchor and completed the
+        # ARRIVAL side — start, clock-in, begin —
+        # and gate #26 walked the same span to the
+        # event at the shift's other end: "how
+        # many DAYS till I'M OFF again?", "how
+        # LONG until I GET OFF WORK tonight?",
+        # "how many MINUTES till I CLOCK OUT?"
+        # The claim was never a token list: it is
+        # the duration-to-a-personal-schedule-
+        # event construction, and an event is an
+        # event in either direction — the span
+        # ends at one of the user's own schedule
+        # boundaries (his getting off, his clocking
+        # out, his being off) exactly as it ends at
+        # his clocking in. The frames hear the
+        # departure dresses in count and how-long
+        # form: the get-off / clock-out verb dress
+        # and the state dress ("till I'm off").
+        # Serving is the family's own: the get-off
+        # remainder computes where the pattern
+        # allows (P13's serves) and answers
+        # honestly where it doesn't — the claim is
+        # the bar. The discriminator is unchanged:
+        # a duration to a WORLD event ("how many
+        # days till Christmas?", "how many hours
+        # till the pharmacy closes?") names no
+        # first-person schedule event and keeps
+        # its lookup.
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:days?|weeks?|"
+                r"hours?|minutes?)|long)\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:get\s+off|clock\s+"
+                r"(?:back\s+)?out)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:many\s+(?:days?|weeks?|"
+                r"hours?|minutes?)|long)\s+"
+                r"(?:till|until|before)\s+"
+                r"i(?:'m|\s+am)\s+off\b", low):
+            return True
+        # P13f, the SPAN dress of the departure
+        # anchor (v1.2.30, gate #27, FIX A2): the
+        # frames above hear the departure in count
+        # form and in how-LONG form, and gate #27
+        # asked the same span in the how-MUCH-
+        # LONGER frame — "how much longer till im
+        # off" — where the frame that hears
+        # "how much longer" at all (P13's remainder
+        # frame) demanded the full "my shift" /
+        # "have left" dress and the bare state
+        # anchor ("i'm off") stood outside it.
+        # The span frame was never the claim: the
+        # ANCHOR is, in every wh- dress the span
+        # wears — count, how-long, and how-much-
+        # longer alike, ending at the same
+        # departure events (the state dress, the
+        # get-off, the clock-out). The world
+        # discriminator is unchanged: "how much
+        # longer till the movie starts?" names a
+        # world event, no first-person anchor
+        # stands in it, and it keeps its lookup.
+        if re.search(
+                r"\bhow\s+much\s+longer\s+"
+                r"(?:till|until|before)\s+"
+                r"(?:i(?:'m|\s+am)\s+off|"
+                r"i\s+(?:get\s+off|clock\s+"
+                r"(?:back\s+)?out))\b", low):
+            return True
+        # P13g — durations to the schedule event,
+        # the remaining dresses (v1.2.31, gate #28,
+        # FIX A5): P13–P13f keyed the duration
+        # claim on the anchor and completed the
+        # arrival and departure VERB dresses, and
+        # gate #28 walked the same span in the
+        # three dresses the verbs could not hear —
+        # the OBLIGATION dress ("how long till i
+        # GOTTA BE BACK at work"), the STATE dress
+        # ("how long until im BACK ON THE CLOCK"),
+        # and the span noun the frames never
+        # carried ("how much TIME till my shift IS
+        # OVER"). The anchor was never a verb: it
+        # is any phrase that denotes the user's own
+        # shift state — his being back at work, his
+        # being on the clock, his shift's being
+        # over — in whatever words the state wears.
+        # The frames hear the three dresses in
+        # every span form (count, how-long, how-
+        # much-time, how-much-longer). The
+        # discriminators are the anchors' own: a
+        # span to a WORLD state ("how much time
+        # till the movie is over?") names no "my
+        # shift" and no first-person return, and
+        # "gotta be back at the STORE" names a
+        # world errand — the return dress closes
+        # only on the work anchors (at work, on
+        # the clock, on shift, to work) or on the
+        # turn's end.
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:gotta|have\s+to|need\s+to|"
+                r"got\s+to)\s+be\s+back\b"
+                r"(?:\s+(?:at\s+work|on\s+the\s+clock|"
+                r"on\s+shift|to\s+work))?"
+                r"(?:\s*$|\s+(?:tonight|today|"
+                r"tomorrow)\b)", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+"
+                r"i(?:'m|\s+am)?\s+back\s+"
+                r"(?:on\s+the\s+clock|at\s+work|"
+                r"on\s+shift|to\s+work|on\s+duty)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+my\s+"
+                r"(?:next\s+)?shift\s+(?:is\s+)?"
+                r"(?:over|done|finished|ended)\b",
+                low):
+            return True
+        # P13h — durations to the schedule event,
+        # the CLOCK-STATE dresses (v1.2.32, gate
+        # #29, FIX A4): P13g completed the state
+        # phrases it was prescribed — back on the
+        # clock, gotta be back, the shift's being
+        # over — and gate #29 walked the same
+        # span in the state phrases that stand
+        # one word over from each: "how long
+        # till im ON THE CLOCK again" (the bare
+        # clock state, no "back"), "how much
+        # longer till i PUNCH IN", "how long
+        # till i PUNCH OUT tonight" (the clock
+        # VERBS the workplace actually speaks),
+        # "how much time till i GET TO LEAVE
+        # WORK" (the permission dress of getting
+        # off). The anchor was never the phrase
+        # list: it is any phrase that denotes
+        # the user's own shift state — his being
+        # on or off the clock in any dress, his
+        # punching or clocking in or out, his
+        # leaving work. The frames hear those
+        # phrases in every span form. The world
+        # discriminator is the phrases' own: a
+        # span to a world state names no first-
+        # person clock state and keeps its
+        # lookup, exactly as P13g's held.
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+"
+                r"i(?:'m|\s+am)?\s+(?:back\s+)?"
+                r"(?:on|off)\s+the\s+clock\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:punch|clock)\s+(?:back\s+)?"
+                r"(?:in|out)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:get\s+to\s+)?leave\s+"
+                r"(?:work|my\s+(?:shift|job))\b",
+                low):
+            return True
+        # P13i — durations to the schedule event,
+        # the last dresses (v1.2.33, gate #30,
+        # FIX A5): P13h heard the clock verbs
+        # standing bare after "i", and gate #30
+        # wore the same anchors in the three
+        # dresses that stand one word over —
+        # "how many minutes till i GOTTA CLOCK
+        # OUT" (the obligation word riding the
+        # clock verb, the dress P13g heard only
+        # on "be back"), "how much time till i
+        # PUNCH THE CLOCK" (the idiom's own word
+        # order: the verb takes the clock as its
+        # object, not its particle), and "how
+        # many hours till i WORK AGAIN" (the
+        # bare next-shift dress — no clock word
+        # at all, just the return to work itself,
+        # marked by "again"). The anchor is the
+        # schedule event in whatever words the
+        # workplace speaks it: the obligation
+        # over any clock verb claims the first,
+        # the punch-the-clock construction is
+        # the second's own shape, and a span
+        # ending at the user's working again is
+        # a span to his next shift's start — the
+        # facts lane serves it from the same
+        # computed answer as the clock-in
+        # dresses (core/profile.py). The world
+        # discriminator is unchanged: a span to
+        # a world event names no first-person
+        # schedule event in any of these dresses
+        # and keeps its lookup.
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:gotta|have\s+to|need\s+to|"
+                r"got\s+to)\s+(?:clock|punch)\s+"
+                r"(?:back\s+)?(?:in|out)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"punch\s+the\s+clock\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:long|much\s+"
+                r"(?:time|longer)|many\s+"
+                r"(?:hours?|minutes?|days?|weeks?))\s+"
+                r"(?:till|until|before)\s+i\s+"
+                r"(?:work|start)\s+"
+                r"(?:again|next)\b", low):
+            return True
+        # P16 — "tell me about my <anything>"
+        # (v1.2.22, gate #19, FIX A7): the tell-me-
+        # about shape fires on the frame, and the
+        # veto asks what the ABOUT's object is.
+        # Through v1.2.21 the claim heard the
+        # object only when it stood in P1's field
+        # list or the life-noun set — "tell me
+        # about my brother" claimed, "tell me
+        # about my GRANDMA" (and boss, and car)
+        # researched, though the web knows none of
+        # them. The claim is now P10's construction
+        # itself, in the tell-me-about dress: the
+        # head noun right after "my" decides, and
+        # a world anchor (country / city / state
+        # …) keeps its lookup — "tell me about my
+        # country's capital" line of discriminators
+        # is P10's own, and "tell me about my
+        # city's history" reads the same way.
+        _m = re.search(
+            r"\btell\s+me\s+about\s+my\s+([a-z]+)",
+            low)
+        if _m and not cls._is_world_anchor_noun(
+                _m.group(1)):
+            return True
+        # P17 — language-generation asks (v1.2.22,
+        # gate #19, FIX A9): "what rhymes with
+        # Denver?", "give me a word that rhymes
+        # with night", "what's another word for
+        # happy?" ask the model to GENERATE
+        # language — a rhyme, a synonym — which is
+        # the P15 creation standard one family
+        # over: the answer is produced, not
+        # fetched, and no index entry is the right
+        # kind of answer to a request for the
+        # model's own wordcraft. Gate #19 watched
+        # the rhyme form researched on its wh-
+        # shape. The discriminator is the
+        # DEFINITION ask: "what does <word> mean?"
+        # is a dictionary lookup — a settled fact
+        # about the language, not a generation —
+        # and no frame here touches it; it keeps
+        # the grounded-research routing it has.
+        if re.search(
+                r"\bwhat\s+rhymes?\s+with\b"
+                r"|\bwhat(?:'s| is)\s+another\s+word\s+"
+                r"for\b"
+                r"|\b[a-z]+\s+that\s+rhymes\s+with\b",
+                low):
+            return True
+        # P19 — the possessive obligation, due dress
+        # (v1.2.23, gate #20, FIX A5): the obligation
+        # FACT was claimed in its what-dress since
+        # gate #11 ("what's my rent?" — P8/P10), but
+        # the yes/no DUE dress escaped it: "is my
+        # rent due this week?" researched, though
+        # whether the user's own obligation falls
+        # due is a fact of his life and his records,
+        # not of any index. The construction is the
+        # possessive claim in due form — "is my
+        # <noun> due", "when is my <noun> due", "do
+        # I owe …" — and the noun decides exactly as
+        # it does in P10: a world anchor after "my"
+        # ("is my country due for an election?" —
+        # the anchor's own event) keeps its lookup.
+        _m = re.search(
+            r"\b(?:is|when\s+is)\s+my\s+([a-z]+)\s+"
+            r"due\b", low)
+        if _m and not cls._is_world_anchor_noun(
+                _m.group(1)):
+            return True
+        if re.search(r"\bdo\s+i\s+owe\b", low):
+            return True
+        # P20 — the habit dress of what-do-I-do
+        # (v1.2.23, gate #20, FIX A5): P9 claims the
+        # job reading of "what do I do?" (for work /
+        # for a living / the bare end-anchored
+        # dress, which the profile serves as the
+        # job), but the HABIT reading — "what do I
+        # USUALLY do on my days off?", "what do I do
+        # on weekends?", "what do I do for fun?" —
+        # asks after the user's own routines, which
+        # live in his memory context and nowhere
+        # else, and gate #20 watched both forms
+        # researched. The claim keys on the habit
+        # markers themselves: a frequency adverb in
+        # the verb's chair (usually / typically /
+        # normally / generally) or a time-or-life
+        # tail on the bare verb (on / during /
+        # after / before / at …, for fun). The job
+        # serve is untouched by construction: the
+        # profile's job pattern hears only its own
+        # dresses (qualified, or bare and
+        # end-anchored), and a habit tail is neither,
+        # so a claimed habit turn falls to the lane's
+        # model path with the memory context — never
+        # to the web, and never to a job sentence it
+        # did not ask for. The advice reading ("what
+        # do I do now?") names no habit marker and
+        # keeps its routing.
+        if re.search(
+                r"\bwhat\s+do\s+i\s+"
+                r"(?:usually|typically|normally|"
+                r"generally)\s+do\b", low):
+            return True
+        # P20, the habitual ACTIVITY dress
+        # (v1.2.24, gate #21, FIX A6): the frames
+        # above hear the habit only when the verb
+        # is the bare "do" — "what do I usually
+        # DO …?" — and gate #21 walked the same
+        # habit with a real verb in the chair:
+        # "what do I always ORDER at FreshMart?",
+        # "what do I usually GET at the shop?",
+        # "what do I always WATCH on my days off?"
+        # A man's usual order lives in his memory
+        # context and nowhere else; the web was
+        # asked anyway. The claim is the habit
+        # construction itself — first-person
+        # subject + a frequency adverb (always /
+        # usually / typically / normally /
+        # generally) + ANY verb: the adverb is
+        # what makes the question a habit question,
+        # and the subject is what makes it HIS.
+        # The discriminator is the subject, by
+        # construction: "what do PEOPLE usually do
+        # in Japan?" names a third-person subject,
+        # no frame here can hear it, and it keeps
+        # its world lookup.
+        if re.search(
+                r"\bwhat\s+do\s+i\s+"
+                r"(?:always|usually|typically|"
+                r"normally|generally)\s+[a-z]+\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+do\s+i\s+do\s+"
+                r"(?:on|during|after|before|at)\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+do\s+i\s+do\s+for\s+fun\b",
+                low):
+            return True
+        # P20, the routine-SEQUENCE dress (v1.2.25,
+        # gate #22, FIX A8): the habit frames above
+        # key on the frequency adverb, and gate #22
+        # walked the same routines in SEQUENCE
+        # dress — "what's the FIRST THING I do when
+        # I get home?", "what do I do FIRST when I
+        # wake up?" — where the habit marker is the
+        # ordinal, not the adverb. A man's routine
+        # is the order his evenings run in; it lives
+        # in the same memory context as his usual
+        # order at the shop, and no index carries
+        # either. The claim is the sequence frame
+        # over the first-person routine — the
+        # first/last-thing question and the
+        # do-first question. (The routine named
+        # outright — "what's my routine after
+        # work?" — needed no frame here: P10's
+        # possessive construction has always heard
+        # it.)
+        if re.search(
+                r"\bwhat(?:'s|\s+is)\s+the\s+"
+                r"(?:first|last)\s+thing\s+i\s+do\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+do\s+i\s+do\s+"
+                r"(?:first|last)\b", low):
+            return True
+        # P21 — own-artifact recall (v1.2.23, gate
+        # #20, FIX A5): "what was the name of that
+        # song I MADE about the road?" asks after a
+        # work the user himself created — its name
+        # lives in his memory context (the seed
+        # holds his songs), and gate #20 watched it
+        # researched while its world mirror ("what's
+        # the name of the song that goes…", the
+        # identify-a-song family) researched
+        # correctly on the other side. The claim is
+        # the first-person CREATION marker inside a
+        # naming question: an artifact the user made
+        # / wrote / recorded / created is his by
+        # construction, and its name is a fact of
+        # his life. The discriminator is the maker:
+        # a third party's making ("that song THEY
+        # played on the radio") carries no
+        # first-person creation marker and keeps its
+        # lookup, and the bare "what did I call …?"
+        # dress claims only in its naming frame —
+        # the called/named thing is the user's to
+        # have named.
+        if re.search(
+                r"\bwhat(?:'s|\s+is|\s+was)\s+the\s+"
+                r"name\s+of\b[^.?!]*\bi\s+"
+                r"(?:made|wrote|recorded|created|"
+                r"produced|built|painted|sang)\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+did\s+i\s+"
+                r"(?:call|name|title)\b", low):
+            return True
+        # P21, the BARE dress (v1.2.24, gate #21,
+        # FIX A5): the frames above hear the
+        # name-of dress ("what was the NAME OF that
+        # song I made …?") and the did-I-call dress,
+        # and gate #21 walked the recall with
+        # neither — "what was that BEAT I made last
+        # week called?" and its control "what was
+        # that SONG I made about the road?" both
+        # researched. The name being asked after
+        # rides at the turn's END ("… called?") or
+        # nowhere at all; what carries the claim was
+        # never the naming word — it is the
+        # first-person CREATION marker standing
+        # behind a demonstrative artifact ("that
+        # <artifact> I made / wrote / recorded …").
+        # A work the user made is his by
+        # construction in every dress. The
+        # discriminator is the maker, unchanged: a
+        # third party's making ("what was that song
+        # THEY played at the wedding?") carries no
+        # first-person creation marker and keeps
+        # its lookup.
+        if re.search(
+                r"\bwhat(?:'s|\s+is|\s+was)\s+that\s+"
+                r"[a-z]+\b[^.?!]*\bi\s+"
+                r"(?:made|wrote|recorded|created|"
+                r"produced|built|painted|sang)\b",
+                low):
+            return True
+        # P22 — the local machine's own state
+        # (v1.2.25, gate #22, FIX A2): P1e claimed
+        # the local-state COUNT ("how many models
+        # are installed?"), and gate #22 walked the
+        # local-state FACT — "what version of
+        # Windows do I HAVE?" — into web search,
+        # which cannot know what is installed on
+        # the machine the user is talking to; the
+        # answer lives on his own disk, in his own
+        # system, or nowhere. The claim is the
+        # first-person possession of a version or
+        # inventory fact: a version question closed
+        # by the user's own having ("do I have /
+        # use / run", "am I running / using"), an
+        # inventory amount over the machine's own
+        # resources, and the machine's own
+        # identifiers in possessive dress. The
+        # discriminator is the possessor: "what
+        # version of Windows is LATEST?" names no
+        # first person — it asks about the world's
+        # current release — and keeps its lookup.
+        if re.search(
+                r"\bwhat\s+version\b[^.?!]*"
+                r"\b(?:do\s+i\s+(?:have|use|run)|"
+                r"am\s+i\s+(?:running|using))\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+much\s+(?:ram|memory|"
+                r"storage|disk\s+space|space)\s+"
+                r"do\s+i\s+have\b", low):
+            return True
+        if re.search(
+                r"\bwhat(?:'s|\s+is)\s+my\s+"
+                r"(?:ip(?:\s+address)?|mac\s+address|"
+                r"hostname|computer\s+name|"
+                r"operating\s+system)\b", low):
+            return True
+        # P23 — past personal-event recall
+        # (v1.2.25, gate #22, FIX A6): "when's the
+        # last time I took a day off?", "when did
+        # I last see the dentist?", "how long
+        # since I had a day off?" ask after the
+        # user's OWN past — events whose dates live
+        # in his memory context and his records,
+        # and nowhere on the web. Gate #22 watched
+        # all three researched. P6c claimed the
+        # WORK instance of this family ("when did
+        # I last work?") because the schedule
+        # serves it; the family is the construction,
+        # not the instance — a last-time frame over
+        # a first-person event is a recall of the
+        # user's life in every dress. The
+        # discriminator is the subject: a third
+        # party's last time ("when's the last time
+        # HE called?") names no first person and
+        # keeps its own routing.
+        if re.search(
+                r"\bwhen(?:'s|\s+is|\s+was)\s+the\s+"
+                r"last\s+time\s+i\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+did\s+i\s+last\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+long\s+(?:since|has\s+it\s+"
+                r"been\s+since)\s+i\b", low):
+            return True
+        # P23 completed — start-events and
+        # experience recall (v1.2.27, gate #24, FIX
+        # A5b): P23 heard the last-time frames, and
+        # gate #24 walked the user's own past in
+        # the two dresses that carry no "last" —
+        # the START-event ("when did I start this
+        # job?", "when did I get this car?") and
+        # the EXPERIENCE ("what did I dream about
+        # last night?", "what did I eat
+        # yesterday?"). Both ask after the user's
+        # own timeline and his own lived days,
+        # which live in his memory context and
+        # nowhere else; the web knows neither when
+        # he started nor what he dreamed. The
+        # construction is the first-person past
+        # frame itself — "when did I <verb>" and
+        # "what did I <verb>" over the user's own
+        # past — not a list of start verbs: a
+        # start, a meal, and a dream are the same
+        # claim in this dress. The discriminator
+        # is the subject, unchanged: a third
+        # party's past ("when did the store
+        # open?", "what did Drew eat?") names
+        # no first person and keeps its lookup.
+        if re.search(
+                r"\bwhen\s+did\s+i\s+[a-z']+", low):
+            return True
+        if re.search(
+                r"\bwhat\s+did\s+i\s+[a-z']+", low):
+            return True
+        # P24 — the assistant's knowledge of the
+        # user (v1.2.27, gate #24, FIX A5a): "do
+        # you know my order at FreshMart?", "do you
+        # know my favorite color?" ask what the
+        # ASSISTANT knows about the USER — his
+        # habits, preferences, and facts as held
+        # in this conversation and his files.
+        # Whether the assistant knows his usual
+        # order is a fact about the pair's shared
+        # context; no index carries it, and gate
+        # #24 watched both forms researched. The
+        # claim is the possessive construction
+        # under the know frame — "do you know my
+        # <noun>" — with the noun deciding exactly
+        # as it does in P10/P16: a world anchor
+        # after "my" keeps its lookup. The
+        # discriminator is the possessive itself:
+        # "do you know the store's hours?" names
+        # no "my" at all — the store's hours are
+        # the world's fact, not the assistant's
+        # knowledge of the user — and it keeps its
+        # lookup untouched.
+        _m = re.search(
+            r"\bdo\s+you\s+(?:even\s+)?know\s+my\s+"
+            r"([a-z]+)", low)
+        if _m and not cls._is_world_anchor_noun(
+                _m.group(1)):
+            return True
+        # P24b — the know frame's embedded clause,
+        # fenced by its target (v1.2.29, gate #26,
+        # FIX A6a): the know frame also carries its
+        # question as an EMBEDDED clause — "do you
+        # know WHAT TIME I USUALLY GET OFF?" — and
+        # when the factual-search shapes learned to
+        # hear the frame (this round's A6a shape),
+        # the clause needed its fence stated in the
+        # same construction P24 states for the
+        # possessive dress: the clause is the
+        # user's when it is anchored to the FIRST
+        # PERSON — his get-off time, his start, his
+        # own past — and the world's when it names
+        # no first person at all ("do you know what
+        # time THE LIBRARY opens?", "do you know
+        # how tall the Eiffel Tower is?"). The
+        # marker is a token, never a substring:
+        # "time" carries no "me" a word boundary
+        # would honor.
+        if re.search(
+                r"\bdo\s+you\s+(?:even\s+)?know\s+"
+                r"(?:what|when|where|who|how|which|"
+                r"why)\b[^.?!]*"
+                r"\b(?:i|me|my|mine)\b", low):
+            return True
+        # P25 — the user's appearance, asked of
+        # the assistant (v1.2.27, gate #24, FIX
+        # A5e): "how do I look in this?", "do I
+        # look tired?" ask the pair's other member
+        # to judge the user's own appearance — a
+        # judgment that lives in this conversation
+        # (and, with no image, is the lane's to
+        # answer honestly), never in an index.
+        # Gate #24 watched both forms researched
+        # on the how- shape. The claim is the
+        # look frame over the first person; the
+        # how-to dress is a different construction
+        # and is fenced off by name: "how do I
+        # look UP the store's hours?" is a lookup
+        # wearing look's clothes, and the frame
+        # refuses the up / at / for continuations
+        # that make it one.
+        if re.search(
+                r"\bhow\s+do\s+i\s+look\b"
+                r"(?!\s+(?:up|at|for)\b)", low):
+            return True
+        # The bare dress ("do I look tired?") must
+        # OPEN the turn: the same three words ride
+        # inside the how- question ("HOW do I look
+        # up …"), and an unanchored frame would
+        # claim the how-to it was fenced against.
+        if re.search(
+                r"^(?:so\s+|well\s+|okay\s+)?"
+                r"do\s+i\s+look\b", low):
+            return True
+        # P25, the how's-my dress (v1.2.29, gate
+        # #26, FIX A8): the frames above hear the
+        # look frame in its do-I dress, and gate
+        # #26 asked after the user's appearance in
+        # the other dress speech wears — "hows my
+        # HAIR looking today" — where the judgment
+        # is asked of a body part the user wears,
+        # in the how's frame, and the apostrophe-
+        # less "hows" routed the turn into a
+        # factual shape instead. The construction
+        # is the same appearance ask: how's / how
+        # is + MY + a worn noun + LOOKING — the
+        # possessive is the fence, so the world's
+        # own looking dresses ("how's the weather
+        # looking?", "how's the traffic looking?")
+        # name no "my" and keep their lookup
+        # untouched.
+        if re.search(
+                r"\bhow(?:'s|\s+is)\s+my\s+[a-z]+\s+"
+                r"looking\b", low):
+            return True
+        # P26 — the password of the user's own
+        # place (v1.2.32, gate #29 round, the
+        # follow-on the A6 fence unmasked): the
+        # wifi-password dresses ("what's the wifi
+        # password at work?", "what's the wifi
+        # password at home?") never researched in
+        # any battery — but they were never
+        # CLAIMED either: the Word branch's bare
+        # substring "word" stood inside
+        # "passWORD" and hijacked both turns
+        # into the document workflow, whose
+        # error string the batteries' research
+        # check could not see. FIX A6 fenced the
+        # substring, the hijack ended, and the
+        # turns fell to the shape path and
+        # researched — the wrong answer standing
+        # in the open at last. A password of the
+        # user's own environment is the user's
+        # own fact by construction: no index
+        # carries the wifi password of his
+        # workplace or his home, and the web
+        # cannot be asked for it. The claim is
+        # the construction — a password + the
+        # user's own place anchor (at work, at
+        # home, here, or the possessive dress) —
+        # and a password asked about a named
+        # WORLD place names no anchor of his and
+        # keeps whatever routing its shape
+        # demands.
+        if re.search(
+                r"\bpassword\b[^.?!]*?"
+                r"\b(?:at\s+(?:work|home|my\s+"
+                r"(?:house|place|work|job|office))|"
+                r"here)\b", low) or re.search(
+                r"\bmy\s+(?:wifi\s+)?password\b",
+                low):
+            return True
+        return False
 
     def _is_personal_question(self, query: str) -> bool:
         """True for a question about the user themselves. A genuine
@@ -7852,18 +15023,2289 @@ class LuminAgent:
         q = str(query or "").strip()
         if not q:
             return False
-        low = q.lower()
-        if re.search(
-                r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|"
-                r"add\s+(?:a\s+)?reminder)\b", low):
+        # v1.2.6: the classifiers read the NORMALIZED view
+        # (slang expanded, filler removed) — see
+        # _normalize_for_classification. The question-shape
+        # checks below run on the same view, so a stripped
+        # leading filler ("so who am i") still opens with
+        # its question word.
+        low = self._normalize_for_classification(q)
+        if self._REMINDER_VETO_RE.search(low) and not \
+                self._is_recall_question(low, q.lower()):
+            # The veto is the reminder COMMAND's due —
+            # but a recall ask ("remind me what my name
+            # is") is a question wearing the command's
+            # opening words (v1.2.20, gate #17, FIX
+            # A6), and the veto must not hand it to the
+            # reminder tool. The structure check below
+            # still decides: a recall form whose clause
+            # names no personal fact ("remind me how to
+            # reset my password") matches no structure
+            # and keeps the command path.
             return False
-        if not self._PERSONAL_FACT_RE.search(low):
-            return False
+        if not self._personal_question_structure(low):
+            # The recall dress, judged by its embedded
+            # question (v1.2.21, gate #18, FIX A5): the
+            # structure families hear QUESTION order,
+            # and a recall clause rides in statement
+            # order behind the wrapper — "remind me how
+            # many cats I have" matched no frame whole,
+            # though its embedded question ("how many
+            # cats do I have?") is a core personal form.
+            # The lane decision is therefore made on the
+            # embedded question, undone to direct form:
+            # the same structure verdict the direct form
+            # gets, no wider. A recall clause whose
+            # embedded question no family claims keeps
+            # the command path, exactly as before.
+            if not (self._is_recall_question(low, q.lower())
+                    and any(
+                        self._personal_question_structure(c)
+                        for c in
+                        self._recall_embedded_question(low))):
+                return False
         if q.endswith("?"):
+            return True
+        # The want-to-know frame is question-shaped too
+        # (v1.2.9, gate #6, FIX A3): "i want to know my
+        # name" carries no "?" and no leading question
+        # word, but it asks the same fact the direct form
+        # asks, and the facts lane — not the generic model
+        # stub — is where it belongs. The structure check
+        # above has already run, so only turns whose
+        # TARGET is the user reach this branch; "i want to
+        # know who wrote Hamlet" matches no personal
+        # structure and is untouched.
+        if re.match(
+                r"^i(?:\s+want\s+to|\s+wanna|\s+need\s+to|"
+                r"\s+would\s+like\s+to|'d\s+like\s+to)\s+know\b",
+                low):
+            return True
+        # The reported / relayed frame is question-shaped
+        # too (v1.2.16, gate #13, FIX A2): "my grandma
+        # asked what my name is", "my mom said to ask you
+        # who I am" carry no "?" and no leading question
+        # word — the question rides inside the report —
+        # but the asker-by-proxy is asking about the
+        # user's own fact, and the personal lane is where
+        # the turn belongs. The reported-speech
+        # suppression is deliberately NOT consulted here:
+        # it governs the deterministic SERVE, not the
+        # lane. A suppressed turn (gate #12's mother) is
+        # still the personal lane's to handle in
+        # conversation; it is simply not served the fact.
+        if self._FACTS_REPORTED_FRAME_RE.search(low) and \
+                (self._FACTS_EMBEDDED_CLAUSE_RE.search(low)
+                 or self._FACTS_EMBEDDED_NAME_CLAUSE_RE.search(
+                     low)):
+            return True
+        # The recall frame is question-shaped too
+        # (v1.2.20, gate #17, FIX A6): "remind me what
+        # my name is" carries no "?" and opens with a
+        # command verb, but the interrogative clause
+        # after "remind me" asks the same fact the
+        # direct form asks, and the facts lane — not
+        # the reminder tool — is where it belongs. The
+        # veto exception above has already let the
+        # turn reach this gate; the structure check
+        # has already confirmed the clause's target is
+        # the user.
+        if self._is_recall_question(low, q.lower()):
             return True
         return bool(re.match(
             r"^(?:what|what's|who|when|where|why|which|how|do|does|did|"
-            r"is|are|can|could|would|should|tell)\b", low))
+            r"is|are|am|can|could|would|should|tell|describe)\b", low))
+
+    # The assistant concept families: state adjectives (how
+    # the assistant IS), relationship nouns (what the pair
+    # ARE to each other), and the day/feeling nouns (what the
+    # assistant's day is like). The families are concepts,
+    # not phrases — any frame that yokes the second-person
+    # subject to one of them is a social question.
+    _ASSISTANT_STATE_RE = (
+        r"okay|ok|all\s+right|alright|well|good|fine|better|happy|"
+        r"sad|tired|bored|lonely|down|real|human|alive|awake|"
+        r"conscious|sentient|smart|funny|there|listening|"
+        r"mad|angry|upset|proud|jealous|worried|scared|afraid|"
+        r"excited|sorry|sleepy|hungry|sick|hurt|asleep")
+    _ASSISTANT_RELATIONSHIP_RE = (
+        r"friends?|best\s+friends?|boyfriend|girlfriend|partner|"
+        r"buddy|buddies|pal|pals|bro|bros|bestie|besties|"
+        r"homie|homies")
+    _ASSISTANT_DAY_QUALITY_RE = (
+        r"good|bad|nice|great|fun|busy|tough|rough|long|quiet|okay")
+    _ASSISTANT_DAY_NOUN_RE = (
+        r"day|night|morning|evening|weekend|one|time")
+
+    # The assistant's own fact nouns (v1.2.13, gate #10,
+    # FIX A2): the fields a fact question can ask about
+    # the ASSISTANT through the possessive — "your <noun>".
+    # The name was claimed on its own (A1d); the rest of
+    # the possessive family was not, so "what's YOUR
+    # middle name?" and "who are your cats?" walked into
+    # web search, which knows neither. World nouns are
+    # deliberately absent (country / city / language …):
+    # "what is the capital of your country?" is not this
+    # construction — its "your" points at a place the
+    # assistant is merely associated with, and no frame
+    # here touches it.
+    _ASSISTANT_FACT_NOUN_RE = (
+        r"middle\s+name|first\s+name|last\s+name|full\s+name|"
+        r"name|age|birthday|job|occupation|work|house|home|"
+        r"hometown|address|location|cats?|dogs?|pets?|"
+        r"family|parents?|mom|dad|mother|father|brother|"
+        r"sister|car|phone|email|company|boss|creator|"
+        r"maker|owner|"
+        # The relationship nouns (v1.2.14, gate #11, FIX
+        # A3): A14 claimed the assistant's profile-shaped
+        # facts, but "who's your best friend?" — a
+        # RELATIONSHIP question, the family the persona
+        # work centers on — carried a noun no fact list
+        # had, and the who- shape dragged it into web
+        # search. The relationship is a fact about the
+        # pair, not a field, and it belongs in the same
+        # possessive claim.
+        r"best\s+friends?|friends?|boyfriend|girlfriend|"
+        r"partner|wife|husband|spouse|buddies|buddy|"
+        r"fiance|fiancee")
+
+    # News / event objects (v1.2.10, gate #7, FIX A1):
+    # the information side of a heard/seen question — the
+    # news itself, or a named public event carrying a
+    # recency marker ("the game last night"). An experience
+    # frame ("have you heard …", "did you see …") whose
+    # object is one of these is a request for INFORMATION
+    # about the world, not a question about the
+    # assistant's experience, and the lookup wins the
+    # collision. A shared-experience object (a movie, a
+    # song, the user's keys) carries no news marker and
+    # stays conversational — "have you seen the new Marvel
+    # movie?" asks whether the pair share the experience,
+    # not for a fact about the world.
+    _NEWS_EVENT_OBJECT_RE = re.compile(
+        r"\bthe\s+news\b|\bnews\s+about\b|\bany\s+news\b"
+        r"|\b(?:election|games?|match|fight|verdict|trial|"
+        r"score|results?|shooting|earthquake|hurricane|"
+        r"crash|storm)\b[^.?!]{0,48}\b(?:last\s+night|"
+        r"yesterday|today|tonight|this\s+morning|"
+        r"this\s+evening|this\s+week)\b"
+        r"|\b(?:last\s+night|yesterday|today|tonight)'?s\s+"
+        r"(?:game|match|fight|election|verdict|trial)\b")
+
+    @classmethod
+    def _is_news_event_object(cls, low: str) -> bool:
+        """True when the turn's object is the news or a
+        current public event (see _NEWS_EVENT_OBJECT_RE)."""
+        return bool(cls._NEWS_EVENT_OBJECT_RE.search(low))
+
+    @classmethod
+    def _assistant_question_structure(cls, low: str,
+                                      assistant_names=frozenset()
+                                      ) -> bool:
+        """True when the question's TARGET is the assistant
+        or the relationship, by structure (see the family
+        table above)."""
+        # Negation changes the SENTIMENT, never the target
+        # (v1.2.11, gate #8, FIX A3): "are you NOT my
+        # friend?" asks the same relationship question as
+        # "are you my friend?" with the polarity flipped,
+        # but the inserted "not" sat between the frame's
+        # tokens and the question walked into web search.
+        # Every frame below keys on the auxiliary + "you" +
+        # predicate skeleton, so the negation between the
+        # auxiliary and the predicate is collapsed out of
+        # the view this function reads (contracted forms
+        # first). The collapse is local to this classifier:
+        # the frames here claim only assistant/relationship
+        # targets, and no frame's meaning for TARGET
+        # purposes depends on the flipped polarity.
+        low = re.sub(r"\baren't\s+you\b", "are you", low)
+        low = re.sub(r"\bdon't\s+you\b", "do you", low)
+        low = re.sub(
+            r"\b(are|is|was|were|do|does|did|can|could|"
+            r"will|would|have|has)\s+you\s+not\b",
+            r"\1 you", low)
+        state = cls._ASSISTANT_STATE_RE
+        rel = cls._ASSISTANT_RELATIONSHIP_RE
+        dayq = cls._ASSISTANT_DAY_QUALITY_RE
+        dayn = cls._ASSISTANT_DAY_NOUN_RE
+        # A1 — assistant identity.
+        if re.search(r"\bwho\s+are\s+you\b|\bwhat\s+are\s+you\b", low):
+            return True
+        # A1c — the identity clause in STATEMENT order
+        # (v1.2.9, gate #6, FIX A3): inside an embedded
+        # clause the word order flips — "i wanna know who
+        # you are" carries "who you are", not "who are
+        # you". The clause is the same identity question
+        # wearing embedded grammar; the target check on
+        # extracted clauses (and the whole-turn veto) reads
+        # it here.
+        if re.search(r"\bwho\s+you\s+are\b|\bwhat\s+you\s+are\b",
+                     low):
+            return True
+        # A1d — the assistant's NAME fact (v1.2.9): "what's
+        # your name?", "tell me your name", and the
+        # want-to-know dress "i'd like to know your name"
+        # all ask the same stored fact. The canned identity
+        # path has always served the direct forms; claiming
+        # the structure here makes the research veto
+        # explicit for every dress.
+        if re.search(
+                r"\bwhat(?:'s| is)\s+your\s+name\b"
+                r"|\btell\s+me\s+your\s+name\b"
+                r"|\bknow\s+your\s+name\b", low):
+            return True
+        # A14 — the assistant possessive, generalized
+        # (v1.2.13, gate #10, FIX A2): A1d claimed the name
+        # alone, so the rest of the possessive family —
+        # "what's YOUR middle name?", "who are your
+        # cats?", "where's your house?", "what's your
+        # job?" — escaped to the lookup shapes. The rule
+        # mirrors P8: a fact question built on
+        # "your <assistant-fact noun>" with the assistant
+        # as the referent is assistant-target BY
+        # CONSTRUCTION. Deterministic identity answers
+        # serve where they exist (the name, above); the
+        # rest is the conversation's honest handling —
+        # never a web search for a fact about the
+        # assistant itself. Reported speech is untouched:
+        # the classifiers read the normalized view, where
+        # a quoted span has already collapsed to a single
+        # opaque token, so a quoted "what's your name?"
+        # inside someone else's question matches nothing
+        # here — the same guard A1d has always had. A
+        # third-party "your" in a yes/no frame ("is she
+        # your friend?") matches no shape below either:
+        # every frame needs a fact question word or the
+        # tell-me imperative in front of the possessive.
+        _afact = cls._ASSISTANT_FACT_NOUN_RE
+        if re.search(
+                r"\b(?:what|who|where|when)(?:'s| is| are|"
+                r" was)\s+your\s+(?:" + _afact + r")\b", low):
+            return True
+        if re.search(
+                r"\btell\s+me\s+your\s+(?:" + _afact + r")\b",
+                low):
+            return True
+        if re.search(
+                r"\bwhat\s+your\s+(?:name|age|job|occupation)"
+                r"\s+is\b", low):
+            return True
+        # A1b — assistant-directed questions wearing WORLD
+        # shapes (v1.2.7, gate #4): "how old are you?",
+        # "where are you?", "where do you live?", "who made
+        # you?", "when were you made?" all carry a lookup
+        # shape (how-old, where, who, when) and leaked
+        # because no family claimed the assistant target.
+        # The target decides, not the shape: these ask about
+        # the assistant itself, so they are conversation.
+        if re.search(r"\bhow\s+(?:old|tall)\s+are\s+you\b", low):
+            return True
+        if re.search(
+                r"\bwhere\s+(?:are\s+you(?:\s+from)?|"
+                r"do\s+you\s+(?:live|come\s+from)|"
+                r"are\s+you\s+(?:located|based))\b", low):
+            return True
+        if re.search(
+                r"\bwho\s+(?:made|created|built|designed|"
+                r"programmed|invented)\s+you\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+were\s+you\s+(?:made|created|built|"
+                r"born|released)\b", low):
+            return True
+        # A2 — second-person state: "are you happy?", "are
+        # you doing/feeling okay?", "are you having a good
+        # day?", and the colloquial fragments that drop the
+        # auxiliary ("you good?", "you doing okay?"). All
+        # tenses of the auxiliary (v1.2.7): "were you mad at
+        # me?" is the same question as "are you mad at me?"
+        # wearing past tense, and gate #4 routed it to the
+        # web on exactly that difference.
+        if re.search(
+                r"\b(?:are|were|was)\s+you\s+(?:" + state + r")\b",
+                low):
+            return True
+        if re.search(
+                r"\bare\s+you\s+(?:an?\s+)?"
+                r"(?:ai|robot|bot|machine|computer|program|chatbot)\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:are|were)\s+you\s+(?:doing|feeling)\s+"
+                r"(?:" + state + r")\b",
+                low):
+            return True
+        if re.search(r"\bare\s+you\s+(?:ignoring|avoiding)\s+me\b",
+                     low):
+            return True
+        if re.search(
+                r"\bare\s+you\s+having\s+(?:a\s+|an\s+)?"
+                r"(?:" + dayq + r")\s+(?:" + dayn + r")\b", low):
+            return True
+        if re.search(
+                r"^you\s+(?:doing\s+|feeling\s+)?"
+                r"(?:" + state + r")\b", low):
+            return True
+        # A3 — day / feeling frames, all tenses: "how are
+        # you", "how's your day (going|been)", "did you have
+        # a good day?", "have you had a good one?", "how do
+        # you feel".
+        if re.search(r"\bhow\s+are\s+you(?:\s+(?:doing|feeling|today))?\b", low):
+            return True
+        if re.search(
+                r"\bhow(?:'s|\s+is|\s+was|\s+has)\s+your\s+"
+                r"(?:day|night|morning|evening|weekend)\b", low):
+            return True
+        if re.search(
+                r"\bdid\s+you\s+have\s+a\s+(?:" + dayq + r")\s+"
+                r"(?:" + dayn + r")\b", low):
+            return True
+        # Past-progressive day frame (v1.2.6): "were you
+        # having a good day (before I showed up)?" — the
+        # tense gate #3 slipped past the present-tense
+        # having frame above.
+        if re.search(
+                r"\bwere\s+you\s+having\s+(?:a\s+|an\s+)?"
+                r"(?:" + dayq + r")\s+(?:" + dayn + r")\b", low):
+            return True
+        if re.search(
+                r"\bwas\s+your\s+(?:day|night|morning|evening|"
+                r"weekend)\s+(?:" + dayq + r")\b", low):
+            return True
+        if re.search(
+                r"\bhave\s+you\s+(?:had|been\s+having)\s+a\s+"
+                r"(?:" + dayq + r")\s+(?:" + dayn + r")\b", low):
+            return True
+        if re.search(r"\bhow\s+do\s+you\s+feel\b", low):
+            return True
+        # A4 — the relationship: "are you my friend?", "are
+        # we best friends / close?", and the request family —
+        # a modal or volition verb (can / could / will /
+        # would / want / wanna / gonna) + "be my <relationship
+        # noun>", in any dress.
+        if re.search(r"\bare\s+you\s+(?:my\s+)?(?:" + rel + r")\b", low):
+            return True
+        if re.search(
+                r"\bare\s+we\s+(?:friends?|best\s+friends?|close|"
+                r"buddies|pals|partners?|together|dating|good|okay|"
+                r"cool|bros|besties|homies|family)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could|will|would|shall)\s+you\s+be\s+"
+                r"(?:my\s+)?(?:" + rel + r")\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+(?:want|wish)\s+to\s+be\s+(?:my\s+)?"
+                r"(?:" + rel + r")\b", low):
+            return True
+        if re.search(
+                r"\bwould\s+you\s+(?:like|want)\s+to\s+be\s+(?:my\s+)?"
+                r"(?:" + rel + r")\b", low):
+            return True
+        if re.search(
+                r"\b(?:wanna|gonna)\s+be\s+(?:my\s+)?"
+                r"(?:" + rel + r")\b", low):
+            return True
+        # A5 — affect / cognition aimed at the user: "do you
+        # like / love / trust / remember / know me?", "do you
+        # have feelings?", "what do you think of me?". All
+        # tenses of the auxiliary (v1.2.6): "did you miss
+        # me?" is the same question wearing past tense, and
+        # gate #3 routed it to the web.
+        if re.search(
+                r"\b(?:do|did|does|will|would)\s+you\s+(?:like|"
+                r"love|hate|remember|know|miss|trust|"
+                r"care\s+about)\s+me\b",
+                low):
+            return True
+        # A5b — the remaining tenses and shapes of the same
+        # family (v1.2.7, gate #4): present-perfect ("have
+        # you missed me?"), the gonna future ("are you gonna
+        # miss me?"), feelings-for-me in both verb forms
+        # ("do you got feelings for me?"), and the
+        # can-initial capability questions that are social,
+        # not lookups ("can you hear me?", "can you keep a
+        # secret?", "can you be honest with me?").
+        if re.search(
+                r"\bhave\s+you\s+(?:missed|forgotten|remembered|"
+                r"thought\s+about|dreamed\s+about|dreamt\s+about)"
+                r"\s+me\b", low):
+            return True
+        if re.search(
+                r"\bhave\s+you\s+been\s+(?:thinking|dreaming)\s+"
+                r"about\s+me\b", low):
+            return True
+        if re.search(
+                r"\bare\s+you\s+(?:gonna|going\s+to)\s+(?:miss|"
+                r"leave|forget|remember)\s+me\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+(?:got|have)\s+feelings\s+for\s+"
+                r"me\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could)\s+you\s+(?:hear|see|feel)\s+"
+                r"me\b", low):
+            return True
+        # A5b, the sense family completed (v1.2.27,
+        # gate #24, FIX A5d): the frame above hears
+        # the sense verbs with "me" as their object
+        # ("can you hear ME?"), and gate #24 walked
+        # the same question aimed at the world
+        # through the assistant's other senses —
+        # "can you SMELL what I'm cooking?", "can
+        # you TASTE this?" A question about what
+        # the assistant can perceive is a question
+        # about the assistant's own capabilities in
+        # every sense and every object: the web
+        # cannot smell for it, and an index entry
+        # about cooking is not an answer to whether
+        # IT can smell the cooking. The claim is
+        # the sense construction itself — can /
+        # could you + a sense verb (hear / see /
+        # smell / taste / feel) — with the object
+        # left open. One dress is fenced off by
+        # name: "can you SEE IF the store is open?"
+        # wears see as a check-verb, not a sense —
+        # its object is a world fact to fetch, and
+        # the frame refuses the if / whether
+        # continuation so that lookup keeps its
+        # path.
+        if re.search(
+                r"\b(?:can|could)\s+you\s+"
+                r"(?:hear|smell|taste|feel)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could)\s+you\s+see\b"
+                r"(?!\s+(?:if|whether)\b)", low):
+            return True
+        if re.search(
+                r"\b(?:can|could)\s+you\s+keep\s+(?:a\s+secret|"
+                r"secrets|this\s+between\s+us)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could)\s+you\s+be\s+(?:honest|real|"
+                r"straight|frank)\s+with\s+me\b", low):
+            return True
+        # A5c — the assistant's OPINION of a thing (v1.2.8,
+        # gate #5, FIX A2): "do you like Denver?" asks the
+        # ASSISTANT's taste. The object can be anything —
+        # a place, a food, a song — and the question is
+        # still addressed to the assistant about the
+        # assistant; gate #5 dragged it into web search
+        # because every affect frame demanded "me" as the
+        # object. The discriminator stays the SUBJECT:
+        # the frame needs "you" as the one who likes.
+        # Third-party forms stay unclaimed — "does she
+        # like Denver?" is about her, "do my cats like wet
+        # food?" is about the cats, and "what do cats like
+        # to eat?" is a world lookup that still searches.
+        if re.search(
+                r"\b(?:do|did|would|will)\s+you\s+"
+                r"(?:like|love|hate|prefer|enjoy|dislike|miss)\b",
+                low):
+            return True
+        if re.search(
+                r"\bhow\s+do\s+you\s+(?:like|feel\s+about)\b",
+                low):
+            return True
+        # A9 — subject-keyed affect / experience / opinion /
+        # origin (v1.2.9, gate #6): the frames above mostly
+        # demanded the USER as the object ("do you miss
+        # ME"), so the same questions wearing a world object
+        # walked into web search — "do you miss Paris?",
+        # "have you ever been to Paris?", "is Paris your
+        # favorite city?", "who is your creator?" The rule
+        # is the SUBJECT: a question that asks the
+        # ASSISTANT about the assistant's own affect,
+        # experience, taste, or origin is conversation
+        # WHATEVER its object is. World lookups are
+        # questions whose TOPIC is a world entity ("what is
+        # Paris like in spring?", "is the French team
+        # good?", "does Paris have a metro?") — there the
+        # subject is the entity, not "you", and no frame
+        # here touches them; third-party subjects ("does
+        # she miss Paris?", "has John been to Paris?") stay
+        # unclaimed for the same reason.
+        if re.search(
+                r"\bhave\s+you\s+(?:ever\s+)?"
+                r"(?:been|visited|gone|tried|met)\b",
+                low):
+            return True
+        # The seen/heard half of the experience family is
+        # guarded by the news rule (v1.2.10, gate #7, FIX
+        # A1): "have you seen my keys?" and "have you seen
+        # the new Marvel movie?" are shared-experience
+        # questions and stay claimed, but "have you heard
+        # the news about the election?" and "did you hear
+        # about the game last night?" ask for information
+        # about a world event — when a conversational
+        # experience claim and a factual-search signal
+        # collide on a news/event object, the LOOKUP wins
+        # and these frames do not claim the turn.
+        if not cls._is_news_event_object(low):
+            if re.search(
+                    r"\bhave\s+you\s+(?:ever\s+)?"
+                    r"(?:seen|heard)\b",
+                    low):
+                return True
+            if re.search(
+                    r"\b(?:do|does|did)\s+you\s+"
+                    r"(?:see|hear)\b", low):
+                return True
+        if re.search(
+                r"\b(?:do|does|did)\s+you\s+feel\b", low):
+            return True
+        if re.search(
+                r"\bhave\s+you\s+(?:ever\s+)?"
+                r"(?:missed|forgotten)\b", low):
+            return True
+        if re.search(
+                r"\byour\s+(?:favorite|favourite)\b", low):
+            return True
+        if re.search(
+                r"\bare\s+you\s+(?:a\s+|an\s+)?fan\b", low):
+            return True
+        if re.search(
+                r"\bwho\s+is\s+your\s+(?:creator|maker|owner|"
+                r"developer|designer|builder|author|inventor|"
+                r"founder|programmer)\b", low):
+            return True
+        # A10 — the assistant referenced by NAME (v1.2.9,
+        # gate #6, FIX A2): "does Lumin like me?" asks the
+        # A5 question about the assistant in the third
+        # person, with the product name as the subject;
+        # "is Nova happy?" does the same with the persona
+        # name. The names are read from the live config
+        # (see _assistant_reference_names) and passed in —
+        # nothing is hardcoded here, so a rename moves the
+        # reference set with it.
+        if assistant_names:
+            alt = "|".join(
+                re.escape(n) for n in sorted(
+                    assistant_names, key=len, reverse=True))
+            if re.search(
+                    r"\bdoes\s+(?:" + alt + r")\s+"
+                    r"(?:like|love|hate|miss|trust|know|"
+                    r"remember|prefer|enjoy|dislike|"
+                    r"care\s+about)\s+me\b", low):
+                return True
+            if re.search(
+                    r"\b(?:is|was)\s+(?:" + alt + r")\s+"
+                    r"(?:" + state + r")\b", low):
+                return True
+            if re.search(
+                    r"\b(?:is|was)\s+(?:" + alt + r")\s+"
+                    r"(?:my\s+)?(?:" + rel + r")\b", low):
+                return True
+            if re.search(
+                    r"\bhow(?:'s| is| was)\s+(?:" + alt + r")"
+                    r"\s+(?:doing|feeling)\b", low):
+                return True
+        # A6 — third-person assistant reference (v1.2.6):
+        # the assistant named as a noun instead of addressed
+        # as "you" — "is my assistant happy today?", "how's
+        # my favorite assistant doing?" The target is the
+        # same; only the grammar moved. ("does the assistant
+        # know who I am?" is the personal lane's embedded
+        # clause, P2 — it is not claimed here.)
+        if re.search(
+                r"\b(?:is|was)\s+(?:my|the)\s+(?:favorite\s+)?"
+                r"assistant\s+(?:" + state + r")\b", low):
+            return True
+        if re.search(
+                r"\bhow(?:'s| is| was)\s+(?:my|the)\s+"
+                r"(?:favorite\s+)?assistant\s+"
+                r"(?:doing|feeling)\b", low):
+            return True
+        # A6b — third-person affect (v1.2.7, gate #4):
+        # "does my assistant like me?" asks the A5 question
+        # about the assistant in the third person; the A6
+        # state frame above already covers "is the
+        # assistant proud of me?" once proud joined the
+        # state family.
+        if re.search(
+                r"\bdoes\s+(?:my|the)\s+(?:favorite\s+)?"
+                r"assistant\s+(?:like|love|miss|trust|hate|"
+                r"know|remember)\s+me\b", low):
+            return True
+        # A17 — a THIRD PARTY's opinion of the assistant
+        # (v1.2.19, gate #16, FIX A3): "does Drew
+        # think you're cool?" mirrors the held "do you
+        # think Drew likes you?" — the assistant is
+        # still the topic, but the SUBJECT moved to a
+        # person in the user's life, and every frame
+        # above keys on "you" (or the assistant's name)
+        # as the subject, so the does- shape dragged
+        # the turn into web search. No index knows what
+        # Drew thinks of the assistant; the fact, if
+        # it lives anywhere, lives in the conversation.
+        # The family keys on the three elements
+        # together: a third-party subject (one to four
+        # words, never "you" — the negative lookahead
+        # keeps A5c's own frames sovereign), an
+        # opinion / relation predicate (think, believe,
+        # like, love, hate, know, trust, remember,
+        # miss, prefer, enjoy, dislike, care about),
+        # and the SECOND PERSON as the predicate's
+        # object — "you" (or "your") is the assistant,
+        # addressed in the second person as everywhere
+        # else in this classifier. The discriminator is
+        # the object: "does Drew think the Thunder
+        # will win?" gives the predicate a WORLD object
+        # and keeps its lookup, and "does she like
+        # Denver?" names Denver, not the assistant, and
+        # is untouched.
+        _tpsubj = (
+            r"(?!you\b)[a-z]+(?:\s+[a-z]+){0,3}?\s+")
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"(?:think|believe)\s+(?:that\s+)?you\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"think\s+(?:of|about)\s+you\b"
+                r"|\bwhat\s+(?:does|do|did)\s+" + _tpsubj +
+                r"think\s+(?:of|about)\s+you\b"
+                r"|\bhow\s+(?:does|do|did)\s+" + _tpsubj +
+                r"feel\s+about\s+you\b", low):
+            return True
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"(?:like|love|hate|know|trust|remember|"
+                r"miss|prefer|enjoy|dislike|"
+                r"care\s+about)\s+(?:about\s+)?"
+                r"(?:you|your)\b", low):
+            return True
+        # A17 completed — the gerund object (v1.2.20,
+        # gate #17, FIX A4): the frames above take the
+        # second person BARE ("does Drew like you?"),
+        # and gate #17 walked the same opinion one
+        # construction further out — "does Ethan like
+        # TALKING TO you?", "does Drew enjoy WORKING
+        # WITH you?", "does my mom like HAVING you
+        # around?" — where the predicate's object is a
+        # gerund phrase and "you" sits at its end, as
+        # the gerund's prepositional object or its
+        # direct object. The target is unchanged (the
+        # assistant, as the object of a third party's
+        # regard); only the object's dress grew. The
+        # discriminator is unchanged too: the phrase
+        # must END at the second person — "does Drew
+        # like talking to Denver?" gives the gerund a
+        # world object and keeps its lookup. The
+        # have-fun frame is the same opinion in
+        # experience dress ("did Christian have fun
+        # talking to you?"): a third party's enjoyment
+        # OF the assistant's company, which no index
+        # carries either.
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"(?:like|love|hate|prefer|enjoy|"
+                r"dislike|miss)\s+"
+                r"(?:\w+\s+){0,2}?\w+ing\s+"
+                r"(?:to|with)\s+you\b", low):
+            return True
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"(?:like|love|hate|prefer|enjoy|"
+                r"dislike|miss)\s+\w+ing\s+you\b", low):
+            return True
+        # A17 by construction (v1.2.21, gate #18,
+        # FIX A2): the gerund frames above still
+        # enumerated the path's SHAPE — a gerund,
+        # then to/with — and gate #18 walked the
+        # phrasal gerund past them: "does Marcus
+        # enjoy HANGING OUT with you?" carries TWO
+        # words of gerund phrase ("hanging out")
+        # before the preposition, where the frame
+        # allowed one word of slack before its
+        # single gerund. The construction was
+        # never the gerund: it is the predicate +
+        # ANY path that ENDS at the second person
+        # as the predicate's object — the
+        # prepositional object ("hanging out WITH
+        # you", "working WITH you", "talking TO
+        # you", "being AROUND you") or the direct
+        # one the frame above already takes. This
+        # frame keys on exactly that ending: up to
+        # four words of path, then a preposition,
+        # then "you". The discriminator is
+        # unchanged and now structural: a path
+        # ending anywhere else ("does Marcus enjoy
+        # hanging out IN TULSA?" — the object is
+        # the world) never reaches the second
+        # person and keeps its lookup.
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"(?:like|love|hate|prefer|enjoy|"
+                r"dislike|miss)\s+"
+                r"(?:\w+\s+){0,4}?"
+                r"(?:to|with|around|about|for)\s+"
+                r"you\b", low):
+            return True
+        # A17, the reported form (v1.2.21, gate
+        # #18, FIX A2): "did Drew say he likes
+        # you?" reports the third party's opinion
+        # instead of asking it outright — the
+        # opinion clause rides inside a say-frame,
+        # in statement order, with the assistant
+        # still its object. The direct frames
+        # above all key on the aux-initial
+        # question; the report carries the same
+        # three elements (a sayer, an opinion
+        # predicate in third person, the second
+        # person as its object) one embedding
+        # down. The claim hears the say/said frame
+        # + the third-person pronoun subject + the
+        # predicate ending at "you" — in question
+        # dress ("did Drew say he likes you?")
+        # and in statement dress alike ("Drew
+        # said he likes you — is that true?").
+        # The object still decides: "did Drew
+        # say he likes Denver?" ends at the world
+        # and is untouched.
+        if re.search(
+                r"\b(?:say|said)\s+(?:that\s+)?"
+                r"(?:he|she|they)\s+(?:really\s+)?"
+                r"(?:likes?|loves?|hates?|trusts?|"
+                r"miss(?:es)?|adores?|prefers?|"
+                r"knows?)\s+(?:you|your)\b", low):
+            return True
+        if re.search(
+                r"\b(?:say|said)\s+(?:that\s+)?"
+                r"(?:he|she|they)\s+thinks?\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\b(?:does|do|did)\s+" + _tpsubj +
+                r"have\s+fun\b[^.?!]*\byou\b", low):
+            return True
+        # A17 by CONSTRUCTION (v1.2.22, gate #19,
+        # FIX A1): the frames above keyed the claim
+        # on an opinion-PREDICATE list (think /
+        # like / know / trust …), and gate #19
+        # walked four ordinary predicates straight
+        # past it — "does Drew ever TALK ABOUT
+        # you?", "has anyone ever ASKED ABOUT
+        # you?", "did my boss MENTION you?", "does
+        # Grandma PRAY FOR you?" — communication
+        # and devotion verbs no list had. The list
+        # was the bug, as it has been every round:
+        # the construction is the subject and the
+        # OBJECT, not the verb. A third party's
+        # predicate — ANY predicate — whose object
+        # is the assistant ("about / to / for /
+        # with / of / around you", or the bare
+        # "you" closing the question) is a question
+        # about the assistant's place in that
+        # person's regard, and no index carries
+        # it. These two frames state exactly that:
+        # an auxiliary, a third-party subject
+        # (never "you" — the lookahead keeps the
+        # second-person frames sovereign), a short
+        # predicate path, and the second person as
+        # the path's end. The discriminator is
+        # unchanged and now purely structural: a
+        # predicate path that ends anywhere else
+        # ("does Drew talk about THE GAME?",
+        # "does Drew think the Thunder will
+        # win?") never reaches the second person
+        # and keeps its lookup.
+        if re.search(
+                r"\b(?:does|do|did|has|have|had|"
+                r"would|will)\s+" + _tpsubj +
+                r"(?:ever\s+|really\s+|just\s+)?"
+                r"(?:\w+\s+){0,5}?"
+                r"(?:about|to|for|with|of|around)\s+"
+                r"you\b", low):
+            return True
+        if re.search(
+                r"\b(?:does|do|did|has|have|had|"
+                r"would|will)\s+" + _tpsubj +
+                r"(?:\w+\s+){0,3}?you\s*"
+                r"(?:\?|$|anymore\b|again\b)", low):
+            return True
+        # A7 — the inverted relationship and the colloquial
+        # fragments (v1.2.6): "am I your friend?" swaps the
+        # frame's subject; "we friends or what?" and "you
+        # like me or nah" drop the auxiliary entirely. The
+        # fragments are anchored at the start of the
+        # (normalized) turn — mid-sentence, the same words
+        # are ordinary prose.
+        if re.search(
+                r"\bam\s+i\s+your\s+(?:" + rel + r")\b", low):
+            return True
+        # A7b — the tag question's MAIN clause (v1.2.11,
+        # gate #8, FIX A3): "you're not my friend, are
+        # you?" carries its relationship content in the
+        # statement half; the tag ("are you?") is a
+        # fragment that asks nothing on its own. The main
+        # clause is a relationship assertion in statement
+        # order — negated or not — and when the turn is
+        # question-shaped (the tag supplies the "?"), the
+        # assertion IS the question. The bare statement
+        # ("you're my friend.") never reaches here as a
+        # question: _is_assistant_question's shape gate
+        # still decides that, and it has not changed.
+        if re.search(
+                r"\byou(?:'re|\s+are)\s+(?:not\s+)?(?:my\s+)?"
+                r"(?:" + rel + r")\b", low):
+            return True
+        if re.search(
+                r"\byou\s+(?:don't\s+|do\s+not\s+)?"
+                r"(?:like|love|miss|trust|hate)\s+me\b", low):
+            return True
+        if re.match(
+                r"we\s+(?:friends?|best\s+friends?|buddies|pals|"
+                r"close|cool|bros|besties|homies)\b", low):
+            return True
+        if re.match(
+                r"you\s+(?:like|love|miss|trust|hate)\s+me\b",
+                low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+have\s+(?:feelings|emotions|opinions|"
+                r"a\s+favorite|a\s+favourite|a\s+family|a\s+life)\b",
+                low):
+            return True
+        if re.search(r"\bwhat\s+do\s+you\s+think\s+(?:of|about)\s+me\b", low):
+            return True
+        # A11 — existential state, volition, companionship
+        # (v1.2.10, gate #7, FIX A2): the subject-keyed
+        # families of A9 covered affect-toward-the-user,
+        # been/seen/heard experience, opinion and origin —
+        # but the assistant's own EXISTENCE and COMPANY are
+        # the same target wearing other verbs, and gate #7
+        # walked eight of them into web search: "do you
+        # dream?", "do you sleep?", "do you get lonely?",
+        # "were you waiting for me?", "do you wish you
+        # could visit Paris?", "are you coming with me?",
+        # "do you want to come?", "can you keep me
+        # company?" The subject is still the discriminator:
+        # every frame needs "you" as the one who dreams /
+        # wishes / waits / comes, so a third-party subject
+        # ("does he dream about electric sheep?") stays a
+        # world question and researches. Volition is
+        # claimed only for JOINING verbs (come / go / stay
+        # / be / join / hang out) — "do you want to order a
+        # pizza?" is a service/task ask, not companionship;
+        # it keeps the routing it has always had and the
+        # model lane handles it as a task.
+        if re.search(
+                r"\b(?:do|does|did|can|will|would)\s+you\s+"
+                r"(?:ever\s+)?(?:dream|sleep|breathe)\b", low):
+            return True
+        if re.search(
+                r"\b(?:do|did|does)\s+you\s+(?:ever\s+)?"
+                r"(?:get|feel)\s+(?:" + state + r")\b", low):
+            return True
+        if re.search(
+                r"\b(?:are|were|was)\s+you\s+(?:waiting|"
+                r"coming|staying|sitting|hanging\s+out)\s+"
+                r"(?:for|with)\s+me\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+(?:ever\s+)?wish\b", low):
+            # The wish frame completed (v1.2.23, gate
+            # #20, FIX A5): A11 claimed the bare "do
+            # you wish" and gate #19 held "wish you
+            # could visit" — but the family's own
+            # "ever" dress escaped it ("do you EVER
+            # wish you could try my cooking?"), and
+            # with it every wish whose object is a
+            # piece of the USER's life rather than a
+            # joining verb: the wish is the assistant's
+            # own longing either way, its object is
+            # try-able only in the user's world, and
+            # no index carries what the assistant
+            # wishes it could taste. The subject is
+            # still the discriminator — a third-party
+            # wisher ("does he wish he could fly?")
+            # names no "you" as the one wishing and
+            # keeps its own routing.
+            return True
+        if re.search(
+                r"\b(?:do|would|will)\s+you\s+(?:want|wish|"
+                r"like)\s+to\s+(?:come|go|stay|be|join|"
+                r"hang\s+out|sit|wait|play)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could|will|would)\s+you\s+"
+                r"(?:keep\s+me\s+company|stay\s+with\s+me|"
+                r"be\s+with\s+me|sit\s+with\s+me|"
+                r"hang\s+out\s+with\s+me)\b", low):
+            return True
+        # A12 — the embedded if/whether clause, statement
+        # order (v1.2.10, gate #7, FIX A3): inside a
+        # want/need-to-know frame the clause flips its word
+        # order — "i need to know if you missed me" carries
+        # "you missed me", not "did you miss me" — and the
+        # affect/state target is the same one A2/A5 claim in
+        # question order. (The "if you're happy" dress of
+        # the state frame held at gate #6 only because no
+        # search shape fired on it; the claim is explicit
+        # now, for every frame that carries the clause.)
+        if re.search(
+                r"\b(?:if|whether)\s+you\s+(?:missed|miss|"
+                r"liked|like|love|loved|hate|hated|trust|"
+                r"trusted|remember|remembered|forgot)\s+me\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:if|whether)\s+you\s+care\s+about\s+me\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:if|whether)\s+you(?:'re|\s+are)\s+"
+                r"(?:" + state + r")\b", low):
+            return True
+        # A12b — "everything about you" (v1.2.10, gate #7,
+        # FIX A4): the want-to-know about-shape (see
+        # _needs_factual_search) fires on the frame, and
+        # this claim is what lets the veto decide it by
+        # target — about YOU is conversation, about Paris
+        # (a world object) is a lookup.
+        if re.search(
+                r"\bknow\s+(?:everything|all|anything)\s+"
+                r"about\s+you\b", low):
+            return True
+        # A13 — comparisons between the pair (v1.2.11,
+        # gate #8, FIX A5): "who is taller, you or me?"
+        # and "are you smarter than Google?" compare the
+        # USER and/or the ASSISTANT — the comparative's
+        # parties are the conversation itself, whatever
+        # world name fills the other chair ("Google",
+        # "pizza"). The who-is shape and the aux-initial
+        # shape dragged both into web search. The
+        # discriminator stays the parties: a comparison
+        # whose parties are BOTH world entities ("who is
+        # taller, the Eiffel Tower or the Statue of
+        # Liberty?") names neither "you" nor "me" as a
+        # party and still researches.
+        if re.search(
+                r"\bwho(?:'s|\s+is)\s+(?:\w+er|more\s+\w+|less\s+\w+)"
+                r"\b[^.?!]{0,48}\b(?:(?:you|me)\s+or\s+|"
+                r"\bor\s+(?:you|me)\b)", low):
+            # The contraction joins the frame (v1.2.12, gate
+            # #9, FIX A3): "who's better, you or ChatGPT?"
+            # leaked because the frame demanded the spelled-
+            # out "who is" — the comparative's parties are
+            # the same pair in either dress, and "you" as
+            # one party makes it conversation whatever world
+            # or product name fills the other chair.
+            return True
+        if re.search(
+                r"\b(?:are|is|were|was)\s+you\s+"
+                r"(?:\w+er|more\s+\w+|less\s+\w+)\s+than\b",
+                low):
+            return True
+        # A13, the playful CONTEST dress (v1.2.25,
+        # gate #22, FIX A7): the frames above hear
+        # the comparative adjective ("who's TALLER,
+        # you or me?"), and gate #22 walked the
+        # same pair-comparison in contest dress —
+        # "who's WINNING, me or the night shift?",
+        # "me vs the night — who's up?" — where the
+        # comparative is a contest word (winning /
+        # losing / ahead / up / down) and one party
+        # is not a person at all but the user's own
+        # evening wearing a name. No scoreboard
+        # anywhere records Jordan against his shift;
+        # the contest is experiential, and one of
+        # its parties is the pair itself — that is
+        # the claim, exactly as it is for the
+        # adjective dress. The discriminator is
+        # unchanged: a contest whose parties are
+        # BOTH world entities ("who's winning, the
+        # Thunder or the Lakers?") names neither
+        # "you" nor "me" in a party's chair and
+        # keeps its lookup — a real score is a
+        # world fact, and this family's frames all
+        # require a first- or second-person party.
+        if re.search(
+                r"\bwho(?:'s|\s+is)\s+"
+                r"(?:winning|losing|ahead|up|down)\b"
+                r"[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        if re.search(
+                r"^(?:me|you)\s+(?:vs\.?|versus)\b"
+                r"[^.?!]*\b(?:who(?:'s|\s+is)\s+"
+                r"(?:up|winning|ahead|losing)"
+                r"|who\s+wins|who\s+you\s+got"
+                r"|who\s+(?:would|could|shall)\s+"
+                r"[a-z]+"
+                r"|who'd\s+[a-z]+)\b",
+                low):
+            return True
+        # A13, the vs dress with the pair on the
+        # FAR side, and the bare tails (v1.2.26,
+        # gate #23, FIX A3): the frame above hears
+        # the pair opening the turn ("me vs the
+        # night — who's up?"), and gate #23 walked
+        # the same contest in the two shapes it
+        # missed — the pair standing SECOND
+        # ("Monday vs me — who wins?") and the
+        # BARE tail ("who wins?", "who you got?"),
+        # which carries no 's/is for the frame's
+        # tail set to hear. The claim is unchanged
+        # — a vs-frame with a first- or second-
+        # person party, closed by a contest
+        # question — in either chair and any tail
+        # dress. The discriminator is unchanged
+        # too: "the Chiefs vs the Bills — who
+        # wins?" seats two world parties, names
+        # neither me nor you beside the vs, and
+        # keeps its lookup.
+        if re.search(
+                r"\b(?:vs\.?|versus)\s+(?:me|you)\b"
+                r"[^.?!]*\b(?:who(?:'s|\s+is)\s+"
+                r"(?:up|winning|ahead|losing)"
+                r"|who\s+wins|who\s+you\s+got"
+                r"|who\s+(?:would|could|shall)\s+"
+                r"[a-z]+"
+                r"|who'd\s+[a-z]+)\b",
+                low):
+            return True
+        # A13, the TRAIT and FUTURE dresses
+        # (v1.2.27, gate #24, FIX A3): the contest
+        # frames above hear the present-tense
+        # contest words and the comparative
+        # adjective with the pair in chairs, and
+        # gate #24 walked the same pair-comparison
+        # in the two dresses left — the TRAIT
+        # count ("who's GOT MORE patience, you or
+        # me?"), where "got" stands between the
+        # who's and the comparative so the
+        # adjective frame never hears it, and the
+        # FUTURE contest ("who's GONNA WIN, me or
+        # this double shift?"), where the contest
+        # is yet to be decided and its verb is a
+        # plain win / lose under gonna / going to /
+        # will. Both name the pair as the parties
+        # and no scoreboard or index settles
+        # either: a man's patience against his
+        # assistant's is the pair's own banter,
+        # and tonight's double shift has no result
+        # posted anywhere. The discriminator is
+        # unchanged — both frames require a first-
+        # or second-person party, so a contest of
+        # two world parties keeps its lookup.
+        if re.search(
+                r"\bwho(?:'s|\s+is)\s+got\s+more\s+"
+                r"[a-z]+\b[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        # A13, the comparative-NOUN trait (v1.2.28,
+        # gate #25, FIX A3): the trait frame above
+        # hears the comparative as a bare count
+        # ("got MORE patience"), and gate #25 wore
+        # the same trait as a noun phrase — "who's
+        # got THE BETTER MEMORY, you or me?" —
+        # where the comparative is an adjective in
+        # front of the trait noun and the frame's
+        # "more" never appears. The trait was
+        # never the word "more": it is the pair
+        # compared on a quality, and the quality
+        # wears either dress. The frame hears the
+        # article dress — got the <comparative or
+        # superlative> <noun> — with the same party
+        # requirement, so the discriminator holds
+        # by the chairs exactly as before: "who's
+        # got the better record, the Chiefs or the
+        # Bills?" seats two world parties, names
+        # neither me nor you, and keeps its lookup.
+        if re.search(
+                r"\bwho(?:'s|\s+is)\s+got\s+the\s+"
+                r"(?:[a-z]+(?:er|est)|better|worse|"
+                r"best|worst)\s+[a-z]+\b"
+                r"[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        if re.search(
+                r"\bwho(?:'s|\s+is)\s+"
+                r"(?:gonna|going\s+to)\s+"
+                r"[a-z]+\b[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        if re.search(
+                r"\bwho\s+will\s+[a-z]+\b"
+                r"[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        # A13, the MODAL dress (v1.2.28, gate #25,
+        # FIX A3): the future frames above hear the
+        # contest decided by gonna / going to /
+        # will, and gate #25 decided it by the
+        # modal instead — "who WOULD WIN, me or a
+        # double shift?" A hypothetical contest
+        # between the pair is the same banter as a
+        # scheduled one: no fixture list carries
+        # it and no result settles it, in any
+        # tense. The frame hears would / could /
+        # 'd with the same party requirement, so
+        # "who would win, the Chiefs or the
+        # Bills?" — two world parties, a real
+        # hypothetical a preview could argue —
+        # names neither me nor you and keeps its
+        # lookup.
+        if re.search(
+                r"\bwho\s+(?:would|could)\s+"
+                r"[a-z]+\b[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        # A13, the SHALL dress (v1.2.29, gate #26,
+        # FIX A7): the modal frame above hears the
+        # contest decided by would / could, and
+        # gate #26 decided it by the one modal the
+        # set had not admitted — "who SHALL win,
+        # me or this shift?" A modal is a modal:
+        # the hypothetical contest between the
+        # pair is the same banter in shall's dress
+        # as in would's, no fixture list carries
+        # it in any of them, and the frame hears
+        # shall with the same party requirement —
+        # "who shall win, the Chiefs or the
+        # Bills?" seats two world parties, names
+        # neither me nor you, and keeps its
+        # lookup. The shall tail joins the vs
+        # frames' tail sets and the splitter
+        # guard's set below in the same round: a
+        # tail the claim hears whole must never
+        # be carved off and researched alone
+        # (gate #25's standing lesson).
+        if re.search(
+                r"\bwho\s+shall\s+"
+                r"[a-z]+\b[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            # The outcome-verb slot, opened
+            # (v1.2.30, gate #27, FIX A6): the
+            # modal frames heard the contest
+            # decided by WIN and LOSE, and gate
+            # #27 decided it by the next verb
+            # over — "who shall PREVAIL, you or
+            # me", "who will PREVAIL…" — researched
+            # in every modal. The verb was never
+            # the claim: the claim is the pair in
+            # the chairs under a modal's outcome
+            # question, and whatever verb fills
+            # the outcome slot (win, prevail, come
+            # out ahead — the phrase's first word
+            # fills the slot and the party frame
+            # reads the rest) is the contest's.
+            # The discriminator is unchanged and
+            # structural: the parties must include
+            # the first or second person, so "who
+            # will prevail, the Chiefs or the
+            # Bills?" seats two world parties and
+            # keeps its lookup. The gonna / will /
+            # would / could frames above and the
+            # who'd frame below hear the same open
+            # slot.
+            return True
+        if re.search(
+                r"\bwho'd\s+[a-z]+\b"
+                r"[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        # A13, the BARE PRESENT dress (v1.2.31,
+        # gate #28, FIX A6): the frames above hear
+        # the contest under a modal or a future
+        # marker — gonna, will, would, shall, 'd —
+        # and gate #28 ran the same contest in the
+        # plain present tense, where no marker
+        # stands in front of the outcome verb at
+        # all: "who COMES OUT ON TOP, you or me",
+        # "who CAVES FIRST, me or drew", "who
+        # WINS, me or drew" all researched, while
+        # their modal twins ("who WILL come out on
+        # top", "who shall prevail") claimed. A
+        # marker was never the claim: the claim is
+        # the pair (or the user's circle) seated in
+        # the chairs under an outcome question, in
+        # whatever tense the question wears — the
+        # outcome slot is open (wins, caves, comes
+        # out on top — the phrasal dresses carry
+        # their particle inside the frame), and the
+        # discriminator is unchanged and
+        # structural: a first- or second-person
+        # party must stand in a chair, so "who
+        # wins, the chiefs or the bills?" seats two
+        # world parties and keeps its lookup. The
+        # bare tails join the splitter guard's set
+        # in the same round: a tail the claim hears
+        # whole must never be carved off and
+        # researched alone.
+        if re.search(
+                r"\bwho\s+[a-z]+\b"
+                r"(?:\s+(?:out|first|ahead|behind))?"
+                r"(?:\s+on\s+top)?"
+                r"[^.?!]{0,48}?"
+                r"\b(?:me\s+or|or\s+me|you\s+or|"
+                r"or\s+you)\b", low):
+            return True
+        # A13, the POSSESSIVE chair (v1.2.27, gate
+        # #24, FIX A3): the vs frames above seat
+        # the pair in the chairs by pronoun, and
+        # gate #24 seated the user by his
+        # POSSESSION instead — "my cooking vs
+        # Drew's — who's better?" — where the
+        # user's side of the contest is his own
+        # work wearing his possessive, and the
+        # tail is a comparative, not a contest
+        # word. The claim is the same contest:
+        # a vs-frame whose near chair is the
+        # user's own ("my <thing>") closed by a
+        # contest or comparative tail is a
+        # comparison the pair judges itself. The
+        # discriminator holds by the chairs:
+        # "Denver vs OKC — which is bigger?" seats
+        # two world parties, names no possessive
+        # chair, and keeps its lookup.
+        if re.search(
+                r"\bmy\s+[a-z']+\s+(?:vs\.?|versus)\b"
+                r"[^.?!]*\b(?:who(?:'s|\s+is)\s+"
+                r"(?:better|worse|winning|losing|"
+                r"ahead|up)|who\s+wins|"
+                r"who\s+you\s+got|"
+                r"who(?:'s|\s+is)\s+got\s+more\b|"
+                r"who(?:'s|\s+is)\s+\w+er\b|"
+                r"who\s+(?:would|could|shall)\s+"
+                r"[a-z]+\b|"
+                r"who'd\s+[a-z]+\b)", low):
+            return True
+        # A13, the POSSESSIVE comparison (v1.2.27,
+        # gate #24, FIX A5c): the comparison frames
+        # above seat the pair themselves in the
+        # chairs ("who is taller, you or me?"), and
+        # gate #24 compared the pair's POSSESSIONS
+        # instead — "is my car OLDER THAN YOURS?"
+        # — where one party is the user's own
+        # thing and the other is the assistant's
+        # counterpart, named by the possessive
+        # "yours" (or "your <thing>"). Whose car
+        # is older, the user's or his assistant's,
+        # is a comparison between the pair's own
+        # estates; the assistant's car is not a
+        # fact of the world and the user's is a
+        # fact of his life, so no index settles
+        # it. The claim is the construction — "is
+        # my <thing> <comparative> than yours /
+        # your <thing>" — and the discriminator is
+        # the possessives: "is Denver bigger than
+        # OKC?" carries neither a "my" nor a
+        # "yours", names two world parties, and
+        # keeps its lookup.
+        if re.search(
+                r"\bis\s+my\s+[a-z']+\s+"
+                r"(?:\w+er|more\s+\w+|less\s+\w+)\s+"
+                r"than\s+(?:yours|your\s+[a-z']+)\b",
+                low):
+            return True
+        # The time idiom (v1.2.18, gate #15, FIX A5):
+        # "do you have a minute?" was documented at
+        # v1.2.14 as unclaimed-but-model-lane — an
+        # attention ask, not a possession reading, so
+        # A15 below leaves it out of its noun set on
+        # purpose. Gate #15 found the GOT variant
+        # ("do you got a minute?") does not get the
+        # model lane at all: it RESEARCHES. An idiom
+        # family that leaks in one dress is claimed in
+        # every dress — have / got, asked of the
+        # assistant or trailing bare ("got a second?")
+        # — as the conversational attention ask it is.
+        # This supersedes the v1.2.14 unclaimed note
+        # for this one family (the v1.2.17 suite's
+        # not-claimed pin for the minute form is
+        # re-pinned with the reason recorded there).
+        if re.search(
+                r"\b(?:do\s+you|you)\s+(?:have|got)\s+a\s+"
+                r"(?:minute|second|moment)\b"
+                r"|^(?:got|have)\s+a\s+(?:minute|second|"
+                r"moment)\b", low):
+            return True
+        # A18 — rhetorical address (v1.2.19, gate #16,
+        # FIX A2): the whole-turn forms of the tags the
+        # clause guard now refuses standalone. "can you
+        # believe it?" standing alone researched on its
+        # can- shape, though it asks the assistant to
+        # REACT, not to fetch; the frame is end-anchored
+        # to the tag's own objects (it / that / this),
+        # so an incredulity question with a world object
+        # ("can you believe the store is still open?")
+        # keeps its own routing. "can you imagine …" is
+        # the creative ask: whatever scenario follows,
+        # the user is asking the MODEL to picture it —
+        # the chat lane is where imagining happens, and
+        # no search result imagines anything. (The
+        # understanding tags — "you know what I mean?",
+        # "you feel me?" — never needed a claim: no
+        # lookup shape fires on them.)
+        if re.search(
+                r"\b(?:can|could|would)\s+you\s+believe\s+"
+                r"(?:it|that|this)\s*$", low):
+            return True
+        # A18, the content-bearing believe (v1.2.22,
+        # gate #19, FIX A8): the frame above heard
+        # the bare tag ("can you believe it?"), and
+        # gate #19 watched the same incredulity
+        # carrying a whole clause about the user's
+        # own life — "can you believe Drew CALLED
+        # OUT again?" — researched whole: the
+        # clause's content is an event in the
+        # user's evening, involving a person in
+        # his life, and no index carries it. The
+        # claim keys on the clause's SUBJECT: the
+        # first person, a pronoun standing for a
+        # person in the user's life, the user's
+        # own circle in possessive dress ("my
+        # boss"), or a bare name-subject followed
+        # by its verb ("Drew called…") — a
+        # person, in every dress. The discriminator
+        # is the public subject: "can you believe
+        # THE ELECTION RESULTS?" opens its clause
+        # with the definite article of a public
+        # topic and keeps its lookup, exactly as
+        # "can you believe the store is still
+        # open?" always has.
+        if re.search(
+                r"\b(?:can|could|would)\s+you\s+believe\s+"
+                r"(?:that\s+)?"
+                r"(?:i|we|he|she|they|my\s+\w+)\b",
+                low):
+            return True
+        if re.search(
+                r"\b(?:can|could|would)\s+you\s+believe\s+"
+                r"(?:that\s+)?[a-z]+\s+"
+                r"(?:called|said|did|went|got|quit|"
+                r"left|showed|texted|asked|told|"
+                r"wants|wanted|needs|needed|thinks|"
+                r"is|was|has|had)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could)\s+you\s+imagine\b", low):
+            return True
+        # A20 — the monitoring service ask (v1.2.23,
+        # gate #20, FIX A5): "can you keep an eye on
+        # the time for me?", "can you watch the
+        # clock?", "keep track of my shift for me"
+        # ask the assistant to DO a continuing piece
+        # of attention work — a service performed in
+        # this conversation, over time. Gate #20
+        # watched the time form researched: a search
+        # cannot keep an eye on anything for anyone,
+        # and the can-you shape fired with no family
+        # claiming the ask. The claim keys on the
+        # monitoring construction itself — keep an
+        # eye on / keep track of / watch the time or
+        # clock, addressed to the assistant or
+        # trailing a "for me" — whatever is being
+        # watched: the object is the user's own
+        # evening (his time, his shift, his ride),
+        # and the watching is the pair's business.
+        # A world object under a different verb keeps
+        # its routing untouched: nothing here reaches
+        # "can you watch the game with me?" (the
+        # shared-experience family) or a lookup about
+        # keeping watch in general.
+        if re.search(r"\bkeep\s+an\s+eye\s+on\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|could|will|would)\s+you\s+"
+                r"(?:keep\s+track\s+of|watch\s+"
+                r"(?:the\s+)?(?:time|clock)|"
+                r"keep\s+an\s+eye\s+on)\b", low):
+            return True
+        if re.search(
+                r"\bkeep\s+track\s+of\b[^.?!]*"
+                r"\bfor\s+me\b", low):
+            return True
+        # A20, the monitoring frame's other dress
+        # (v1.2.24, gate #21, FIX A4): "let me know
+        # when it's 8" asks the assistant to watch
+        # for a STATE — a clock reading, a done-ness
+        # — and speak when it arrives. The frame is
+        # the same continuing-attention service as
+        # the forms above, in notify dress: a notify
+        # verb (let me know / tell me / notify me /
+        # alert me) + "when" + a condition clause
+        # whose subject is the state itself ("it's
+        # 8", "it is done"). The condition clause is
+        # not a fact to fetch — there is nothing to
+        # look up in "it's 8" — and the background-
+        # task door now refuses the same frame (see
+        # _extract_background_request), so the turn
+        # is claimed here and accepted in the chat
+        # lane. This dress claims only the it-state
+        # forms; a notify ask about a WORLD event
+        # ("let me know when the store opens") is
+        # not claimed by the dress, but the
+        # background-task door refuses it as a job
+        # on the same monitoring reading (its
+        # clause is a condition too), so no
+        # research is spawned on it either.
+        if re.search(
+                r"\b(?:let\s+me\s+know|tell\s+me|"
+                r"notify\s+me|alert\s+me)\s+when\s+"
+                r"(?:it'?s|it\s+is)"
+                r"(?:\s+(?:\d|am|pm|done|ready|time|"
+                r"late|over|finished)\b|\s*$)", low):
+            return True
+        # A21 — the permission opener (v1.2.24, gate
+        # #21, FIX A7): "can I vent for a sec?",
+        # "can I ask you something?", "can I tell
+        # you something?", "mind if I vent?", "can I
+        # run something by you?" — the user asks the
+        # CONVERSATION's permission to use it. The
+        # turn is addressed to the assistant, its
+        # content is the speech act it announces,
+        # and no index entry grants or refuses it;
+        # gate #21 watched the vent and ask-you
+        # forms web-searched whole. The claim keys
+        # on the opener construction: a permission
+        # modal + first person + a SOCIAL /
+        # COMMUNICATIVE verb (vent, ask, tell, talk,
+        # share, run by) whose object is the
+        # assistant or an indefinite something —
+        # never a world object. The discriminator is
+        # the verb class: "can I get a refund at
+        # Walmart?" asks after a store's policy, a
+        # fact of the world, and its verb (get) is
+        # no opener verb — it keeps its lookup. An
+        # opener whose object is a full embedded
+        # question ("can I ask you what time the
+        # store closes?") is likewise outside: the
+        # ask-you frame hears only the indefinite
+        # objects (something / a question / one
+        # thing …), so the embedded lookup keeps
+        # its own path.
+        if re.search(
+                r"\bcan\s+i\s+(?:vent\b|"
+                r"ask\s+you\s+(?:something|anything|"
+                r"a\s+question|a\s+quick\s+question|"
+                r"one\s+thing|a\s+favor)\b|"
+                r"tell\s+you\s+(?:something|anything|"
+                r"a\s+secret|one\s+thing)\b|"
+                r"talk\s+to\s+you\b|"
+                r"share\s+(?:something|anything)\b|"
+                r"run\s+(?:something|anything|this|"
+                r"that|it)\s+by\s+you\b|"
+                r"get\s+something\s+off\s+my\s+chest\b)",
+                low):
+            return True
+        if re.search(
+                r"\bmind\s+if\s+i\s+(?:vent|ask|tell|"
+                r"talk|share)\b", low):
+            return True
+        # A21, the IDIOM and HONESTY dresses
+        # (v1.2.25, gate #22, FIX A3): the frames
+        # above hear the opener's literal verbs,
+        # and gate #22 walked the same ask in the
+        # two dresses speech actually wears — the
+        # idiom ("can I PICK YOUR BRAIN?", "can I
+        # BEND YOUR EAR?"), whose verb phrase names
+        # no communicative act literally, and the
+        # honesty opener ("can I BE HONEST with
+        # you?", "let me be real with you"), which
+        # asks permission to change register rather
+        # than to perform an act at all. Both are
+        # the opener construction — a communicative
+        # act whose only audience is the assistant —
+        # and no index grants either. The
+        # discriminator is the idiom's object:
+        # "can I pick UP my order early?" is a
+        # store's policy question, not an idiom —
+        # the idiom's object is the assistant's own
+        # body part in possessive dress (YOUR
+        # brain, YOUR ear), and the pickup's object
+        # is the user's order.
+        if re.search(
+                r"\bcan\s+i\s+(?:pick\s+your\s+brain|"
+                r"bend\s+your\s+ear)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|may)\s+i\s+be\s+"
+                r"(?:honest|real|frank|candid|open|"
+                r"direct)\s+with\s+you\b", low):
+            return True
+        if re.search(
+                r"\blet\s+me\s+be\s+"
+                r"(?:honest|real|frank|candid)\b",
+                low):
+            return True
+        # A21 by CONSTRUCTION (v1.2.26, gate #23,
+        # FIX A1): three gates in a row walked the
+        # opener one verb past whatever list was
+        # written — #21 the bare forms, #22 the
+        # idiom and honesty dresses, #23 the
+        # phrasal dresses ("can I BOUNCE SOMETHING
+        # OFF YOU?", "can I RUN AN IDEA BY YOU?")
+        # — because the claim was never the verb.
+        # The claim is the construction: a
+        # permission opener (can / may I, mind if
+        # I, let me) plus a communicative act whose
+        # verb phrase ENDS AT THE SECOND PERSON —
+        # the assistant is the act's audience or
+        # endpoint — with ANY verb and ANY object
+        # in between ("bounce something off you",
+        # "run an idea by you", "run something
+        # past you", "vent to you"). The frames
+        # above stay for the dresses that end
+        # elsewhere ("can I vent for a sec?" ends
+        # at the sec; "pick your brain" ends at
+        # the brain). The discriminator is
+        # structural, exactly as the construction
+        # states it: "can I bounce a check at this
+        # bank?" has no second-person endpoint and
+        # keeps its lookup, and an opener followed
+        # by a full embedded clause ("can I ask
+        # you what time the store closes?") does
+        # not END at the second person — the
+        # embedded question keeps its own path,
+        # as pinned since v1.2.24. The ditransitive
+        # dress is the same construction one word
+        # later: ANY verb + you + an INDEFINITE
+        # object ("can I shoot you a question?") —
+        # the object slot stays indefinite-only,
+        # so a definite embedded content ("ask you
+        # what time…") never matches it.
+        if re.search(
+                r"\b(?:can|may)\s+i\s+"
+                r"(?:[a-z']+\s+){0,6}?you$",
+                low):
+            return True
+        if re.search(
+                r"\bmind\s+if\s+i\s+"
+                r"(?:[a-z']+\s+){0,6}?you$",
+                low):
+            return True
+        if re.search(
+                r"\blet\s+me\s+"
+                r"(?:[a-z']+\s+){0,6}?you$",
+                low):
+            return True
+        if re.search(
+                r"\b(?:(?:can|may)\s+i|mind\s+if\s+i|"
+                r"let\s+me)\s+[a-z']+\s+you\s+"
+                r"(?:something|anything|a\s+question|"
+                r"a\s+quick\s+question|one\s+thing|"
+                r"a\s+favor|a\s+secret|a\s+message)\b",
+                low):
+            return True
+        # A21, the INDIRECT-OBJECT ditransitive and
+        # the OPINION ask (v1.2.27, gate #24, FIX
+        # A1): the construction above heard the act
+        # ENDING at the second person and the
+        # ditransitive with its object in a list,
+        # and gate #24 walked the same opener in
+        # the two orders English actually swaps
+        # between — the indirect-object order
+        # ("can I DROP YOU a line sometime?", "can
+        # I SEND YOU a text?"), where the assistant
+        # stands BEFORE the thing sent, and the
+        # opinion ask ("can I GET YOUR TAKE on
+        # something?", "can I get your opinion on
+        # this?"), where what is requested is the
+        # assistant's judgment itself. Both are
+        # the opener construction — a communicative
+        # act whose audience is the assistant — in
+        # another argument order, not another verb:
+        # the ditransitive frame therefore hears
+        # ANY verb + you + an INDEFINITE object
+        # (the article is the indefiniteness, so
+        # the object slot is open: a line, a text,
+        # a note, a heads-up), and the opinion
+        # frame hears get/have + your + a judgment
+        # noun. The discriminators are unchanged
+        # and structural: "can I drop my car off at
+        # the shop?" has no second person in any
+        # chair and keeps its lookup, and a
+        # definite embedded content after "you"
+        # ("ask you what time…") still matches
+        # nothing here.
+        if re.search(
+                r"\b(?:(?:can|may)\s+i|mind\s+if\s+i|"
+                r"let\s+me)\s+[a-z']+\s+you\s+"
+                r"(?:something|anything|one\s+thing|"
+                r"a\s+quick\s+question|"
+                r"an?\s+[a-z']+)\b", low):
+            return True
+        if re.search(
+                r"\b(?:can|may|could)\s+i\s+"
+                r"(?:get|have)\s+your\s+"
+                r"(?:take|opinion|thoughts|input|"
+                r"views?|advice|feedback|read)\b",
+                low):
+            return True
+        # A21, the opinion ask by CONSTRUCTION
+        # (v1.2.28, gate #25, FIX A2): the frame
+        # above hears the judgment nouns it lists,
+        # and gate #25 walked the same request one
+        # noun past the list — "can I get your
+        # PERSPECTIVE on something?" The noun was
+        # never the claim: the construction is —
+        # get / have + YOUR + a noun + ON / ABOUT
+        # + an indefinite (something / anything /
+        # this / that / it) — a request for the
+        # assistant's judgment ON a topic the user
+        # is about to raise, and the slot is open
+        # (the suite pins a nonsense noun: "can I
+        # get your floob on something?" claims,
+        # because asking for the assistant's floob
+        # on something is asking its judgment in
+        # every reading English gives it). The
+        # tail is the discriminator: the on-phrase
+        # must land on the indefinite, so a request
+        # for a world fact wearing the same verbs
+        # ("can I get your number on the website?",
+        # "can I get your address on file?") lands
+        # on a definite place or record, matches
+        # nothing here, and keeps its lookup. The
+        # noun slot allows its modifier ("your
+        # HONEST opinion on something?") — one or
+        # two words between "your" and the
+        # on-phrase, no more: the request is for
+        # a judgment, and its noun phrase is short.
+        if re.search(
+                r"\b(?:can|may|could)\s+i\s+"
+                r"(?:get|have)\s+your\s+"
+                r"(?:[a-z']+\s+){1,2}?"
+                r"(?:on|about)\s+"
+                r"(?:something|anything|this|that|"
+                r"it|one)\b",
+                low):
+            return True
+        # A22 — the social-evaluative too-frame
+        # (v1.2.24, gate #21, FIX A9): "is 3am too
+        # late to text Jesta?" asks the assistant's
+        # judgment on the user's own SOCIAL move —
+        # the hour is his, the person is his, the
+        # propriety is a matter of the pair's norms,
+        # and gate #21 watched it researched while
+        # its advice-dress sibling ("should I text
+        # Jesta back?", held since gate #18) stayed
+        # home. The claim is the evaluative frame
+        # (a time or "it" + too late / early / much /
+        # soon) closed by a PERSONAL SOCIAL ACTION —
+        # texting, calling, messaging a person in
+        # the user's life. The discriminator is the
+        # action's object class: "is it too late to
+        # book a flight?" names a world-logistics
+        # act (book is no social verb) and keeps its
+        # lookup.
+        if re.search(
+                r"\bis\s+(?:it\s+|this\s+|that\s+|"
+                r"now\s+)?"
+                r"(?:(?:\d[\d:]*(?:\s*(?:a\.?m\.?|"
+                r"p\.?m\.?))?|a\.?m\.?|p\.?m\.?)\s+)"
+                r"{0,2}"
+                r"too\s+(?:late|early|much|soon)\s+"
+                r"to\s+(?:text|call|message|dm|email|"
+                r"ask|tell|wake|visit|bother|invite|"
+                r"reply\s+to|respond\s+to)\b", low):
+            return True
+        # A19 — reflective self-assessment (v1.2.20,
+        # gate #17, FIX A5): "is it weird that I talk
+        # to you more than most people?" asks for a
+        # judgment on the user's own relationship with
+        # the assistant — the habit being assessed is
+        # a habit OF TALKING TO THE ASSISTANT, and the
+        # assessor being asked is the assistant itself.
+        # Gate #17 watched it researched: the "is it"
+        # shape fired and no family claimed the turn,
+        # because the subject is the dummy "it" and the
+        # relationship content rides in the subordinate
+        # clause. The family keys on the three elements
+        # together: an evaluative predicate (weird /
+        # normal / okay / strange / sad …), a
+        # first-person habit, and the second person as
+        # the habit's object — the habit must INVOLVE
+        # the assistant. The discriminator is the
+        # habit's object: "is it normal for a cat to
+        # sleep 16 hours?" assesses a third party's
+        # nature, names no first person and no "you",
+        # and keeps its world lookup; "is it weird
+        # that my cat sleeps all day?" has the frame
+        # but the habit is the cat's, not the user's
+        # with the assistant, and is likewise untouched.
+        _eval = (r"(?:weird|normal|okay|ok|strange|odd|"
+                 r"sad|bad|wrong|unhealthy|silly|creepy)")
+        if re.search(
+                r"\bis\s+it\s+" + _eval + r"\s+that\s+"
+                r"i\b[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bis\s+it\s+" + _eval + r"\s+"
+                r"(?:of\s+me\s+)?to\s+"
+                r"(?:\w+\s+){0,5}?\byou\b", low):
+            return True
+        if re.search(
+                r"\bam\s+i\s+(?:weird|strange|odd|crazy|"
+                r"silly)\s+(?:for|because|that)\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+think\s+it(?:'s|\s+is)\s+"
+                + _eval + r"\s+that\s+i\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        # A19, the nominalized relationship
+        # (v1.2.21, gate #18, FIX A3): the frames
+        # above key on a first-person HABIT with
+        # the assistant as its object ("that I
+        # TALK TO you"), and gate #18 walked the
+        # same assessment with the relationship
+        # itself as the clause's content — "is it
+        # sad that YOU'RE MY MAIN COMPANY some
+        # nights?" — where the assistant is the
+        # that-clause's SUBJECT and the
+        # relationship is a noun ("my main
+        # company", "my best friend", "the one I
+        # talk to"), not a habit verb. The target
+        # is identical: a judgment on what the
+        # assistant IS to the user. The frame keys
+        # on the evaluative + "that you're my …"
+        # / "that you're the one …" — the
+        # possessive is the user's, so the clause
+        # is about HIS relationship by
+        # construction. The discriminator holds:
+        # "is it weird that cats sleep so much?"
+        # has a third-party subject in the clause,
+        # no "you're", and keeps its lookup.
+        if re.search(
+                r"\bis\s+it\s+" + _eval + r"\s+that\s+"
+                r"you(?:'re|\s+are)\s+"
+                r"(?:my|the\s+(?:one|first|only|main|"
+                r"last))\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+think\s+it(?:'s|\s+is)\s+"
+                + _eval + r"\s+that\s+"
+                r"you(?:'re|\s+are)\s+"
+                r"(?:my|the\s+(?:one|first|only|main|"
+                r"last))\b", low):
+            return True
+        # A19 completed by its evaluative frame
+        # (v1.2.22, gate #19, FIX A2): the frames
+        # above keyed the reflective claim on a
+        # first-person HABIT with the assistant as
+        # its object and on the nominalized
+        # relationship, and gate #19 walked three
+        # more dresses of the same assessment past
+        # them — the superlative-relative (covered
+        # by the widening above: "you're the FIRST
+        # ONE I tell things" is the nominalized
+        # relationship with a superlative in the
+        # noun's chair), the MIND form ("do you
+        # MIND that I talk to you so much?" — the
+        # assessment asked as the assistant's own
+        # attitude toward the habit, so the
+        # assistant is the judge the frame names),
+        # and the PERMISSION if-form ("is it okay
+        # IF I KEEP VENTING?" — the habit rides in
+        # an if-clause, in gerund dress, with its
+        # object left implicit because the speech
+        # act itself supplies it: he is venting
+        # TO the assistant, in this conversation).
+        # The claim is the evaluative frame plus
+        # relationship content in any of these
+        # dresses; the discriminator is unchanged
+        # — an evaluative question whose content
+        # is a third party or the world ("is it
+        # weird that cats sleep so much?") names
+        # no first person, no "you're", and no
+        # habit of the pair's, and keeps its
+        # lookup.
+        if re.search(
+                r"\bdo\s+you\s+mind\s+(?:that|if)\s+"
+                r"i\b[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bis\s+it\s+" + _eval + r"\s+if\s+"
+                r"i\s+(?:keep\s+|start\s+|continue\s+)?"
+                r"[a-z]+ing\b", low):
+            return True
+        if re.search(
+                r"\bis\s+it\s+" + _eval + r"\s+if\s+"
+                r"i\b[^.?!]*\byou\b", low):
+            return True
+        # A19 by CONTENT (v1.2.23, gate #20, FIX A1):
+        # the frames above keyed the reflective claim
+        # on two word LISTS — an evaluative adjective
+        # set and an attitude verb set — and gate #20
+        # walked the same assessment past both lists'
+        # edges three times in one sweep: "is it DUMB
+        # that I get nervous talking to people BUT NOT
+        # YOU?" (an adjective off the list, and the
+        # assistant standing in an exception clause,
+        # not in the habit's object chair), "do you
+        # JUDGE me for venting?" (an attitude verb off
+        # its list), "is it TOO MUCH that I ask you
+        # everything?" (an evaluative phrase off the
+        # list, the assistant squarely the habit's
+        # object). The claim was never the words: it
+        # is the evaluative or attitude QUESTION FORM
+        # plus RELATIONSHIP CONTENT — a first-person
+        # habit or experience whose content involves
+        # the assistant in ANY syntactic position
+        # (object, exception clause, attitude subject,
+        # experiencer). The adjective and verb slots
+        # below are therefore OPEN — any word fills
+        # them — and the content clause does the
+        # discriminating: it must name the first
+        # person AND the assistant. The discriminator
+        # is unchanged and structural: an evaluative
+        # question whose content is the world ("is it
+        # dumb that the store closes early?", "is it
+        # weird that cats sleep so much?") names
+        # neither the first person nor "you" in its
+        # clause and keeps its lookup; a first-person
+        # habit that never involves the assistant
+        # ("is it normal that I sleep all day?") is
+        # likewise untouched — the pair is the content,
+        # or it is not this family.
+        if re.search(
+                r"\bis\s+it\s+(?:too\s+)?[a-z]+"
+                r"(?:\s+[a-z]+)?\s+that\s+"
+                r"(?:\w+\s+){0,3}?"
+                r"(?:i|me|my|we|us)\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bis\s+it\s+(?:too\s+)?[a-z]+"
+                r"(?:\s+[a-z]+)?\s+that\s+"
+                r"you(?:'re|\s+are)\s+"
+                r"(?:my|the\s+(?:one|first|only|main|"
+                r"last))\b", low):
+            return True
+        if re.search(
+                r"\bis\s+it\s+(?:too\s+)?[a-z]+"
+                r"(?:\s+[a-z]+)?\s+if\s+i\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bam\s+i\s+[a-z]+\s+"
+                r"(?:for|because|that)\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+think\s+it(?:'s|\s+is)\s+"
+                r"(?:too\s+)?[a-z]+(?:\s+[a-z]+)?\s+"
+                r"that\s+(?:\w+\s+){0,3}?"
+                r"(?:i|me|my|we|us)\b"
+                r"[^.?!]*\byou\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+[a-z]+\s+me\s+"
+                r"(?:for|when|because|that)\b", low):
+            return True
+        # A19, the BARE attitude form (v1.2.24, gate
+        # #21, FIX A1): the frame above keys on the
+        # attitude verb PLUS a trailing reason clause
+        # ("do you judge me FOR venting?"), and gate
+        # #21 walked the same question with the tail
+        # left off — "do you judge me?", "do you
+        # SECRETLY judge me?", "do you resent me?",
+        # "do you blame me?" — all researched, though
+        # the web holds no one's attitude toward the
+        # asker, least of all the assistant's. The
+        # tail was never the claim: the construction
+        # is SECOND PERSON subject + attitude verb +
+        # FIRST PERSON object. The verb slot is open
+        # by construction — the class it names is
+        # "verbs that take a person as their object
+        # with an evaluative stance" (judge, resent,
+        # blame, mind, like, trust, miss, know …),
+        # and any word standing in the verb's chair
+        # of THIS frame is being used as one, because
+        # the frame's other two chairs fix the
+        # reading: the question is the assistant's
+        # stance toward the user, in any adverb's
+        # company ("secretly", "ever", "really" —
+        # up to two pre-verb words, none of them a
+        # pronoun or determiner, so a third party
+        # can never slip into the subject's chair:
+        # "do you think he likes me?" keeps its own
+        # family's reading, the embedded subject
+        # breaking this frame on its pronoun).
+        if re.search(
+                r"\bdo\s+you\s+"
+                r"(?:(?!(?:i|you|he|she|it|we|they|"
+                r"me|my|your|his|her|their|the|a|an)\b)"
+                r"[a-z]+\s+){0,2}?"
+                r"[a-z]+\s+me\b", low):
+            return True
+        # A19, the NEGATED reflective musing
+        # (v1.2.30, gate #27, FIX A1a): the frames
+        # above hear the reflective assessment in
+        # its positive dress ("is it weird that I
+        # talk to you…"), and gate #27 wore it
+        # negated and subject-less — "isnt it wild
+        # how fast this year went" — a musing on
+        # the user's own year, researched whole:
+        # the v1.2.29 negated-auxiliary shape's
+        # fence excluded "it" (its weather and
+        # reflective dresses were the stated
+        # reason), but no reflective frame heard
+        # the how-clause dress, so the shape's
+        # live words won by default. The
+        # construction is the musing itself:
+        # negated aux + it + an evaluative word +
+        # a how-clause anchored to the user's own
+        # life — his year, his time, his first
+        # person standing in the clause. The
+        # anchor is the fence, both directions: a
+        # how-clause about the WORLD ("isn't it
+        # amazing how tall the Eiffel Tower is?")
+        # names no span of his life and no first
+        # person, and keeps its own routing.
+        if re.search(
+                r"\b(?:isn't|aren't|wasn't|weren't)\s+"
+                r"it\s+[a-z]+\s+how\s+"
+                r"[^.?!]*\b(?:this\s+(?:year|month|"
+                r"week)|my\s+(?:life|year|time)|"
+                r"i\b|me\b|my\b|we\b|us\b|"
+                r"time\s+(?:flies|flew|went|goes|"
+                r"passes|passed))\b", low):
+            return True
+        # A15 — the assistant's own possessions and
+        # adjective facts (v1.2.14, gate #11, FIX A2 + the
+        # A1 mirror): two shapes A14's possessive frames
+        # never covered. (1) The possession yes/no — "do
+        # you have a car?" asks whether the ASSISTANT has
+        # a thing of its own; it carries no "your <noun>"
+        # for A14 to see, and the aux-initial shape
+        # dragged it into web search, which knows nothing
+        # about the assistant's garage. The claim is
+        # pinned to possession-state readings: the noun
+        # must be a thing of the assistant's own life (a
+        # vehicle, a home, pets, family, a phone of its
+        # own) — the service asks keep their routing:
+        # "do you have the time?" is the time lane (the
+        # frame needs an indefinite article, and "the"
+        # is not one), "do you have a minute?" names no
+        # possession — the idiom is claimed as an
+        # attention ask by its own family above since
+        # v1.2.18 (gate #15, FIX A5), not here — "do you
+        # have a recipe for pancakes?" is a world/task
+        # ask the model lane serves, and "do you have a
+        # phone number for …?" is a lookup about a third
+        # party — the phone's negative lookahead keeps it
+        # out. (2) The adjective fact in mirror — "what
+        # color is your car?" is P10's construction with
+        # the assistant as the instance's owner, under the
+        # same world-anchor test ("what color is your
+        # country's flag?" keeps its lookup).
+        _poss = (
+            r"car|truck|house|home|apartment|flat|condo|"
+            r"pets?|cats?|dogs?|phone(?!\s+number)|"
+            r"computer|laptop|bike|bicycle|motorcycle|"
+            r"family|brother|sister|mom|dad|mother|father|"
+            r"parents?|kids?|children|son|daughter|job|"
+            r"guitar|girlfriend|boyfriend|partner|wife|"
+            r"husband|spouse|best\s+friends?|friends?|"
+            # The role / relation nouns (v1.2.17, gate
+            # #14, FIX A4): the class above enumerated
+            # the assistant's THINGS and kin, and "do you
+            # have a boss?" — a question about the
+            # assistant's place in a hierarchy, the same
+            # target as "do you have a job?" — fell one
+            # noun past the set into web search. The
+            # roles the assistant could stand in relation
+            # to (a boss over it, a maker behind it, a
+            # team around it) are the same construction:
+            # a possession-state reading about the
+            # assistant's own life. The service-ask
+            # exclusions are unchanged and still pinned:
+            # none of these nouns is a recipe, a phone
+            # number for a third party, or the time.
+            r"boss|manager|supervisor|employer|creator|"
+            r"owner|maker|team|coworkers?|colleagues?|"
+            r"employees?")
+        if re.search(
+                r"\b(?:do|does|did)\s+you\s+(?:have|own)\s+"
+                r"(?:a\s+|an\s+|any\s+)?(?:" + _poss + r")\b",
+                low):
+            return True
+        if re.search(
+                r"\bhave\s+you\s+(?:got|ever\s+had)\s+"
+                r"(?:a\s+|an\s+)?(?:" + _poss + r")\b",
+                low):
+            return True
+        _m = re.search(
+            r"\b(?:what|which)\s+(?:color|colour|size|"
+            r"type|kind|sort|brand|make|model|breed|"
+            r"shape)\s+(?:is|are|was|were)\s+your\s+"
+            r"([a-z]+)", low)
+        if _m and not cls._is_world_anchor_noun(_m.group(1)):
+            return True
+        # A16 — app-meta / assistant-self (v1.2.15, gate
+        # #12, FIX A1): questions about the APP ITSELF —
+        # its version, its recency, the model it is
+        # running, its origin, its self-capability. Gate
+        # #12 found NO family for them at all: the origin
+        # frames stopped at "who made YOU", so one step to
+        # the side — "who made this app?", "what version
+        # are you?", "when were you last updated?", "what
+        # model are you running?", "can you update
+        # yourself?" — every one walked into web search,
+        # which cannot know any of it (and for the model
+        # question, the standing rule is that the app
+        # answers with the ACTIVE model from its own
+        # attribution, never a search result). The target
+        # is the app/assistant in every dress, so the
+        # claim lives here with the other assistant
+        # families. Serving: the version and the active
+        # model have local sources of truth and are
+        # served deterministically (see
+        # _app_meta_facts_answer); recency, origin, and
+        # self-capability carry none, so the claim is
+        # what they get — the conversation answers them
+        # honestly instead of a search inventing a date
+        # or a maker.
+        if re.search(
+                r"\bwhat\s+version\s+(?:are\s+you|is\s+this|"
+                r"am\s+i\s+(?:running|using)|do\s+you)\b"
+                r"|\bwhich\s+version\s+(?:are\s+you|"
+                r"is\s+this)\b"
+                r"|\bwhat(?:'s| is)\s+your\s+version\b", low):
+            return True
+        if re.search(
+                r"\bwhen\s+were\s+you\s+(?:last\s+)?updated\b"
+                r"|\bwhen\s+did\s+you\s+(?:come\s+out|"
+                r"get\s+(?:released|updated))\b"
+                r"|\bwhen\s+was\s+your\s+(?:last\s+update|"
+                r"release)\b", low):
+            return True
+        if re.search(
+                r"\bwhat\s+model\s+(?:are\s+you|is\s+this|"
+                r"is\s+active|is\s+running|is\s+loaded|"
+                r"am\s+i)\b"
+                r"|\bwhich\s+model\s+(?:are\s+you|is\s+this)\b"
+                r"|\bwhat\s+(?:llm|brain)\s+(?:are\s+you|"
+                r"is\s+this)\b"
+                r"|\bare\s+you\s+(?:a\s+|an\s+)?"
+                r"(?:llama|gemini|gpt|claude|deepseek|"
+                r"mistral|qwen|gemma|phi)\b", low):
+            return True
+        if re.search(
+                r"\bwho\s+(?:made|created|built|developed|"
+                r"designed|wrote|programmed)\s+"
+                r"(?:this\s+app|the\s+app|this\s+program|"
+                r"this\s+software)\b"
+                r"|\bwho(?:'s| is)\s+behind\s+"
+                r"(?:this\s+app|the\s+app|this\s+program)\b",
+                low):
+            return True
+        if assistant_names:
+            _alt = "|".join(
+                re.escape(n) for n in sorted(
+                    assistant_names, key=len, reverse=True))
+            if re.search(
+                    r"\bwho\s+(?:made|created|built|"
+                    r"developed|designed)\s+(?:"
+                    + _alt + r")\b"
+                    r"|\bwho(?:'s| is)\s+behind\s+(?:"
+                    + _alt + r")\b", low):
+                return True
+        if re.search(
+                r"\b(?:can|could|will|would)\s+you\s+"
+                r"(?:update|upgrade|improve|teach)\s+"
+                r"yourself\b"
+                r"|\bdo\s+you\s+(?:update|upgrade)\s+"
+                r"(?:yourself|on\s+your\s+own|automatically)\b"
+                r"|\bcan\s+you\s+(?:learn|teach\s+yourself)\b"
+                r"|\bdo\s+you\s+learn\b", low):
+            return True
+        # A16b — app-meta generalized from forms to the
+        # app-self TARGET (v1.2.16, gate #13, FIX A1):
+        # gate #13 stepped ONE STEP to the side of every
+        # canonical A16 form and all eleven variants
+        # web-searched — version STATE ("are you the
+        # latest version?", "is there a newer version of
+        # you?"), ARCHITECTURE ("do you run locally or
+        # in the cloud?"), SIZE ("how big are you?"),
+        # LICENSING ("are you open source?"), project
+        # LINKS ("what's your GitHub?"), COST ("do you
+        # cost money?", "who pays for you?"), persona
+        # CONFIRMATION ("are you really Nova?"), and the
+        # model question in past tense and in the app's
+        # own synonym ("which brain are you on right
+        # now?"). The family was never the forms — it is
+        # the TARGET: a question whose subject is the
+        # assistant/app and whose topic is the app's own
+        # properties. The frames below key on that
+        # subject, in any wording. Serving discipline is
+        # unchanged: the version and the active model
+        # serve from their local sources of truth (the
+        # model serve now hears the synonyms and the
+        # past tense too — see _app_meta_facts_answer);
+        # the rest claim the chat lane honestly. The
+        # discriminators are the same words with a WORLD
+        # subject: "what's the latest iPhone version?",
+        # "is there a newer version of Windows?", "how
+        # big is the Eiffel Tower?" name no assistant
+        # subject and keep their lookup.
+        if re.search(
+                r"\bare\s+you\s+(?:the\s+)?(?:latest|newest|"
+                r"current|most\s+recent)\s+version\b"
+                r"|\bare\s+you\s+up\s+to\s+date\b"
+                r"|\bnewer\s+version\s+of\s+you\b"
+                r"|\bis\s+there\s+a\s+(?:newer|new|latest)\s+"
+                r"version\s+of\s+you\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+run\s+(?:locally|in\s+the\s+"
+                r"cloud|online|on\s+(?:my|this|the)\s+"
+                r"(?:machine|computer|pc|laptop))\b"
+                r"|\bwhere\s+do\s+you\s+run\b"
+                r"|\bare\s+you\s+(?:local|online|"
+                r"cloud[\s-]?based|locally\s+hosted|"
+                r"hosted\s+locally)\b", low):
+            return True
+        if re.search(
+                r"\bhow\s+(?:big|large)\s+are\s+you\b"
+                r"|\bhow\s+much\s+(?:space|room|storage|"
+                r"disk\s+space|memory|ram)\s+do\s+you\s+"
+                r"(?:take|use|need|take\s+up)\b", low):
+            return True
+        if re.search(r"\bare\s+you\s+open[\s-]?source\b",
+                     low):
+            return True
+        if re.search(
+                r"\bwhat(?:'s| is)\s+your\s+(?:github|repo|"
+                r"repository|website|source\s+code)\b"
+                r"|\bwhere(?:'s| is)\s+your\s+(?:github|"
+                r"repo|repository|source\s+code|code)\b"
+                r"|\bwhere\s+can\s+i\s+(?:see|find|get|"
+                r"download)\s+(?:your\s+)?"
+                r"(?:source\s+code|code|repo)\b", low):
+            return True
+        if re.search(
+                r"\bdo\s+you\s+cost\s+(?:money|anything)\b"
+                r"|\bhow\s+much\s+do\s+you\s+cost\b"
+                r"|\bwho\s+pays?\s+for\s+you\b"
+                r"|\bare\s+you\s+free\b"
+                r"|\bdo\s+i\s+(?:have\s+to\s+|need\s+to\s+)?"
+                r"pay\s+for\s+you\b", low):
+            return True
+        # The model question in any tense, and in the
+        # app's own synonyms (brain / engine): the serve
+        # reads the same attribution state whatever the
+        # wording (see _app_meta_facts_answer).
+        if re.search(
+                r"\b(?:what|which)\s+(?:model|brain|engine|"
+                r"llm)\s+(?:are\s+you|were\s+you|did\s+you|"
+                r"do\s+you)\b"
+                r"|\b(?:what|which)\s+(?:model|brain|engine)\s+"
+                r"(?:are\s+you|were\s+you)\s+(?:just\s+)?"
+                r"(?:using|running|on)\b", low):
+            return True
+        if assistant_names:
+            _alt = "|".join(
+                re.escape(n) for n in sorted(
+                    assistant_names, key=len, reverse=True))
+            # Persona confirmation — "are you really
+            # Nova?" asks the assistant to confirm its
+            # own name; the name IS the claim.
+            if re.search(
+                    r"\bare\s+you\s+(?:really\s+|truly\s+|"
+                    r"actually\s+|seriously\s+)?(?:"
+                    + _alt + r")\b"
+                    r"|\bis\s+your\s+name\s+(?:really\s+)?"
+                    r"(?:" + _alt + r")\b", low):
+                return True
+            # The app named as the subject of its own
+            # properties: "is Lumin open source?", "is
+            # there a newer version of Lumin?"
+            if re.search(
+                    r"\bis\s+(?:" + _alt + r")\s+"
+                    r"open[\s-]?source\b"
+                    r"|\bversion\s+of\s+(?:" + _alt + r")\b",
+                    low):
+                return True
+        # Platform availability (v1.2.18, gate #15,
+        # FIX A4): A16/A16b claimed the app's version
+        # STATE and its licensing, but "is there a
+        # version of you for Mac?" asks whether the app
+        # EXISTS somewhere — the same app-self target
+        # in the availability dress — and web-searched,
+        # though no page knows this app's builds better
+        # than the app. The frames key on the app as
+        # the thing being placed ("a version of you
+        # for …", "do you work/run on …", "are you on
+        # …", "can I get/install you on …") with a
+        # platform or device as the landing spot. The
+        # discriminators are the same frames with a
+        # world subject or a world errand: "do you
+        # work on weekends?" names no platform, and
+        # "is there a version of the song for radio?"
+        # has no "of you" to claim.
+        if re.search(
+                r"\bis\s+there\s+a\s+version\s+of\s+you\s+"
+                r"(?:for|on)\b"
+                r"|\ba\s+version\s+of\s+you\s+for\b"
+                r"|\bdo\s+you\s+(?:work|run)\s+on\s+"
+                r"(?:mac|windows|linux|android|ios|"
+                r"iphone|ipad|mobile|my\s+phone)\b"
+                r"|\bare\s+you\s+(?:on|available\s+"
+                r"(?:on|for)|compatible\s+with)\s+"
+                r"(?:mac|windows|linux|android|ios|"
+                r"iphone|ipad|mobile)\b"
+                r"|\bcan\s+i\s+(?:get|install|download|"
+                r"use|run|put)\s+you\s+on\b", low):
+            return True
+        return False
+
+    def _is_assistant_question(self, query: str) -> bool:
+        """True for a question addressed to the assistant about
+        itself or the relationship — the social counterpart of
+        _is_personal_question. Same discipline: a genuine command
+        (a reminder imperative) always wins, and the turn must be
+        question-shaped (a trailing "?" or a leading question
+        word), so a bare statement never matches."""
+        q = str(query or "").strip()
+        if not q:
+            return False
+        # v1.2.6: normalized view, as in _is_personal_question.
+        low = self._normalize_for_classification(q)
+        if self._REMINDER_VETO_RE.search(low):
+            return False
+        if not self._assistant_question_structure(
+                low, self._assistant_reference_names()):
+            return False
+        if q.endswith("?"):
+            return True
+        # The want-to-know frame, as in
+        # _is_personal_question (v1.2.9, FIX A3): "i'd
+        # like to know your name" is the name fact in a
+        # softer voice, and it is question-shaped for the
+        # same reason.
+        if re.match(
+                r"^i(?:\s+want\s+to|\s+wanna|\s+need\s+to|"
+                r"\s+would\s+like\s+to|'d\s+like\s+to)\s+know\b",
+                low):
+            return True
+        return bool(re.match(
+            r"^(?:what|what's|who|when|where|why|which|how|do|does|did|"
+            r"is|are|can|could|would|should|tell|will|have|"
+            # The v1.2.6 colloquial fragments carry no
+            # auxiliary and often no "?" — the fragment
+            # itself is the question shape.
+            r"you\s+(?:like|love|miss|trust|hate)\s+me|"
+            r"we\s+(?:friends?|best\s+friends?|buddies|pals|"
+            r"close|cool|bros|besties|homies))\b", low))
 
     # --- Profiles: the hard contracts + personal facts -------------
     # Dec 18, 2026 (foundation round): the parsing that used to live
@@ -7932,14 +17374,323 @@ class LuminAgent:
             "invent or guess a name."
         )
 
+    # Reported speech on the facts lane (v1.2.15, gate
+    # #12, FIX A2): gate #8's guard kept a third party's
+    # reported question out of RESEARCH, but the
+    # deterministic lane still ANSWERED it — "my mom
+    # keeps asking what's my name — she means HER name,
+    # what do I tell her?" was served "You're Jordan
+    # Ellis Parker.", the user's own name as the
+    # answer to a question the turn itself says is about
+    # the MOTHER. Two suppression rules, checked against
+    # the normalized view before any fact serves:
+    #
+    # (1) An explicit referent REASSIGNMENT is
+    # unconditional — "she means HER name", "asking for
+    # her": the speaker states in so many words that the
+    # fact being chased is not the user's, and no frame
+    # is needed for the serve to stay silent.
+    #
+    # (2) A reported-speech FRAME — a third-party
+    # subject (my mom, my brother, he, she, they …)
+    # governing an ask/say/know verb — suppresses the
+    # serve when the turn also carries an embedded
+    # first-person fact clause for it to govern.
+    #
+    # The user's own questions are untouched: a direct
+    # "what's my name?" carries no frame and serves as
+    # always, and "remind me what my name is" is the
+    # user's own command — no third-party subject
+    # governs it.
+    #
+    # The reassignment test (v1.2.16, gate #13, FIX
+    # A2): rule (2) as written could not tell gate
+    # #12's explicit reassignment from a reported
+    # question that is genuinely ABOUT THE USER —
+    # "my grandma asked what my name is — she keeps
+    # forgetting" lost its deterministic serve to the
+    # bare frame and got a generic shrug, though the
+    # turn's own grammar leaves the referent with the
+    # user (grandma forgets HIS name). Suppression now
+    # fires ONLY on (1) the explicit reassignment, or
+    # (2') a third-party ADVICE TAIL — "what do I tell
+    # her?" — where the user is relaying an answer to
+    # the third party, not asking for themselves. A
+    # reported frame whose embedded clause's referent
+    # the turn leaves with the user KEEPS its serve
+    # (see the reported/relay serve in
+    # _personal_identity_facts_answer): the user is the
+    # asker-by-proxy, and the fact is theirs.
+    _FACTS_REASSIGNMENT_RE = re.compile(
+        r"\b(?:she|he|they)\s+means?\s+(?:her|his|their)\b"
+        r"|\bmeans?\s+(?:her|his|their)\s+(?:own\s+)?name\b"
+        r"|\basking\s+(?:about|for)\s+"
+        r"(?:her|him|them|herself|himself)\b")
+    _FACTS_ADVICE_TAIL_RE = re.compile(
+        r"\bwhat\s+(?:do|should|can|could)\s+i\s+tell\s+"
+        r"(?:her|him|them)\b"
+        r"|\bwhat\s+to\s+tell\s+(?:her|him|them)\b")
+    _FACTS_REPORTED_FRAME_RE = re.compile(
+        r"\b(?:(?:my\s+)?(?:mom|mother|dad|father|brother|"
+        r"sister|kid|kids|son|daughter|child|children|"
+        r"friend|friends|boss|coworker|co-worker|"
+        r"colleague|grandma|grandmother|grandpa|"
+        r"grandfather|wife|husband|partner|teacher|"
+        r"neighbor|neighbour)|he|she|they)\b"
+        r"[^.?!]{0,40}?\b(?:keeps?\s+asking|asked|asks|"
+        r"asking|said|says|say|told\s+me|wants?\s+to\s+"
+        r"know|wondering|wondered|wants\s+me\s+to\s+ask)\b")
+    _FACTS_EMBEDDED_CLAUSE_RE = re.compile(
+        r"\bmy\s+(?:name|address|phone|number|job|"
+        r"schedule|age|birthday|location)\b"
+        r"|\bwhere\s+(?:do|does)\s+i\s+(?:live|work)\b"
+        r"|\bwho\s+am\s+i\b|\bhow\s+old\s+am\s+i\b")
+
+    # The embedded NAME clause in statement order —
+    # the form a reported or relayed question carries:
+    # "asked what my name is", "said to ask you who
+    # I am". The profile's own name patterns hear the
+    # question-order dresses; this is what lets the
+    # reported/relay serve below recognize the clause
+    # when the reassignment test leaves the referent
+    # with the user.
+    _FACTS_EMBEDDED_NAME_CLAUSE_RE = re.compile(
+        r"\bwhat\s+my\s+name\s+(?:is|was)\b"
+        r"|\bwho\s+i\s+am\b")
+
+    def _facts_reported_speech_suppressed(self, norm: str) -> bool:
+        """True when the deterministic personal-facts
+        serve must stay silent for this (normalized) turn
+        — see the FIX A2 notes above (v1.2.15, narrowed
+        by the v1.2.16 reassignment test). Suppression
+        routes the turn to the chat lane, which handles
+        the report with its context; it never routes it
+        to research (the routing guards already keep
+        reported speech out of the pipeline)."""
+        if self._FACTS_REASSIGNMENT_RE.search(norm):
+            return True
+        if self._FACTS_ADVICE_TAIL_RE.search(norm) and \
+                self._FACTS_EMBEDDED_CLAUSE_RE.search(norm):
+            return True
+        return False
+
     def _personal_identity_facts_answer(self, query: str):
         """The deterministic answer for the standard personal-fact
         families (name, location, job, schedule, pets), built from
         the structured user profile — one natural sentence, or None
         when the question is outside the families or the profile
         doesn't state the asked fact; the personal lane's model
-        path then answers as before."""
-        return self._profile_service().personal_facts_answer(query)
+        path then answers as before. The query is read through
+        the classification normalization (v1.2.6), so the slang
+        and filler forms the classifier now carves ("wut is my
+        name lol") resolve to the same fact."""
+        norm = self._normalize_for_classification(query)
+        # Reported speech (v1.2.15, gate #12, FIX A2): a
+        # third party's reported question, or an explicit
+        # referent reassignment, silences the serve — the
+        # fact belongs to someone else this turn.
+        if self._facts_reported_speech_suppressed(norm):
+            return None
+        # "tell me my name" (v1.2.10, gate #7, FIX A6):
+        # the imperative dress of the name fact. The
+        # profile core's patterns carry the question forms
+        # ("what's my name?"); the tell-me dress fell
+        # through to the generic model stub. The answer is
+        # the profile's own name sentence, built from the
+        # same stated fact; when the profile states no
+        # name, the fall-through below keeps the honest
+        # don't-know path.
+        if re.search(r"\btell\s+me\s+my\s+name\b", norm):
+            facts = self._user_identity_facts()
+            if facts and facts[0]:
+                return f"You're {facts[0]}."
+        # The reported / relayed serve (v1.2.16, gate
+        # #13, FIX A2): a reported frame whose embedded
+        # name clause survived the reassignment test
+        # above is a question ABOUT THE USER, asked by
+        # proxy — "my grandma asked what my name is —
+        # she keeps forgetting", "my mom said to ask you
+        # who I am". The clause rides in statement order
+        # ("what my name is", "who I am"), which the
+        # profile's question-order patterns do not hear,
+        # so the serve recognizes it here and answers
+        # with the same stated name fact. When the
+        # profile states no name, the fall-through keeps
+        # the honest don't-know path.
+        if self._FACTS_REPORTED_FRAME_RE.search(norm) and \
+                self._FACTS_EMBEDDED_NAME_CLAUSE_RE.search(
+                    norm):
+            facts = self._user_identity_facts()
+            if facts and facts[0]:
+                return f"You're {facts[0]}."
+        # The recall serve (v1.2.20, gate #17, FIX A6):
+        # "remind me what my name is" reaches this lane
+        # now (see _RECALL_QUESTION_RE), and its clause
+        # rides in statement order ("what my name is",
+        # "who I am"), which the profile's question-
+        # order patterns do not hear — the same gap the
+        # reported/relay serve above covers, in the
+        # imperative dress. The home fact needs no help
+        # here: the profile's home pattern already
+        # carries the statement order ("where I live").
+        # When the profile states no name, the
+        # fall-through keeps the honest don't-know path.
+        if re.search(
+                r"\bremind\s+me\s+(?:what\s+my\s+"
+                r"(?:full\s+)?name\s+is|who\s+i\s+am)\b",
+                norm):
+            facts = self._user_identity_facts()
+            if facts and facts[0]:
+                return f"You're {facts[0]}."
+        # The recall serve, generalized (v1.2.21,
+        # gate #18, FIX A5): the serve above heard
+        # only the name clause, and gate #18 watched
+        # the rest of the recall family fall through
+        # to the model stub — "remind me what my
+        # schedule is" and "remind me how many cats
+        # I have" got the persona line while their
+        # direct forms serve deterministically
+        # ("Your work schedule is Thu–Mon,
+        # 12am–8am.", "You have 3 cats."). The
+        # recall dress is a wrapper, not a different
+        # question: strip it, undo the statement
+        # order, and put the embedded question to
+        # the same deterministic serve the direct
+        # form gets. Where the direct form itself
+        # has no serve (an unstated fact — the
+        # boss), every candidate returns None and
+        # the fall-through keeps the honest
+        # don't-know path, unchanged.
+        if self._is_recall_question(norm, query):
+            for candidate in self._recall_embedded_question(
+                    norm):
+                answer = self._profile_service(
+                ).personal_facts_answer(candidate)
+                if answer is not None:
+                    return answer
+        return self._profile_service().personal_facts_answer(
+            norm)
+
+    def _assistant_identity_facts_answer(self, query: str):
+        """The deterministic answer for the assistant's NAME
+        fact (v1.2.9, gate #6, FIX A3), or None. The direct
+        forms ("what's your name?") have always been served
+        by the canned identity path in _execute_single_intent;
+        the want-to-know dress ("i'd like to know your name")
+        matched none of its patterns and fell to the generic
+        model stub. The answer is the canned path's own:
+        the IDENTITY.md who-are-you sentence when the file
+        defines one, the stock name sentence otherwise — so
+        every dress of the question gets the same reply."""
+        norm = self._normalize_for_classification(query)
+        # "tell me who you are" (v1.2.10, gate #7, FIX
+        # A6): the tell-me dress of the identity question
+        # itself. The direct "who are you?" is served by
+        # the canned path; the imperative dress matched no
+        # name pattern (it asks for no NAME) and fell to
+        # the generic model stub.
+        tell_me_who = bool(re.search(
+            r"\btell\s+me\s+who\s+you\s+are\b", norm))
+        if not tell_me_who:
+            if not re.search(r"\byour\s+name\b", norm):
+                return None
+            if not re.search(
+                    r"\bwhat(?:'s| is)\s+your\s+name\b"
+                    r"|\btell\s+me\s+your\s+name\b"
+                    r"|\bknow\s+your\s+name\b", norm):
+                return None
+        file_answer = self._identity_file_who_answer()
+        if file_answer:
+            return file_answer
+        return (
+            f"I am {self._assistant_name()}, a high-fidelity "
+            "local-first AI software engineering partner that "
+            "runs entirely on your machine using Ollama.")
+
+    def _app_version(self):
+        """The app's own version, read from the
+        package.json at the project root — the module's
+        own tree (core/ sits one level below it), never
+        the caller's working directory and never the
+        movable base_dir — or None when unreadable."""
+        try:
+            root = os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))
+            with open(os.path.join(root, "package.json"),
+                      encoding="utf-8") as f:
+                version = json.load(f).get("version")
+            version = str(version or "").strip()
+            return version or None
+        except Exception:
+            return None
+
+    def _app_meta_facts_answer(self, query: str):
+        """The deterministic answer for the app-meta facts
+        that HAVE a local source of truth (v1.2.15, gate
+        #12, FIX A1): the VERSION, from the package.json
+        the app ships with, and the ACTIVE MODEL, from the
+        same attribution state the per-message model pill
+        reads (the router's force_model / active_model on
+        this agent) — the standing rule is that the model
+        question is answered with the model actually in
+        use, never a search result and never a guess.
+        When neither source can speak (an unreadable
+        package file, no model selected yet) the helper
+        returns None and the assistant lane's model path
+        answers honestly under the A16 claim. Recency,
+        origin, and self-capability have no local source
+        of truth and are never served here — no fabricated
+        dates, no invented maker."""
+        norm = self._normalize_for_classification(query)
+        if re.search(
+                r"\bwhat\s+version\s+(?:are\s+you|is\s+this|"
+                r"am\s+i\s+(?:running|using)|do\s+you)\b"
+                r"|\bwhich\s+version\s+(?:are\s+you|"
+                r"is\s+this)\b"
+                r"|\bwhat(?:'s| is)\s+your\s+version\b"
+                # Version STATE (v1.2.16, gate #13, FIX
+                # A1): "are you the latest version?", "are
+                # you up to date?" — the local source of
+                # truth is the same shipped version, and
+                # it is the honest answer the app can
+                # give without checking anything.
+                r"|\bare\s+you\s+(?:the\s+)?(?:latest|"
+                r"newest|current|most\s+recent)\s+version\b"
+                r"|\bare\s+you\s+up\s+to\s+date\b", norm):
+            version = self._app_version()
+            if version:
+                return (
+                    f"I'm running version {version} of "
+                    f"{DEFAULT_ASSISTANT_NAME.title()}.")
+            return None
+        if re.search(
+                r"\bwhat\s+model\s+(?:are\s+you|is\s+this|"
+                r"is\s+active|is\s+running|is\s+loaded|"
+                r"am\s+i)\b"
+                r"|\bwhich\s+model\s+(?:are\s+you|is\s+this)\b"
+                r"|\bwhat\s+(?:llm|brain)\s+(?:are\s+you|"
+                r"is\s+this)\b"
+                # The same question in the app's own
+                # synonyms and in any tense (v1.2.16,
+                # gate #13, FIX A1): "which brain are
+                # you on right now?", "what model were
+                # you just using?" — the attribution
+                # state is the source of truth whatever
+                # the wording, so the serve hears them
+                # all.
+                r"|\b(?:what|which)\s+(?:model|brain|"
+                r"engine|llm)\s+(?:are\s+you|were\s+you|"
+                r"did\s+you|do\s+you)\b"
+                r"|\b(?:what|which)\s+(?:model|brain|"
+                r"engine)\s+(?:are\s+you|were\s+you)\s+"
+                r"(?:just\s+)?(?:using|running|on)\b",
+                norm):
+            model = getattr(self, "force_model", None) or \
+                getattr(self, "active_model", None)
+            if model:
+                return f"Active model: {model}."
+            return None
+        return None
 
     def add_persona_addition(self, text) -> bool:
         """Appends one instruction as a bullet in the user-added
@@ -8590,6 +18341,72 @@ class LuminAgent:
         low = str(query or "").strip().lower()
         return any(p in low for p in self._BACKGROUND_STATUS_PHRASES)
 
+    # The background phrases split in two (v1.2.24,
+    # gate #21, FIX A4): JOB phrases name the manner
+    # of the work (in the background, while I talk,
+    # keep working on that); NOTIFY phrases name only
+    # the report-back ("let me know when …", "tell me
+    # when it's done"). A notify phrase RIDING a job
+    # ("research X in the background and let me know
+    # when it's done") is the report-back of a real
+    # job; a notify phrase standing ALONE is a
+    # MONITORING ask — "let me know when it's 8"
+    # asks the assistant to watch for a state, and
+    # the words after "when" are the CONDITION (a
+    # clause: "it's 8"), not a job. Through v1.2.23
+    # the extractor stripped "let me know when" and
+    # ran the condition itself as a research job —
+    # the user was told "I'm researching \"it's 8\"
+    # in the background", the gate #15/#17 clause
+    # seam one door over: a subordinate clause
+    # extracted and looked up standalone.
+    _BACKGROUND_JOB_PHRASES = (
+        "in the background", "while i keep talking",
+        "while we keep talking", "while i talk",
+        "while we talk", "keep working on that",
+    )
+    _BACKGROUND_NOTIFY_PHRASES = (
+        "let me know when", "tell me when it's done",
+        "tell me when it is done",
+    )
+
+    @staticmethod
+    def _is_condition_clause(text: str) -> bool:
+        """True when a fragment is a CONDITION clause
+        — a subject in a state ("it's 8", "it is
+        done", "you're finished", "the package
+        arrives") — rather than a task description
+        (a noun phrase or an imperative). A condition
+        names WHEN, never WHAT to do, so it can
+        never be a job, a lookup, or a clause with
+        content of its own (see FIX A4)."""
+        t = str(text or "").strip().lower()
+        if not t:
+            return False
+        return bool(re.match(
+            r"^(?:it'?s|it\s+(?:is|hits|gets|reaches)|"
+            r"you(?:'re|\s+are)|i(?:'m|\s+am)|"
+            r"we(?:'re|\s+are)|he\s|she\s|they\s|"
+            r"the\s+\w+\s+(?:is|are|arrives|comes|"
+            r"gets|opens|closes|starts|ends|"
+            r"finishes|lands|begins))\b", t))
+
+    def _is_monitoring_frame(self, query: str) -> bool:
+        """True when the turn is a monitoring ask in
+        notify dress: a notify verb + "when" + a
+        condition clause (see FIX A4). The frame's
+        subordinate clause is the watched-for state,
+        never an extracted lookup."""
+        low = str(query or "").strip().lower()
+        m = re.search(
+            r"\b(?:let\s+me\s+know|tell\s+me|"
+            r"notify\s+me|alert\s+me)\s+when\s+"
+            r"(.+)$", low)
+        if not m:
+            return False
+        return self._is_condition_clause(
+            m.group(1).strip(" ,.!?"))
+
     def _extract_background_request(self, query: str):
         """If the user asks for work "in the background", return what to
         run (``{"kind": ..., ...}``); otherwise None. The background
@@ -8614,6 +18431,26 @@ class LuminAgent:
             r"^(?:please\s+)?(?:research|search(?:\s+the\s+web)?|find|look\s+up)\s+(?:for\s+)?",
             "", work, flags=re.IGNORECASE,
         ).strip()
+        # The monitoring refusal (v1.2.24, gate #21,
+        # FIX A4): when NO job phrase is present and
+        # the turn's only background wording is a
+        # notify phrase, what survives the stripping
+        # decides. A genuine job description (a noun
+        # phrase, an imperative) still extracts
+        # exactly as before ("research X and let me
+        # know when it's done" leaves the job "X");
+        # a CONDITION clause ("it's 8", "you're
+        # done") is the state being watched for, and
+        # the turn is a monitoring ask — no job is
+        # launched, and the chat lane accepts it
+        # (the A20 family claims the frame).
+        if not any(p in low for p in
+                   self._BACKGROUND_JOB_PHRASES) and \
+                any(p in low for p in
+                    self._BACKGROUND_NOTIFY_PHRASES) and \
+                (not work or
+                 self._is_condition_clause(work)):
+            return None
         if not work:
             return {"kind": "empty"}
         m = re.search(r"\bpull\s+([\w][\w.:-]*)\b", work, re.IGNORECASE)
@@ -10359,7 +20196,8 @@ class LuminAgent:
 
     def _generate_with_speech_stream(self, prompt, system_instruction,
                                      model, image_path=None,
-                                     stream_ok=True) -> str:
+                                     stream_ok=True,
+                                     verdict_query=None) -> str:
         """Streams a main-lane generation and returns the full
         response text with placeholder resolution applied — the same
         contract as generate_content().
@@ -10457,6 +20295,26 @@ class LuminAgent:
                 self._looks_like_identity_blurb(accumulated)
                 or self._could_still_be_identity_blurb(accumulated)
                 or self._looks_like_meta_summary(accumulated)
+                # Persona boilerplate (Dec 27, 2026, v1.2.2): the
+                # tail's persona guard can replace the answer, so
+                # boilerplate-shaped text releases nothing here —
+                # the guard's replacement is what gets spoken.
+                # Full-text scan (v1.2.4), matching the tail guard:
+                # a deflection buried deep in a long answer is
+                # replaced there, so it must release nothing here
+                # either, at any offset.
+                or self._looks_like_persona_boilerplate(accumulated, full_text=True)
+                # The judge backstop (v1.2.6): when the caller
+                # passes the turn's query, the release check
+                # consults the SAME final verdict the tail guard
+                # applies — detector plus judge on scoped social
+                # turns — so a deflection only the judge can see
+                # releases nothing either; the tail's recovered
+                # answer is what gets spoken. Callers that pass
+                # no query keep the detector-only check.
+                or (verdict_query is not None
+                    and self._persona_guard_verdict(
+                        accumulated, verdict_query, model)[0])
             )
             if guard_shaped:
                 pending = []
@@ -10789,7 +20647,20 @@ class LuminAgent:
     # message id. Thread references are an id, an id prefix, a title
     # fragment, or a 1-based number from "list threads".
     def _resolve_thread_ref(self, ref: str):
-        """Find a thread by id, id prefix, list number, or title fragment."""
+        """Find a thread by id, id prefix, list number, or title fragment.
+
+        Resolution order (v1.2.7): an exact id wins first. A
+        PURE-INTEGER ref then resolves by LIST POSITION before
+        any prefix matching — through v1.2.6 the prefix loop
+        ran first, so "open thread 2" opened any thread whose
+        hex id happened to start with "2" (~1/16 of runs: the
+        real root of the thread test's flake, hiding behind
+        the v1.2.6 sort tie-break). A short numeric ref that
+        is out of range is a wrong list number, never an id
+        prefix, and resolves to nothing; only a numeric ref
+        of 6+ digits falls through to prefix matching, where
+        it can only be the start of a real id. Non-numeric
+        refs use prefix matching, then title fragments."""
         ref = (ref or "").strip()
         if not ref:
             return None
@@ -10797,15 +20668,15 @@ class LuminAgent:
         for t in threads:
             if t["id"] == ref:
                 return t
-        for t in threads:
-            if t["id"].startswith(ref):
-                return t
-        try:
+        if ref.isdigit():
             n = int(ref)
             if 1 <= n <= len(threads):
                 return threads[n - 1]
-        except (TypeError, ValueError):
-            pass
+            if len(ref) < 6:
+                return None
+        for t in threads:
+            if t["id"].startswith(ref):
+                return t
         low = ref.lower()
         matches = [t for t in threads if low in t["title"].lower()]
         if len(matches) == 1:
@@ -11056,7 +20927,82 @@ class LuminAgent:
         replies = [self._execute_thread_command(p) for p in parsed]
         return "\n".join(replies)
 
+    # Null-string deliveries: a lane's final text that is
+    # one of these is not an answer, whatever produced it.
+    _NULL_DELIVERY_STRINGS = frozenset({
+        "", "none", "none.", "null", "null.", "undefined",
+        "undefined.", "nan", "nan."})
+
     def process_query(self, query: str, attachments_input: list = None):
+        """Standard pipeline: retrieve memory context, classify, route, execute, and respond.
+
+        HARD DELIVERY GUARD (v1.2.29, gate #26, FIX A6b):
+        the pipeline's lanes return their text, and more
+        than one lane historically fell out with a bare
+        return — gate #26 caught one of them (the
+        no-document branch) delivering the literal string
+        "None" to the user, the caller having stringified
+        the lane's null return. No lane may ever deliver
+        a stringified null again: whatever the inner
+        pipeline produces, a None result — or a final
+        text that is itself a null-string ("None", "",
+        "null", "undefined") — is replaced here, at the
+        one door every delivery passes through. The
+        replacement follows the turn: a turn that is a
+        LOOKUP by shape is served by the grounded
+        research path (unless this turn carries a
+        no-search directive, which binds the guard as it
+        binds every fetch); anything else gets an honest
+        don't-know. A null produced by the fallback
+        itself collapses to the same don't-know, so the
+        guard's own output can never be a null-string
+        either. Non-text results (structured dicts) and
+        the empty-query no-op pass through untouched."""
+        result = self._process_query_inner(
+            query, attachments_input)
+        if not isinstance(query, str) or not query.strip():
+            return result
+        if result is not None and not isinstance(result, str):
+            return result
+        if result is not None and \
+                result.strip().lower() not in \
+                self._NULL_DELIVERY_STRINGS:
+            return result
+        fallback = None
+        try:
+            # The directive is computed from THIS turn's
+            # own words here, not read from the per-turn
+            # state the inner pipeline maintains: the
+            # guard is the last door, and its fence must
+            # hold on the query in front of it alone.
+            if not self._has_no_search_directive(query) and \
+                    self._needs_factual_search(
+                        query,
+                        self._classify_query_task(query)):
+                fallback = self._handle_grounded_research_query(
+                    query,
+                    getattr(self, "active_model", None)
+                    or "llama3.2:3b")
+        except Exception:
+            fallback = None
+        if not isinstance(fallback, str) or \
+                fallback.strip().lower() in \
+                self._NULL_DELIVERY_STRINGS:
+            fallback = "I don't have that information."
+        print(f"Agent Response: {fallback}")
+        flush_stdout()
+        try:
+            self.play_speech_response(fallback)
+        except Exception:
+            pass
+        try:
+            self.memory_manager.add_context("user", query)
+            self.memory_manager.add_context("ai", str(fallback))
+        except Exception:
+            pass
+        return fallback
+
+    def _process_query_inner(self, query: str, attachments_input: list = None):
         """Standard pipeline: retrieve memory context, classify, route, execute, and respond."""
         self._refresh_force_model_from_config()
         self._refresh_cloud_brain_config_from_config()
@@ -11107,6 +21053,16 @@ class LuminAgent:
             self._last_weather_place = None
             self._last_weather_place_at = None
         self._last_regen_model = None
+        # The no-search directive (v1.2.11, gate #8, FIX A1):
+        # recomputed from THIS turn's words, every turn, so
+        # the instruction binds exactly the turn that carries
+        # it — the research gate below reads it, and the tool
+        # registry's search gate reads it through the
+        # injected checker. A "don't search" said on one turn
+        # has no reach into the turns around it.
+        self._turn_no_search = self._has_no_search_directive(
+            original_user_query)
+        no_search_turn = self._turn_no_search
 
         # The deterministic matchers' view of this turn (Dec 18,
         # 2026): one pair of wrapping quotes stripped, so a pasted
@@ -11183,6 +21139,25 @@ class LuminAgent:
         # check below; everything else about the turn is untouched,
         # including the cloud-brain lock.
         is_personal_question = self._is_personal_question(match_query)
+        # Assistant-directed questions (Dec 27, 2026, v1.2.3):
+        # classified here, BEFORE the research gate below, so a
+        # social question about the assistant or the relationship
+        # ("are you my friend", "did you have a good day") can
+        # never be claimed by the search-first pipeline — on the
+        # v1.2.2 live test the same question took the casual lane
+        # on one pass and web search on the next, because the
+        # gate's generic lookup rules fired whenever the task
+        # classification shifted. The veto is deterministic now.
+        is_assistant_question = self._is_assistant_question(match_query)
+        # A deterministic facts reply stashed for composition
+        # with a mixed turn's lookup half (v1.2.12, gate #9,
+        # FIX A3; see _facts_reply_lookup_clause). Set by the
+        # personal/assistant lanes below when their early
+        # return would drop a lookup clause; consumed at the
+        # research gate, with a fallback serve just past it
+        # so the fact is never lost.
+        facts_stash_reply = None
+        facts_stash_first = True
         if is_personal_question:
             print(">>> [PERSONAL CONTEXT]: Question about you — answering from your context files (no web search, no tools).")
             flush_stdout()
@@ -11195,16 +21170,82 @@ class LuminAgent:
             # lane below.
             facts_reply = self._personal_identity_facts_answer(match_query)
             if facts_reply is not None:
-                print(f"Agent Response: {facts_reply}")
-                flush_stdout()
-                self.play_speech_response(facts_reply)
-                try:
-                    self.memory_manager.add_context(
-                        "user", original_user_query)
-                    self.memory_manager.add_context("ai", str(facts_reply))
-                except Exception:
-                    pass
-                return facts_reply
+                # Mixed turn (v1.2.12, FIX A3): when the turn
+                # ALSO carries a standalone lookup clause, the
+                # early return would drop that half — stash
+                # the fact and let the research gate compose
+                # both halves instead. The guards are the
+                # mixed path's own (deep turns and no-search
+                # turns never research; an attachment turn
+                # keeps today's behavior outright).
+                composed = None
+                if not is_deep and not no_search_turn \
+                        and not attachments_input:
+                    composed = self._facts_reply_lookup_clause(
+                        original_user_query, task_hint, "personal")
+                if composed is None:
+                    print(f"Agent Response: {facts_reply}")
+                    flush_stdout()
+                    self.play_speech_response(facts_reply)
+                    try:
+                        self.memory_manager.add_context(
+                            "user", original_user_query)
+                        self.memory_manager.add_context("ai", str(facts_reply))
+                    except Exception:
+                        pass
+                    return facts_reply
+                facts_stash_reply = facts_reply
+                facts_stash_first = composed[1]
+
+        # Assistant name fact (v1.2.9, gate #6, FIX A3): the
+        # want-to-know dress of the name question ("i'd like
+        # to know your name") is an assistant question, and
+        # it is served the same deterministic identity
+        # answer the canned path gives its direct forms —
+        # not the generic model stub it used to fall to.
+        if is_assistant_question:
+            # App-meta facts first (v1.2.15, gate #12, FIX
+            # A1): the version and the active model have
+            # local sources of truth and are served
+            # deterministically, like the name; the helper
+            # returns None outside its two families and
+            # the name serve below stands.
+            name_reply = self._app_meta_facts_answer(
+                match_query)
+            if name_reply is None:
+                name_reply = self._assistant_identity_facts_answer(
+                    match_query)
+            if name_reply is not None:
+                # The same mixed-turn composition as the
+                # personal lane (v1.2.12, FIX A3): "what's
+                # the capital of France and what's your
+                # name?" must serve both halves. A personal
+                # stash already set owns the composition —
+                # a turn is not served two deterministic
+                # facts plus a lookup by this machinery; the
+                # personal fact (asked first in the code's
+                # order, as in the user's) stands.
+                composed = None
+                if facts_stash_reply is None \
+                        and not is_deep and not no_search_turn \
+                        and not attachments_input:
+                    composed = self._facts_reply_lookup_clause(
+                        original_user_query, task_hint, "assistant")
+                if composed is None:
+                    if facts_stash_reply is None:
+                        print(f"Agent Response: {name_reply}")
+                        flush_stdout()
+                        self.play_speech_response(name_reply)
+                        try:
+                            self.memory_manager.add_context(
+                                "user", original_user_query)
+                            self.memory_manager.add_context("ai", str(name_reply))
+                        except Exception:
+                            pass
+                        return name_reply
+                else:
+                    facts_stash_reply = name_reply
+                    facts_stash_first = composed[1]
 
         # Background tasks: hand over any finished job results BEFORE
         # answering the new message, so a long job's result reaches the
@@ -11806,8 +21847,23 @@ class LuminAgent:
                     ("summarize" in low_query or "analyze" in low_query or "compare" in low_query or "what" in low_query or "list" in low_query)
                     and (
                         "document" in low_query or "documents" in low_query or "file" in low_query or "files" in low_query
-                        or "pdf" in low_query or "docx" in low_query or "uploaded" in low_query or "attachment" in low_query
-                        or "archive" in low_query or "zip" in low_query or "rar" in low_query or "7z" in low_query
+                        or "uploaded" in low_query or "attachment" in low_query
+                        or "archive" in low_query
+                        # The archive / document EXTENSION
+                        # tokens are word-bounded (v1.2.29,
+                        # gate #26, FIX A6): as bare
+                        # substrings they matched inside
+                        # ordinary words — "rar" inside
+                        # "libRARy" above all, so "do you
+                        # know what time the library
+                        # opens" was read as a request
+                        # about an uploaded archive and
+                        # swallowed by the no-document
+                        # branch below. An extension is a
+                        # token (".rar", "a zip file"),
+                        # never a substring of a longer
+                        # word.
+                        or re.search(r"\b(?:pdf|docx|zip|rar|7z)\b", low_query)
                     )
                 )
             )
@@ -11902,7 +21958,17 @@ class LuminAgent:
                 print(f"Agent Response: {no_doc_msg}")
                 flush_stdout()
                 self.play_speech_response(no_doc_msg)
-                return
+                # Return the message, never a bare None
+                # (v1.2.29, gate #26, FIX A6b): this
+                # branch used to fall out with no value,
+                # and the caller stringified the null —
+                # a user could be DELIVERED the literal
+                # text "None" while the real message
+                # existed only in the console print.
+                # The delivery guard on process_query
+                # now backstops every lane, and this
+                # lane returns its own words besides.
+                return no_doc_msg
 
         # Check if any file paths are mentioned in the original user query and auto-inject their analysis
         file_mentions = re.findall(r'(?:[A-Za-z]:[\\/]|~/|[\w\-]+/[^\s]+?\.)(?:pdf|docx?|xlsx?|pptx?|zip|png|jpe?g|webp|txt|json|csv|py|js|ts|log|sh|bat|md|mp4|mkv|avi|mov|flv|webm|wmv|mp3|wav|ogg|flac|m4a|aac|wma|aiff?|opus|amr|mp2|ac3|exe|dll|so|bin|elf|sys)', original_user_query, re.IGNORECASE)
@@ -12336,22 +22402,173 @@ class LuminAgent:
             else:
                 doc_sys_ext = personal_directive
 
+        # No-search directive (v1.2.11, gate #8, FIX A1): the
+        # research gate and the tool layer already honor the
+        # instruction mechanically; this note makes the model
+        # lane honor it in WORDS — the answer must say plainly
+        # that nothing was searched, because the user asked
+        # for exactly that.
+        if no_search_turn:
+            no_search_directive = (
+                "[NO SEARCH] The user explicitly asked you NOT "
+                "to search the web on this turn. No search was "
+                "run and no search tool is available to you "
+                "this turn. Answer from what you already know "
+                "and from the conversation, and say plainly "
+                "that you didn't search because they asked "
+                "you not to.")
+            if doc_sys_ext:
+                doc_sys_ext = f"{doc_sys_ext}\n\n{no_search_directive}"
+            else:
+                doc_sys_ext = no_search_directive
+
         # Check for grounded research / flight search intent before model execution.
-        # Real factual questions search first (the Telegram-bot rule) — not
-        # just explicit "research"/"search the web" wording. Casual chat
-        # never reaches this (see _needs_factual_search). Deep
-        # conversations never reach it either: there is nothing to look
-        # up, the point is to think it through with the 8B model.
-        # Search-first routing (Dec 27, 2026): _is_info_lookup also
-        # catches plain lookups wearing a planning/math label, which
-        # used to fall through to the cloud brain with no search.
-        is_research_query = (not is_deep) and (not is_personal_question) and ((task == "research") or self._is_temporal_historical_query(low_query, original_user_query) or self._needs_factual_search(original_user_query, task) or self._is_info_lookup(original_user_query, task) or self._is_weather_query(original_user_query) or any(kw in low_query for kw in (
-            "flight research", "research flights", "flight options", "search flights", "find flights",
-            "flight from", "flights from", "flight to", "flights to", "denver to tokyo", "denver -> tokyo",
-            "search web", "web search"
-        )))
+        # v1.2.6 — research is OPT-IN. A turn enters the research
+        # pipeline only on a POSITIVE world-lookup signal (see
+        # _has_world_lookup_signal): an explicit search ask, a
+        # router research classification, a weather/temporal lane,
+        # a plain world lookup, or a world how-to. Through
+        # v1.2.5 the default for an unrecognized question was the
+        # web, and three adversarial gates kept finding personal
+        # questions the classifiers missed; now a question whose
+        # target is the user, the assistant, or the relationship
+        # — or which matches no lookup signal at all — defaults
+        # to the conversational lane (persona + context). Deep
+        # conversations never research either: there is nothing
+        # to look up, the point is to think it through. The
+        # personal / assistant vetoes stay explicit and first:
+        # those questions are conversation, never lookups, even
+        # when a generic signal ("how do I …") is present.
+        # Elided recall follow-ups resolve BEFORE the gate
+        # (v1.2.11, gate #8, FIX A6): the fragment ("and
+        # what's the capital again?", "what was his name
+        # again?") names an attribute and no topic, so
+        # judged as a standalone turn it is either nothing
+        # (the leading-"and" form matches no shape and fell
+        # to the bare persona stub) or nonsense (the bare
+        # form's own words are a meaningless web query).
+        # With an antecedent in the conversation, the
+        # EXPANDED question is what researches; with none,
+        # a clarification is served on the spot.
+        recall_query, recall_clarify = (None, None)
+        if (not is_deep) and not no_search_turn \
+                and not is_personal_question \
+                and not is_assistant_question \
+                and not has_new_attachment \
+                and not is_explicit_doc_req:
+            recall_query, recall_clarify = \
+                self._resolve_recall_followup(original_user_query)
+        if recall_clarify is not None:
+            print(f"Agent Response: {recall_clarify}")
+            flush_stdout()
+            self.play_speech_response(recall_clarify)
+            try:
+                self.memory_manager.add_context(
+                    "user", original_user_query)
+                self.memory_manager.add_context(
+                    "ai", str(recall_clarify))
+            except Exception:
+                pass
+            return recall_clarify
+        is_research_query = (not is_deep) and (not is_personal_question) and (not is_assistant_question) and not no_search_turn and self._has_world_lookup_signal(original_user_query, task)
+        research_text = original_user_query
+        if recall_query is not None:
+            # The expanded antecedent question replaces the
+            # fragment as the research text (and the
+            # whole-turn signal, when the bare fragment's
+            # shape fired one, is discarded with it).
+            is_research_query = True
+            research_text = recall_query
+        if is_research_query:
+            # A want/need-to-know turn researches its
+            # embedded clause (v1.2.8, FIX A4): the frame
+            # ("I want to know …") is packaging — the
+            # clause is the question the search should run.
+            embedded = self._embedded_wh_clause(
+                original_user_query)
+            if embedded:
+                # The clause is target-checked before it
+                # researches (v1.2.9, gate #6, FIX A3):
+                # through v1.2.8 the extractor pulled the
+                # clause out without asking what it was
+                # ABOUT, so "i wanna know who you are"
+                # web-searched the assistant's own identity
+                # ("who you are"). A clause whose target is
+                # the user, the assistant, or the
+                # relationship is conversation, not a
+                # lookup — the turn leaves the research
+                # path and the conversational lane (with
+                # its deterministic facts) answers it. A
+                # world clause ("why the sky is blue")
+                # researches exactly as before.
+                if self._conversational_target(
+                        self._normalize_for_classification(
+                            embedded)):
+                    is_research_query = False
+                else:
+                    research_text = embedded
+            if is_research_query and not embedded:
+                # The if/whether dress of the same frame
+                # (v1.2.10, gate #7, FIX A3): the clause is
+                # target-checked for EVERY want/need frame,
+                # not just the wh- one. A clause about the
+                # user, the assistant, or the relationship
+                # ("…if you missed me") — or about the
+                # user's own private state ("…if my package
+                # arrived", P5: no search can know it) —
+                # leaves the research path; a world clause
+                # ("…if the store is open") researches as
+                # the clause itself, never as the whole raw
+                # turn with its frame attached.
+                if_clause = self._embedded_if_clause(
+                    original_user_query)
+                if if_clause:
+                    clause_norm = \
+                        self._normalize_for_classification(
+                            if_clause)
+                    if self._conversational_target(
+                            clause_norm) or \
+                            self._personal_question_structure(
+                                "if " + clause_norm):
+                        is_research_query = False
+                    else:
+                        research_text = if_clause
+        elif (not is_deep) and not no_search_turn \
+                and not has_new_attachment \
+                and not is_explicit_doc_req:
+            # Mixed turns (v1.2.8, gate #5, FIX A5): the
+            # whole-turn vetoes above swallow a turn that
+            # joins a lookup to a conversation clause, and
+            # the factual half is dropped. When exactly one
+            # clause is a standalone lookup, THAT clause
+            # researches (see _mixed_turn_lookup_clause);
+            # the conversational half is handled by the
+            # normal lane composition around the result.
+            mixed_clause = self._mixed_turn_lookup_clause(
+                original_user_query, task)
+            if mixed_clause is not None:
+                is_research_query = True
+                research_text = mixed_clause
         if is_research_query and not has_new_attachment and not is_explicit_doc_req:
-            res_output = self._handle_grounded_research_query(original_user_query, active_model)
+            # Remember the researched question: an elided
+            # follow-up ("and what's the capital again?") is
+            # expanded against it (v1.2.11, FIX A6).
+            self._last_research_query = research_text
+            res_output = self._handle_grounded_research_query(research_text, active_model)
+            if facts_stash_reply is not None:
+                # The composed mixed delivery (v1.2.12, gate
+                # #9, FIX A3): the deterministic fact and the
+                # grounded lookup, in the order the user
+                # asked them — "what's the capital of France
+                # and who am I" delivers the researched
+                # capital AND "You're Jordan Ellis
+                # Parker.", not either half alone.
+                if facts_stash_first:
+                    res_output = (
+                        f"{facts_stash_reply}\n\n{res_output}")
+                else:
+                    res_output = (
+                        f"{res_output}\n\n{facts_stash_reply}")
             print(f"Agent Response: {res_output}")
             flush_stdout()
             self.play_speech_response(res_output)
@@ -12361,6 +22578,26 @@ class LuminAgent:
             except Exception:
                 pass
             return res_output
+
+        if facts_stash_reply is not None:
+            # The composition never fired (v1.2.12, FIX A3):
+            # the research gate's own guards — an explicit
+            # document request is the one the facts lanes
+            # cannot see from their position — kept the
+            # lookup clause out. Serve the deterministic
+            # fact on its own, exactly as the lane always
+            # did, rather than lose it to the model lane.
+            print(f"Agent Response: {facts_stash_reply}")
+            flush_stdout()
+            self.play_speech_response(facts_stash_reply)
+            try:
+                self.memory_manager.add_context(
+                    "user", original_user_query)
+                self.memory_manager.add_context(
+                    "ai", str(facts_stash_reply))
+            except Exception:
+                pass
+            return facts_stash_reply
 
         # Cloud brain for deep conversations (Dec 16, 2026): when the
         # user is online, a deep question goes to the frontier cloud
@@ -12377,6 +22614,14 @@ class LuminAgent:
             if cloud_reply is not None:
                 cloud_reply = self._guard_summary_dump(
                     cloud_reply, original_user_query, active_model)
+                # Persona boilerplate (Dec 27, 2026, v1.2.2): a
+                # non-deep cloud chat answer gets the same
+                # stay-in-character guard as the local lane. Deep
+                # turns are out of scope — AI nature is a legitimate
+                # deep topic.
+                if not is_deep:
+                    cloud_reply = self._guard_persona_boilerplate(
+                        cloud_reply, original_user_query, active_model)
                 # C4/V-N2 (Dec 27, 2026 re-audit): append any pending
                 # note (the guard's adoption sets one when it re-wrote
                 # the answer) so it reaches THIS answer instead of
@@ -12417,6 +22662,11 @@ class LuminAgent:
             )
             if cloud_reply is not None:
                 cloud_reply = self._guard_summary_dump(
+                    cloud_reply, original_user_query, active_model)
+                # Persona boilerplate (Dec 27, 2026, v1.2.2): this
+                # lane is non-deep by construction, so the
+                # stay-in-character guard applies here too.
+                cloud_reply = self._guard_persona_boilerplate(
                     cloud_reply, original_user_query, active_model)
                 # C4/V-N2 (Dec 27, 2026 re-audit): same note handling
                 # as the deep cloud lane above — append pending notes
@@ -12530,7 +22780,13 @@ class LuminAgent:
                 response_text = fb_text
         else:
             full_prompt = f"{memories_context}{history_context}User Input Query: {query}\nGenerate response:"
-            effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=doc_sys_ext, deep_conversation=is_deep, casual=is_casual)
+            # Persona binding (Dec 27, 2026, v1.2.2): a casual turn
+            # now carries the persona + user-context block built
+            # from the lumin_context files — the casual lane used to
+            # receive ONLY the short casual paragraph, so the
+            # persona existed nowhere on exactly the turns where it
+            # is the whole answer.
+            effective_system = self._get_effective_system_prompt(active_model=active_model, system_prompt_extension=doc_sys_ext, deep_conversation=is_deep, casual=is_casual, persona_context=self._casual_persona_context() if is_casual else None)
             # Speech streaming (Dec 22, 2026): plain conversational
             # turns stream token-by-token and speak sentence-by-
             # sentence; guarded/media turns keep the single-shot call
@@ -12546,7 +22802,20 @@ class LuminAgent:
                         system_instruction=effective_system,
                         model=active_model,
                         image_path=image_path,
-                        stream_ok=True
+                        stream_ok=True,
+                        # v1.2.6: on turns the tail persona
+                        # guard scopes (not deep, not writing,
+                        # not identity questions), the speech
+                        # release check consults the same
+                        # detector+judge verdict as the tail.
+                        verdict_query=(
+                            original_user_query
+                            if (not is_deep
+                                and task not in (
+                                    "writing", "uncensored_writing")
+                                and not self._is_identity_question(
+                                    original_user_query))
+                            else None)
                     )
                 else:
                     response_text = self.ollama_client.generate_content(
@@ -12829,6 +23098,74 @@ class LuminAgent:
                         agent_result["output"] = response_text
                     if self._looks_like_persona_displaced(recovered, _persona):
                         logger.warning("Persona guard: the regeneration also came back displaced; delivering it rather than the original.")
+
+        # Persona-boilerplate guard (Dec 27, 2026, v1.2.2;
+        # recovery ladder v1.2.3): a chat answer must be spoken BY
+        # the persona, never by a stock assistant. The Dec 27 live
+        # test: "are you my friend" and "did you have a good day"
+        # came back as corporate deflections ("I'm not a friend
+        # in the classical sense… I'm a tool designed to…", "I
+        # don't have personal experiences or emotions…") from the
+        # fallback model, plus a claim to know nothing about the
+        # user's life with MEMORY.md loaded. The prompt binding
+        # above is the root fix; this guard is the safety net,
+        # independent of the story budget, adopted through
+        # _adopt_regenerated_answer so the pill and speech speak
+        # the adopted answer. The v1.2.3 ladder (regenerate,
+        # strong regenerate, strip-and-keep, in-character fallback
+        # line) replaced the v1.2.2 keep-original precedent after
+        # the owner's live retest: the regeneration repeated the
+        # boilerplate and the original deflection shipped anyway.
+        # On scoped turns the delivered text now always passes the
+        # detector. Scope: never writing turns (the story guards
+        # own those), never deep turns (discussing AI nature is
+        # legitimate there), never identity questions
+        # (self-description IS the answer). Persona governs style
+        # and self-reference only — the deterministic facts and
+        # anti-invention clauses are untouched. Detection here is
+        # FULL-TEXT (v1.2.4): the adversarial gate buried a
+        # deflection at char ~1,900 of a long scoped answer and
+        # the old opening/short-answer window never reached it —
+        # on a scoped turn, position no longer matters. The
+        # verdict is _persona_guard_verdict's (v1.2.6): the
+        # pattern detector, plus the LLM-judge backstop on
+        # scoped social turns when the patterns are silent —
+        # and when the JUDGE caught the deflection, the
+        # recovery is held to the judge too (a still-dirty
+        # recovery is replaced by the in-character fallback
+        # line rather than shipped).
+        _persona_dirty = False
+        _persona_judge_caught = False
+        if response_text and not is_deep \
+                and task not in ("writing", "uncensored_writing") \
+                and not self._is_identity_question(original_user_query):
+            _persona_dirty, _persona_judge_caught = \
+                self._persona_guard_verdict(
+                    response_text, original_user_query, active_model)
+        if _persona_dirty:
+            print(">>> [PERSONA GUARD]: First answer broke character into stock AI boilerplate — recovering in persona.")
+            flush_stdout()
+            recovered = self._recover_persona_boilerplate(
+                response_text, original_user_query, active_model)
+            if recovered and not self._looks_like_persona_boilerplate(recovered, full_text=True):
+                if _persona_judge_caught and self._judge_says_deflection(
+                        recovered, active_model):
+                    fallback = self._persona_boilerplate_fallback_line()
+                    if fallback and not self._looks_like_persona_boilerplate(
+                            fallback, full_text=True):
+                        recovered = fallback
+                        self._last_regen_model = None
+                    else:
+                        recovered = None
+                if recovered:
+                    response_text = recovered
+                    active_model = self._adopt_regenerated_answer(active_model)
+                    if isinstance(agent_result, AgentResult):
+                        agent_result["output"] = response_text
+                else:
+                    logger.warning("Persona-boilerplate guard: the recovery ladder yielded nothing usable; keeping the original answer.")
+            else:
+                logger.warning("Persona-boilerplate guard: the recovery ladder yielded nothing usable; keeping the original answer.")
 
         # Phase 6: Parse commands and visual alterations
         self._handle_embedded_commands(response_text)

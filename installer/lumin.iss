@@ -4,7 +4,7 @@
 ; Builds standalone Windows installer for LUMIN Local AI Agent
 
 #define MyAppName "LUMIN"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.33"
 #define MyAppPublisher "LUMIN AI Project"
 #define MyAppURL "https://github.com/Montyscripts/Project-Lumin"
 ; Primary launch target: start_app.bat, which ships in the repo.

@@ -156,6 +156,25 @@ class WebAutomationEngine:
                 pass
         return None
 
+    def _no_search_refusal(self):
+        """The no-search disclosure when the current turn carries
+        the user's explicit no-search directive, else None
+        (v1.2.12, gate #9, FIX A1). The exact sibling of
+        _offline_refusal: this engine's entry points are network
+        paths of their own, so the per-turn directive binds them
+        at the same points Offline Mode binds them, reading the
+        same truth from the registry's central gate."""
+        reg = self.tool_registry
+        if reg is not None and hasattr(reg, "_no_search_on"):
+            try:
+                # Strict `is True`, as in _offline_refusal.
+                if reg._no_search_on() is True:
+                    from tools.registry import NO_SEARCH_MESSAGE
+                    return NO_SEARCH_MESSAGE
+            except Exception:
+                pass
+        return None
+
     def is_complex_web_request(self, query: str) -> bool:
         """
         Determines if a web query requires multi-step research, data extraction,
@@ -230,6 +249,9 @@ class WebAutomationEngine:
         DDG fallback, and rich domain extraction.
         """
         refusal = self._offline_refusal()
+        if refusal:
+            return refusal
+        refusal = self._no_search_refusal()
         if refusal:
             return refusal
         if not url.startswith("http"):
@@ -604,6 +626,9 @@ class WebAutomationEngine:
         refusal = self._offline_refusal()
         if refusal:
             return refusal
+        refusal = self._no_search_refusal()
+        if refusal:
+            return refusal
         if self.is_multi_tab_request(query):
             return self.execute_multi_tab_automation(query)
         else:
@@ -726,6 +751,9 @@ class WebAutomationEngine:
         refusal = self._offline_refusal()
         if refusal:
             return refusal
+        refusal = self._no_search_refusal()
+        if refusal:
+            return refusal
         info = self._extract_topic_and_platform(query)
         platform = info["platform"]
         topic = info["topic"]
@@ -831,6 +859,9 @@ class WebAutomationEngine:
         and generates a detailed recommendation report for ANY topic with verified pricing and direct product links.
         """
         refusal = self._offline_refusal()
+        if refusal:
+            return refusal
+        refusal = self._no_search_refusal()
         if refusal:
             return refusal
         info = self._extract_topic_and_platform(query)

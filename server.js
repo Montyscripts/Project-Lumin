@@ -42,6 +42,10 @@ import {
   STT_TIMEOUT_MS,
   validateSttBody,
 } from './server/stt.js';
+import {
+  importContextNotes,
+  readContextNote,
+} from './server/context-notes.js';
 
 // Pure local Ollama - local execution pipeline
 const __filename = fileURLToPath(import.meta.url);
@@ -1681,6 +1685,115 @@ app.post('/api/context', (req, res) => {
     if (typeof memory === 'string') fs.writeFileSync(path.join(contextDir, 'MEMORY.md'), memory, 'utf8');
     if (typeof rules === 'string') fs.writeFileSync(path.join(contextDir, 'RULES.md'), rules, 'utf8');
     res.json({ success: true, syncedAt: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Context-notes transfer (Dec 27, 2026, v1.2.1): import .md files
+// into lumin_context/ and export the saved notes back out, so the
+// four notes can travel to another AI (e.g. a Muse setup) and
+// return updated — a two-way sync. The routing / backup / validation
+// core lives in server/context-notes.js; this layer owns HTTP and
+// the USER.md name check, which runs the agent's OWN profile parser
+// (tools/profile_name_check.py -> core/profile.py) so an import can
+// warn at import time when a Name line would not parse — the
+// one-word-name trap ("Name: Jordan") that used to surface only
+// later, as "I don't know" answers to "what is my name?".
+const PROFILE_NAME_CHECK_SCRIPT = path.join(__dirname, 'tools', 'profile_name_check.py');
+const PROFILE_NAME_CHECK_TIMEOUT_MS = 20_000;
+
+function runUserNameCheck(content) {
+  return new Promise((resolve, reject) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumin-namecheck-'));
+    const userPath = path.join(tmpDir, 'USER.md');
+    const cleanup = () => {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    };
+    try {
+      fs.writeFileSync(userPath, content, 'utf8');
+    } catch (err) {
+      cleanup();
+      reject(err);
+      return;
+    }
+    const child = spawn(resolvePythonInterpreter(), [PROFILE_NAME_CHECK_SCRIPT, userPath], {
+      cwd: __dirname,
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      cleanup();
+      reject(new Error('The name check took too long.'));
+    }, PROFILE_NAME_CHECK_TIMEOUT_MS);
+    child.stdout?.on('data', (d) => { stdout += d.toString(); });
+    child.stderr?.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error(`Could not start the name check (${err.message}).`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      cleanup();
+      if (code !== 0) {
+        const detail = stderr.trim().split('\n').pop() || '';
+        reject(new Error(detail ? `Name check failed: ${detail}` : 'Name check failed.'));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        resolve({ name: typeof parsed?.name === 'string' ? parsed.name : null });
+      } catch {
+        reject(new Error('The name check returned an unreadable result.'));
+      }
+    });
+  });
+}
+
+app.post('/api/context/import', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const items = Array.isArray(body.items)
+      ? body.items
+      : ('filename' in body || 'content' in body || 'note' in body ? [body] : null);
+    if (!items || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No files were sent. Pick at least one .md file to import.',
+      });
+    }
+    if (items.length > 32) {
+      return res.status(400).json({
+        success: false,
+        error: 'Too many files at once — import the notes in smaller batches.',
+      });
+    }
+    const contextDir = path.join(__dirname, 'lumin_context');
+    const { results } = await importContextNotes({
+      contextDir,
+      items,
+      checkUserName: runUserNameCheck,
+    });
+    res.json({ success: true, results, syncedAt: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/context/export', (req, res) => {
+  try {
+    const contextDir = path.join(__dirname, 'lumin_context');
+    const note = typeof req.query.note === 'string' ? req.query.note : '';
+    const out = readContextNote(contextDir, note);
+    if (!out.ok) {
+      return res.status(400).json({ success: false, error: out.error });
+    }
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${out.file}"`);
+    res.send(out.content);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

@@ -485,6 +485,12 @@ class MCPClientManager:
         # the tool registry wires its own checker here; standalone
         # managers read the "offline_mode" key from agent_config.json.
         self.offline_checker = None
+        # No-search gate injection point (v1.2.12, gate #9, FIX
+        # A1): the registry wires its per-turn checker here too.
+        # There is no config key to fall back to — the directive
+        # lives for exactly one turn in the agent's state — so a
+        # standalone manager (no registry wiring) is never gated.
+        self.no_search_checker = None
         self._load_config()
 
     # -- offline gate (Dec 27, 2026 re-audit C9) ------------------------------
@@ -514,6 +520,58 @@ class MCPClientManager:
             return (
                 "Offline Mode is on — that needs the internet, so I "
                 "didn't do it. Nothing was sent anywhere."
+            )
+
+    def _no_search_on(self) -> bool:
+        """True when the current turn carries the user's explicit
+        no-search directive — the registry's per-turn checker,
+        injected above. No checker wired means no turn to bind."""
+        checker = getattr(self, "no_search_checker", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return False
+
+    @staticmethod
+    def _target_is_network(target_key, target_server) -> bool:
+        """True when a call to this resolved server leaves the
+        machine: an HTTP transport, or a built-in connector
+        other than the local sqlite database. Stdio servers
+        run on this machine and stay local — the same
+        transport rule both gates in call_remote_tool apply."""
+        transport_kind = target_server.get("transport", "http")
+        if transport_kind == "http":
+            return True
+        if transport_kind == "builtin":
+            connector_name = BUILTIN_CONNECTORS.get(
+                target_key, target_key)
+            return connector_name != "sqlite_database"
+        return False
+
+    def is_network_target(self, server_name_or_key) -> bool:
+        """True when a call to the named server would leave the
+        machine (see _target_is_network). An UNRESOLVABLE
+        server name is treated as network: the registry's
+        pass-through gate asks this question before dispatch,
+        and under an explicit no-search directive an
+        undeterminable target must not be guessed local."""
+        target_key, target_server = self._find_server(
+            server_name_or_key)
+        if not target_server:
+            return True
+        return self._target_is_network(target_key, target_server)
+
+    @staticmethod
+    def _no_search_message() -> str:
+        try:
+            from tools.registry import NO_SEARCH_MESSAGE
+            return NO_SEARCH_MESSAGE
+        except Exception:
+            return (
+                "You asked me not to search, so I didn't — that "
+                "tool was not run and nothing was looked up."
             )
 
     # -- connectors (lazy) --------------------------------------------------
@@ -853,15 +911,30 @@ class MCPClientManager:
         # stdio servers run on this machine, and the sqlite builtin
         # is a local database.
         if self._offline_mode_on():
-            connector_name = BUILTIN_CONNECTORS.get(target_key, target_key)
-            is_network = (
-                transport_kind == "http"
-                or (transport_kind == "builtin" and connector_name != "sqlite_database")
-            )
-            if is_network:
+            if self._target_is_network(target_key, target_server):
                 return {
                     "error": True,
                     "message": self._offline_message(),
+                }
+
+        # No-search gate (v1.2.12, gate #9, FIX A1): the same
+        # transport-aware rule as the Offline gate above, driven
+        # by the current turn's explicit directive instead of the
+        # standing setting. mcp_call_tool is a generic
+        # pass-through — through v1.2.11 it carried any remote
+        # MCP call straight past the directive. The target here
+        # is the resolved server, so its transport decides:
+        # HTTP servers and network built-in connectors are
+        # refused; local doors (stdio servers, the sqlite
+        # builtin) stay open, exactly as they do offline. (An
+        # unresolvable server never reaches this point — the
+        # not-connected error above already ended the call
+        # without touching the network.)
+        if self._no_search_on():
+            if self._target_is_network(target_key, target_server):
+                return {
+                    "error": True,
+                    "message": self._no_search_message(),
                 }
 
         # -- built-in connectors (Runway / ElevenLabs / Google / SQLite) ------

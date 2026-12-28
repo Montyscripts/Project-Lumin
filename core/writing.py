@@ -179,6 +179,22 @@ class WritingGenerator:
             return True
         return bool(self._read_config().get("offline_mode", False))
 
+    def _no_search_directive_on(self) -> bool:
+        """True when the current turn carries the user's explicit
+        no-search directive (v1.2.12, gate #9, FIX A1). The
+        directive is per-turn agent state — there is no config
+        key to read — so the one truth is the tool registry's
+        per-turn checker, read through the bound registry,
+        exactly as web_automation reads it."""
+        reg = getattr(self, "tool_registry", None)
+        checker = getattr(reg, "_no_search_on", None) if reg else None
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return False
+
     @staticmethod
     def _clean_model_candidate(value: Any) -> Optional[str]:
         """A usable local model name, or None. Cloud Brain locks
@@ -348,6 +364,19 @@ class WritingGenerator:
         # delivered text.
         if self.offline_mode_enabled():
             logger.info("[RESEARCH PIPELINE] Offline Mode is on — web research skipped.")
+            return ""
+
+        # No-search directive gate (v1.2.12, gate #9, FIX A1):
+        # the same egress under the turn's own explicit
+        # instruction. Strategies 2 and 3 below (web automation
+        # and the direct DuckDuckGo fetch) never pass through
+        # the registry's gate at all, so without this check the
+        # writing lane researched a topic on the very turn the
+        # user said not to search. The skip is silent here for
+        # the same reason the offline skip is: the caller
+        # discloses it in the delivered text.
+        if self._no_search_directive_on():
+            logger.info("[RESEARCH PIPELINE] No-search directive on this turn — web research skipped.")
             return ""
 
         low_comb = f"{(topic or '')} {(query or '')}".lower()

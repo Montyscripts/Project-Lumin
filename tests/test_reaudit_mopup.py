@@ -93,7 +93,7 @@ class TestFallbackLaneUploadGate(AgentBase):
             return_value="HIJACKED-SUMMARY",
         ) as spy, patch("os.listdir", return_value=[]):
             out = self.agent._handle_general_action_fallback(
-                "who is the mayor of tulsa")
+                "who is the mayor of denver")
         self.assertNotEqual(out, "HIJACKED-SUMMARY")
         spy.assert_not_called()
 
@@ -104,7 +104,7 @@ class TestFallbackLaneUploadGate(AgentBase):
             return_value="HIJACKED-SUMMARY",
         ) as spy, patch("os.listdir", return_value=[]):
             self.agent._handle_general_action_fallback(
-                "how many people live in tulsa")
+                "how many people live in denver")
         spy.assert_not_called()
 
     def test_real_document_request_still_summarizes(self):
@@ -126,15 +126,15 @@ class TestSearchExtractionRoots(AgentBase):
     def test_can_you_tell_me_yields_the_topic_not_the_frame(self):
         self.assertEqual(
             self.agent._extract_search_query(
-                "can you tell me who the mayor of tulsa is"),
-            "who the mayor of tulsa is",
+                "can you tell me who the mayor of denver is"),
+            "who the mayor of denver is",
         )
 
     def test_search_and_tell_me_yields_the_topic(self):
         self.assertEqual(
             self.agent._extract_search_query(
-                "search and tell me who the mayor of tulsa is"),
-            "who the mayor of tulsa is",
+                "search and tell me who the mayor of denver is"),
+            "who the mayor of denver is",
         )
 
     def test_could_you_show_me(self):
@@ -187,25 +187,25 @@ class TestWeatherMopup(AgentBase):
         )
 
     def test_hows_without_apostrophe_detected(self):
-        self.assertTrue(self.agent._is_weather_query("hows the weather in tulsa"))
+        self.assertTrue(self.agent._is_weather_query("hows the weather in denver"))
 
     def test_trailing_time_phrases_do_not_glue_onto_places(self):
         self.assertEqual(
-            self.agent._extract_weather_place("weather in tulsa this weekend"),
-            "tulsa",
+            self.agent._extract_weather_place("weather in denver this weekend"),
+            "denver",
         )
         self.assertEqual(
-            self.agent._extract_weather_place("weather in tulsa on saturday"),
-            "tulsa",
+            self.agent._extract_weather_place("weather in denver on saturday"),
+            "denver",
         )
 
     def test_weekend_and_weekday_are_forecast_queries(self):
-        self.assertTrue(self.agent._is_forecast_query("weather in tulsa this weekend"))
-        self.assertTrue(self.agent._is_forecast_query("weather in tulsa on saturday"))
-        self.assertTrue(self.agent._is_forecast_query("weather in tulsa next week"))
+        self.assertTrue(self.agent._is_forecast_query("weather in denver this weekend"))
+        self.assertTrue(self.agent._is_forecast_query("weather in denver on saturday"))
+        self.assertTrue(self.agent._is_forecast_query("weather in denver next week"))
 
     def test_place_first_order_extracts(self):
-        self.assertEqual(self.agent._extract_weather_place("tulsa weather"), "tulsa")
+        self.assertEqual(self.agent._extract_weather_place("denver weather"), "denver")
         self.assertEqual(
             self.agent._extract_weather_place("denver forecast for tomorrow"),
             "denver",
@@ -213,7 +213,7 @@ class TestWeatherMopup(AgentBase):
 
     def test_named_place_detection(self):
         self.assertTrue(
-            self.agent._query_names_weather_place("weather in tulsa this weekend"))
+            self.agent._query_names_weather_place("weather in denver this weekend"))
         self.assertFalse(self.agent._query_names_weather_place("what's the weather?"))
         self.assertFalse(
             self.agent._query_names_weather_place("how hot is it in the morning"))
@@ -222,10 +222,10 @@ class TestWeatherMopup(AgentBase):
         # Extraction fails but the question names a place: the
         # handler must ASK — never answer for the profile default.
         with patch.object(self.agent, "_extract_weather_place", return_value=""), \
-             patch.object(self.agent, "_default_weather_place", return_value="Tulsa"), \
+             patch.object(self.agent, "_default_weather_place", return_value="Denver"), \
              patch.object(self.agent, "_handle_weather_query_for_place",
                           return_value="WRONG-CITY-ANSWER") as spy:
-            out = self.agent._handle_weather_query("weather in tulsa this weekend")
+            out = self.agent._handle_weather_query("weather in denver this weekend")
         spy.assert_not_called()
         self.assertIn("couldn't make out which place", out)
 
@@ -594,7 +594,7 @@ class TestSearchSynthesisGuard(AgentBase):
     def test_dump_shaped_synthesis_is_guarded(self):
         snippet = SimpleNamespace(
             succeeded="• **Title**: T\n**Source**: https://x.example\n"
-                      "**Snippet**: Tulsa is a city in Oklahoma.",
+                      "**Snippet**: Denver is a city in Colorado.",
             output="", status="success",
         )
         fake_client = MagicMock()
@@ -605,7 +605,7 @@ class TestSearchSynthesisGuard(AgentBase):
             return_value="",
         ):
             out = self.agent._synthesize_search_answer(
-                "what is tulsa", "tulsa", snippet)
+                "what is denver", "denver", snippet)
         self.assertNotIn("CONVERSATION SUMMARY UPDATE", out)
         self.assertIn("summary of our conversation", out)
 

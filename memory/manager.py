@@ -171,13 +171,18 @@ class MemoryManager:
         self.summary = ""           # Running summary of older messages
 
         # Persistent threads: id -> {"id", "title", "created_at",
-        # "updated_at", "messages": [{id, speaker, text, timestamp,
-        # pinned}], "summary": ""}. The active thread is the live
-        # conversation; every turn is appended to it, so the FULL thread
-        # survives even after short_term_context compresses.
+        # "updated_at", "seq", "messages": [{id, speaker, text,
+        # timestamp, pinned}], "summary": ""}. The active thread is
+        # the live conversation; every turn is appended to it, so
+        # the FULL thread survives even after short_term_context
+        # compresses. "seq" is a monotonic creation sequence
+        # (v1.2.6): thread summaries sort by updated_at, and two
+        # threads created in the same clock tick used to swap
+        # places between calls — the seq is the stable tie-break.
         self.threads = {}
         self.active_thread_id = None
         self._threads_file_mtime = None
+        self._thread_seq_counter = 0
 
         self.load_memories()
 
@@ -221,6 +226,37 @@ class MemoryManager:
                     self.active_thread_id = None
             else:
                 logger.info("No memory file found. Initializing empty memory.")
+            self._ensure_thread_seqs()
+
+    def _next_thread_seq(self):
+        """The next thread creation-sequence number (v1.2.6)."""
+        self._thread_seq_counter += 1
+        return self._thread_seq_counter
+
+    def _ensure_thread_seqs(self):
+        """Give every thread a creation sequence (v1.2.6).
+
+        Threads saved before seq existed (or written by another
+        writer without one) are backfilled deterministically:
+        oldest created_at first, ties in the order the threads
+        already sit in the dict — so the backfill itself can
+        never reshuffle the list it stabilizes. The counter is
+        raised past every existing seq first, so a backfilled
+        number never collides with a live one."""
+        existing = [t.get("seq") for t in self.threads.values()
+                    if isinstance(t.get("seq"), int)]
+        if existing:
+            self._thread_seq_counter = max(
+                self._thread_seq_counter, max(existing))
+        missing = [(idx, t) for idx, t in
+                   enumerate(self.threads.values())
+                   if not isinstance(t.get("seq"), int)]
+        if not missing:
+            return
+        missing.sort(
+            key=lambda p: (p[1].get("created_at", 0) or 0, p[0]))
+        for _idx, t in missing:
+            t["seq"] = self._next_thread_seq()
 
     def _read_threads_from_disk(self):
         """Fresh read of just the threads section of agent_memory.json.
@@ -262,6 +298,7 @@ class MemoryManager:
             return False
         changed = disk_threads != self.threads or disk_active != self.active_thread_id
         self.threads = disk_threads
+        self._ensure_thread_seqs()
         try:
             self._threads_file_mtime = os.path.getmtime(self.memory_file)
         except OSError:
@@ -701,6 +738,7 @@ class MemoryManager:
             "title": _thread_title_from_messages(messages),
             "created_at": now,
             "updated_at": now,
+            "seq": self._next_thread_seq(),
             "messages": messages,
             "summary": self.summary or "",
         }
@@ -733,7 +771,12 @@ class MemoryManager:
 
     def list_threads(self):
         """Summaries of all saved threads, newest first — what the user
-        sees when picking a thread to resume."""
+        sees when picking a thread to resume. Sort: updated_at
+        descending, ties broken by creation sequence descending
+        (v1.2.6) — two threads stamped in the same clock tick keep
+        a stable newest-created-first order instead of swapping
+        between calls (the flaky thread race)."""
+        self._ensure_thread_seqs()
         out = []
         for t in self.threads.values():
             messages = t.get("messages", [])
@@ -742,11 +785,12 @@ class MemoryManager:
                 "title": t.get("title") or "Conversation",
                 "created_at": t.get("created_at", 0),
                 "updated_at": t.get("updated_at", 0),
+                "seq": t.get("seq", 0),
                 "message_count": len(messages),
                 "pinned_count": sum(1 for m in messages if m.get("pinned")),
                 "active": t["id"] == self.active_thread_id,
             })
-        out.sort(key=lambda d: d["updated_at"], reverse=True)
+        out.sort(key=lambda d: (d["updated_at"], d["seq"]), reverse=True)
         return out
 
     def get_thread(self, thread_id):
@@ -766,6 +810,7 @@ class MemoryManager:
             "title": (title or "").strip() or "Conversation",
             "created_at": now,
             "updated_at": now,
+            "seq": self._next_thread_seq(),
             "messages": [],
             "summary": "",
         }

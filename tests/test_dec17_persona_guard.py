@@ -354,7 +354,19 @@ class TestScoping(_AgentCase):
     def test_casual_chat_is_untouched(self):
         result, calls = self._run_and_capture(
             CASUAL, lambda _n, _m: TIGGER_DISPLACED)
-        self.assertEqual(len(calls), 1)
+        # Re-pinned for v1.2.6 (Dec 27, 2026): the count was 1.
+        # CASUAL ("how's your day going?") is a scoped social
+        # turn under the v1.2.6 rules, so the persona guard's
+        # LLM-judge backstop consults once on the
+        # detector-silent answer; this stub answers the judge
+        # with the story text (not a parseable YES/NO), so the
+        # judge walks its three candidates and fails open —
+        # 1 answer + 3 judge attempts = 4 calls, and the
+        # answer still ships untouched, which is what this
+        # test exists to prove: neither the story-displacement
+        # guard nor the persona directive engages on casual
+        # chat, and the judge never blocks or alters it.
+        self.assertEqual(len(calls), 4)
         self.assertNotIn("PERSONA VOICE DIRECTIVE", calls[0][1])
         self.assertEqual(result, TIGGER_DISPLACED)
 

@@ -1,0 +1,680 @@
+[2026-12-28 10:18:48] Reminder: what my grandma's name is
+[2026-12-28 10:22:30] Reminder: what my grandma's name is
+[2026-12-28 10:23:26] Reminder: what my grandma's name is
+[2026-12-28 10:23:26] Reminder: what my name is
+[2026-12-28 10:23:26] Reminder: where I live
+[2026-12-28 10:23:26] Reminder: call Drew
+[2026-12-28 10:23:26] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:23:26] Reminder: Friday
+[2026-12-28 10:26:52] Reminder: call Drew
+[2026-12-28 10:26:52] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:26:52] Reminder: Friday
+[2026-12-28 10:27:26] Reminder: call Drew
+[2026-12-28 10:27:26] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:27:26] Reminder: Friday
+[2026-12-28 10:27:54] Reminder: call Drew
+[2026-12-28 10:27:54] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:27:54] Reminder: Friday
+[2026-12-28 10:27:54] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:28:12] Reminder: call Drew
+[2026-12-28 10:28:12] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:28:12] Reminder: Friday
+[2026-12-28 10:28:12] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:28:18] Reminder: call Drew
+[2026-12-28 10:28:18] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:28:18] Reminder: Friday
+[2026-12-28 10:28:18] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:28:22] Reminder: call Drew
+[2026-12-28 10:28:22] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:28:22] Reminder: Friday
+[2026-12-28 10:28:22] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:31:00] Reminder: call Drew
+[2026-12-28 10:31:00] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:31:00] Reminder: Friday
+[2026-12-28 10:31:00] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:32:01] Reminder: call Drew
+[2026-12-28 10:32:02] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:32:02] Reminder: Friday
+[2026-12-28 10:32:02] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:32:08] Reminder: call Drew
+[2026-12-28 10:32:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:32:08] Reminder: Friday
+[2026-12-28 10:32:28] Reminder: call Drew
+[2026-12-28 10:32:28] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:32:28] Reminder: Friday
+[2026-12-28 10:32:28] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:32:28] Reminder: who I am at (Due: 5)
+[2026-12-28 10:32:39] Reminder: call Drew
+[2026-12-28 10:32:39] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:32:39] Reminder: Friday
+[2026-12-28 10:32:39] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:32:39] Reminder: who I am at (Due: 5)
+[2026-12-28 10:32:46] Reminder: call Drew
+[2026-12-28 10:32:46] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:32:46] Reminder: Friday
+[2026-12-28 10:34:05] Reminder: call Drew
+[2026-12-28 10:34:05] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:34:05] Reminder: Friday
+[2026-12-28 10:34:05] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:34:05] Reminder: who I am at (Due: 5)
+[2026-12-28 10:35:57] Reminder: call Drew
+[2026-12-28 10:35:57] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:35:57] Reminder: Friday
+[2026-12-28 10:35:57] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:35:57] Reminder: who I am at (Due: 5)
+[2026-12-28 10:41:04] Reminder: water the plants
+[2026-12-28 10:41:04] Reminder: at  what my name is (Due: 8)
+[2026-12-28 10:43:32] Reminder: call Drew
+[2026-12-28 10:43:32] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:43:33] Reminder: Friday
+[2026-12-28 10:43:33] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:43:33] Reminder: who I am at (Due: 5)
+[2026-12-28 10:45:05] Reminder: water the plants
+[2026-12-28 10:45:05] Reminder: at  what my name is (Due: 8)
+[2026-12-28 10:47:58] Reminder: water the plants
+[2026-12-28 10:47:58] Reminder: at  what my name is (Due: 8)
+[2026-12-28 10:48:45] Reminder: water the plants
+[2026-12-28 10:48:45] Reminder: who I am at (Due: 5)
+[2026-12-28 10:48:45] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:48:51] Reminder: water the plants
+[2026-12-28 10:48:51] Reminder: who I am at (Due: 5)
+[2026-12-28 10:48:51] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:48:56] Reminder: water the plants
+[2026-12-28 10:48:56] Reminder: who I am at (Due: 5)
+[2026-12-28 10:48:56] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:50:33] Reminder: water the plants
+[2026-12-28 10:50:33] Reminder: at  what my name is (Due: 8)
+[2026-12-28 10:50:38] Reminder: water the plants
+[2026-12-28 10:50:38] Reminder: who I am at (Due: 5)
+[2026-12-28 10:50:38] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:51:58] Reminder: call Drew
+[2026-12-28 10:51:58] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:51:58] Reminder: Friday
+[2026-12-28 10:51:58] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:51:58] Reminder: who I am at (Due: 5)
+[2026-12-28 10:52:02] Reminder: water the plants
+[2026-12-28 10:52:02] Reminder: who I am at (Due: 5)
+[2026-12-28 10:52:02] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:53:49] Reminder: call Drew
+[2026-12-28 10:53:49] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:53:49] Reminder: Friday
+[2026-12-28 10:53:49] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:53:49] Reminder: who I am at (Due: 5)
+[2026-12-28 10:53:53] Reminder: water the plants
+[2026-12-28 10:53:53] Reminder: who I am at (Due: 5)
+[2026-12-28 10:53:53] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:56:15] Reminder: call Drew
+[2026-12-28 10:56:15] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 10:56:15] Reminder: Friday
+[2026-12-28 10:56:15] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 10:56:15] Reminder: who I am at (Due: 5)
+[2026-12-28 10:56:19] Reminder: water the plants
+[2026-12-28 10:56:19] Reminder: who I am at (Due: 5)
+[2026-12-28 10:56:19] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:00:49] Reminder: remind Drew
+[2026-12-28 11:02:51] Reminder: water the plants
+[2026-12-28 11:02:51] Reminder: at  what my name is (Due: 8)
+[2026-12-28 11:05:04] Reminder: call Drew
+[2026-12-28 11:05:04] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:05:04] Reminder: Friday
+[2026-12-28 11:05:04] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:05:05] Reminder: who I am at (Due: 5)
+[2026-12-28 11:05:08] Reminder: water the plants
+[2026-12-28 11:05:08] Reminder: who I am at (Due: 5)
+[2026-12-28 11:05:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:07:29] Reminder: water the plants
+[2026-12-28 11:07:36] Reminder: water the plants
+[2026-12-28 11:10:26] Reminder: water the plants
+[2026-12-28 11:11:14] Reminder: water the plants
+[2026-12-28 11:11:19] Reminder: water the plants
+[2026-12-28 11:11:26] Reminder: water the plants
+[2026-12-28 11:11:40] Reminder: water the plants
+[2026-12-28 11:11:40] Reminder: at  what my name is (Due: 8)
+[2026-12-28 11:12:40] Reminder: remind Drew
+[2026-12-28 11:13:54] Reminder: water the plants
+[2026-12-28 11:14:00] Reminder: remind Drew
+[2026-12-28 11:17:15] Reminder: call Drew
+[2026-12-28 11:17:15] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:17:15] Reminder: Friday
+[2026-12-28 11:17:15] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:17:16] Reminder: who I am at (Due: 5)
+[2026-12-28 11:17:19] Reminder: water the plants
+[2026-12-28 11:17:19] Reminder: who I am at (Due: 5)
+[2026-12-28 11:17:20] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:17:21] Reminder: water the plants
+[2026-12-28 11:18:32] Reminder: water the plants
+[2026-12-28 11:20:23] Reminder: call Drew
+[2026-12-28 11:20:23] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:20:23] Reminder: Friday
+[2026-12-28 11:20:23] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:20:24] Reminder: who I am at (Due: 5)
+[2026-12-28 11:20:28] Reminder: water the plants
+[2026-12-28 11:20:28] Reminder: who I am at (Due: 5)
+[2026-12-28 11:20:28] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:20:30] Reminder: water the plants
+[2026-12-28 11:21:19] Reminder: water the plants
+[2026-12-28 11:21:19] Reminder: at  what my name is (Due: 8)
+[2026-12-28 11:22:19] Reminder: remind Drew
+[2026-12-28 11:27:00] Reminder: when my  off is (Due: next day)
+[2026-12-28 11:27:00] Reminder: buy cat food Friday
+[2026-12-28 11:28:20] Reminder: remind Drew
+[2026-12-28 11:28:32] Reminder: water the plants
+[2026-12-28 11:28:32] Reminder: at  what my name is (Due: 8)
+[2026-12-28 11:29:59] Reminder: call Drew
+[2026-12-28 11:29:59] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:29:59] Reminder: Friday
+[2026-12-28 11:29:59] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:29:59] Reminder: who I am at (Due: 5)
+[2026-12-28 11:30:03] Reminder: water the plants
+[2026-12-28 11:30:03] Reminder: who I am at (Due: 5)
+[2026-12-28 11:30:03] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:30:05] Reminder: water the plants
+[2026-12-28 11:32:40] Reminder: when my  off is (Due: next day)
+[2026-12-28 11:32:45] Reminder: when my  off is (Due: next day)
+[2026-12-28 11:38:39] Reminder: buy cat food Friday
+[2026-12-28 11:38:51] Reminder: remind Drew
+[2026-12-28 11:39:01] Reminder: water the plants
+[2026-12-28 11:39:01] Reminder: at  what my name is (Due: 8)
+[2026-12-28 11:40:31] Reminder: buy cat food Friday
+[2026-12-28 11:41:35] Reminder: buy cat food Friday
+[2026-12-28 11:41:35] Reminder: who I am at (Due: 5)
+[2026-12-28 11:41:47] Reminder: buy cat food Friday
+[2026-12-28 11:41:47] Reminder: who I am at (Due: 5)
+[2026-12-28 11:41:53] Reminder: buy cat food Friday
+[2026-12-28 11:41:53] Reminder: who I am at (Due: 5)
+[2026-12-28 11:41:59] Reminder: buy cat food Friday
+[2026-12-28 11:41:59] Reminder: who I am at (Due: 5)
+[2026-12-28 11:43:44] Reminder: call Drew
+[2026-12-28 11:43:44] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:43:44] Reminder: Friday
+[2026-12-28 11:43:44] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:43:44] Reminder: who I am at (Due: 5)
+[2026-12-28 11:43:48] Reminder: water the plants
+[2026-12-28 11:43:48] Reminder: who I am at (Due: 5)
+[2026-12-28 11:43:48] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:43:50] Reminder: water the plants
+[2026-12-28 11:43:55] Reminder: buy cat food Friday
+[2026-12-28 11:43:55] Reminder: who I am at (Due: 5)
+[2026-12-28 11:49:05] Reminder: buy cat food Friday
+[2026-12-28 11:49:05] Reminder: who I am at (Due: 5)
+[2026-12-28 11:49:12] Reminder: buy cat food Friday
+[2026-12-28 11:50:50] Reminder: call Drew
+[2026-12-28 11:50:50] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:50:50] Reminder: Friday
+[2026-12-28 11:50:50] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:50:51] Reminder: who I am at (Due: 5)
+[2026-12-28 11:50:55] Reminder: water the plants
+[2026-12-28 11:50:55] Reminder: who I am at (Due: 5)
+[2026-12-28 11:50:55] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:50:57] Reminder: water the plants
+[2026-12-28 11:51:02] Reminder: buy cat food Friday
+[2026-12-28 11:51:02] Reminder: who I am at (Due: 5)
+[2026-12-28 11:55:28] Reminder: feed the cats at (Due: 8)
+[2026-12-28 11:55:28] Reminder: what my name is at (Due: 8)
+[2026-12-28 11:58:16] Reminder: call Drew
+[2026-12-28 11:58:16] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:58:16] Reminder: Friday
+[2026-12-28 11:58:16] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 11:58:16] Reminder: who I am at (Due: 5)
+[2026-12-28 11:58:20] Reminder: water the plants
+[2026-12-28 11:58:20] Reminder: who I am at (Due: 5)
+[2026-12-28 11:58:20] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 11:58:22] Reminder: water the plants
+[2026-12-28 11:58:27] Reminder: buy cat food Friday
+[2026-12-28 11:58:27] Reminder: who I am at (Due: 5)
+[2026-12-28 11:58:49] Reminder: buy cat food Friday
+[2026-12-28 11:58:58] Reminder: remind Drew
+[2026-12-28 11:59:08] Reminder: water the plants
+[2026-12-28 11:59:08] Reminder: at  what my name is (Due: 8)
+[2026-12-28 12:08:47] Reminder: buy cat food Friday
+[2026-12-28 12:08:47] Reminder: who I am at (Due: 5)
+[2026-12-28 12:08:51] Reminder: water the plants
+[2026-12-28 12:08:58] Reminder: water the plants
+[2026-12-28 12:08:58] Reminder: who I am at (Due: 5)
+[2026-12-28 12:08:58] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:09:01] Reminder: call Drew
+[2026-12-28 12:09:01] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:09:01] Reminder: Friday
+[2026-12-28 12:09:01] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:09:01] Reminder: who I am at (Due: 5)
+[2026-12-28 12:10:30] Reminder: call Drew
+[2026-12-28 12:10:30] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:10:30] Reminder: Friday
+[2026-12-28 12:10:30] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:10:30] Reminder: who I am at (Due: 5)
+[2026-12-28 12:10:34] Reminder: water the plants
+[2026-12-28 12:10:34] Reminder: who I am at (Due: 5)
+[2026-12-28 12:10:34] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:10:36] Reminder: water the plants
+[2026-12-28 12:10:40] Reminder: buy cat food Friday
+[2026-12-28 12:10:40] Reminder: who I am at (Due: 5)
+[2026-12-28 12:13:47] Reminder: buy cat food Friday
+[2026-12-28 12:13:47] Reminder: who I am at (Due: 5)
+[2026-12-28 12:14:22] Reminder: buy cat food Friday
+[2026-12-28 12:14:22] Reminder: who I am at (Due: 5)
+[2026-12-28 12:14:26] Reminder: water the plants
+[2026-12-28 12:14:33] Reminder: water the plants
+[2026-12-28 12:14:33] Reminder: who I am at (Due: 5)
+[2026-12-28 12:14:33] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:14:36] Reminder: call Drew
+[2026-12-28 12:14:36] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:14:36] Reminder: Friday
+[2026-12-28 12:14:36] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:14:36] Reminder: who I am at (Due: 5)
+[2026-12-28 12:17:51] Reminder: buy cat food Friday
+[2026-12-28 12:17:51] Reminder: who I am at (Due: 5)
+[2026-12-28 12:17:55] Reminder: water the plants
+[2026-12-28 12:18:01] Reminder: water the plants
+[2026-12-28 12:18:01] Reminder: who I am at (Due: 5)
+[2026-12-28 12:18:01] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:18:04] Reminder: call Drew
+[2026-12-28 12:18:05] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:18:05] Reminder: Friday
+[2026-12-28 12:18:05] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:18:05] Reminder: who I am at (Due: 5)
+[2026-12-28 12:20:12] Reminder: call Drew
+[2026-12-28 12:20:12] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:20:12] Reminder: Friday
+[2026-12-28 12:20:12] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:20:12] Reminder: who I am at (Due: 5)
+[2026-12-28 12:20:16] Reminder: water the plants
+[2026-12-28 12:20:16] Reminder: who I am at (Due: 5)
+[2026-12-28 12:20:16] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:20:18] Reminder: water the plants
+[2026-12-28 12:20:23] Reminder: buy cat food Friday
+[2026-12-28 12:20:23] Reminder: who I am at (Due: 5)
+[2026-12-28 12:22:08] Reminder: feed the cats at (Due: 8)
+[2026-12-28 12:22:08] Reminder: what my name is at (Due: 8)
+[2026-12-28 12:22:30] Reminder: buy cat food Friday
+[2026-12-28 12:22:38] Reminder: remind Drew
+[2026-12-28 12:22:48] Reminder: water the plants
+[2026-12-28 12:22:48] Reminder: at  what my name is (Due: 8)
+[2026-12-28 12:30:08] Reminder: call Drew
+[2026-12-28 12:30:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:30:08] Reminder: Friday
+[2026-12-28 12:30:08] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:30:08] Reminder: who I am at (Due: 5)
+[2026-12-28 12:30:13] Reminder: water the plants
+[2026-12-28 12:30:13] Reminder: who I am at (Due: 5)
+[2026-12-28 12:30:13] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:30:15] Reminder: water the plants
+[2026-12-28 12:30:20] Reminder: buy cat food Friday
+[2026-12-28 12:30:20] Reminder: who I am at (Due: 5)
+[2026-12-28 12:32:19] Reminder: buy cat food Friday
+[2026-12-28 12:32:27] Reminder: remind Drew
+[2026-12-28 12:32:37] Reminder: water the plants
+[2026-12-28 12:32:37] Reminder: at  what my name is (Due: 8)
+[2026-12-28 12:39:56] Reminder: call Drew
+[2026-12-28 12:39:56] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:39:56] Reminder: Friday
+[2026-12-28 12:39:56] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:39:56] Reminder: who I am at (Due: 5)
+[2026-12-28 12:40:00] Reminder: water the plants
+[2026-12-28 12:40:01] Reminder: who I am at (Due: 5)
+[2026-12-28 12:40:01] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:40:03] Reminder: water the plants
+[2026-12-28 12:40:08] Reminder: buy cat food Friday
+[2026-12-28 12:40:08] Reminder: who I am at (Due: 5)
+[2026-12-28 12:41:39] Reminder: buy cat food Friday
+[2026-12-28 12:42:02] Reminder: buy cat food Friday
+[2026-12-28 12:42:23] Reminder: feed the cats at (Due: 8)
+[2026-12-28 12:42:23] Reminder: what my name is at (Due: 8)
+[2026-12-28 12:42:32] Reminder: buy cat food Friday
+[2026-12-28 12:42:39] Reminder: remind Drew
+[2026-12-28 12:42:50] Reminder: water the plants
+[2026-12-28 12:42:50] Reminder: at  what my name is (Due: 8)
+[2026-12-28 12:47:39] Reminder: call Drew
+[2026-12-28 12:47:40] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:47:40] Reminder: Friday
+[2026-12-28 12:47:40] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 12:47:40] Reminder: who I am at (Due: 5)
+[2026-12-28 12:47:44] Reminder: water the plants
+[2026-12-28 12:47:44] Reminder: who I am at (Due: 5)
+[2026-12-28 12:47:44] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 12:47:46] Reminder: water the plants
+[2026-12-28 12:47:51] Reminder: buy cat food Friday
+[2026-12-28 12:47:51] Reminder: who I am at (Due: 5)
+[2026-12-28 12:48:03] Reminder: buy cat food Friday
+[2026-12-28 12:56:34] Reminder: clock out at (Due: 8)
+[2026-12-28 12:56:43] Reminder: clock out at (Due: 8)
+[2026-12-28 12:56:54] Reminder: buy cat food Friday
+[2026-12-28 12:57:02] Reminder: remind Drew
+[2026-12-28 12:57:12] Reminder: water the plants
+[2026-12-28 12:57:12] Reminder: at  what my name is (Due: 8)
+[2026-12-28 13:00:03] Reminder: call Drew
+[2026-12-28 13:00:03] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:00:03] Reminder: Friday
+[2026-12-28 13:00:03] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:00:04] Reminder: who I am at (Due: 5)
+[2026-12-28 13:00:08] Reminder: water the plants
+[2026-12-28 13:00:08] Reminder: who I am at (Due: 5)
+[2026-12-28 13:00:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:00:10] Reminder: water the plants
+[2026-12-28 13:00:15] Reminder: buy cat food Friday
+[2026-12-28 13:00:15] Reminder: who I am at (Due: 5)
+[2026-12-28 13:00:27] Reminder: buy cat food Friday
+[2026-12-28 13:03:48] Reminder: clock out at (Due: 8)
+[2026-12-28 13:05:42] Reminder: clock out at (Due: 8)
+[2026-12-28 13:05:45] Reminder: clock out at (Due: 8)
+[2026-12-28 13:07:01] Reminder: buy cat food Friday
+[2026-12-28 13:07:06] Reminder: water the plants
+[2026-12-28 13:07:44] Reminder: feed the cats at (Due: 8)
+[2026-12-28 13:07:44] Reminder: what my name is at (Due: 8)
+[2026-12-28 13:07:55] Reminder: buy cat food Friday
+[2026-12-28 13:08:03] Reminder: remind Drew
+[2026-12-28 13:08:13] Reminder: water the plants
+[2026-12-28 13:08:13] Reminder: at  what my name is (Due: 8)
+[2026-12-28 13:10:58] Reminder: call Drew
+[2026-12-28 13:10:58] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:10:58] Reminder: Friday
+[2026-12-28 13:10:58] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:10:58] Reminder: who I am at (Due: 5)
+[2026-12-28 13:11:03] Reminder: water the plants
+[2026-12-28 13:11:03] Reminder: who I am at (Due: 5)
+[2026-12-28 13:11:03] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:11:05] Reminder: water the plants
+[2026-12-28 13:11:10] Reminder: buy cat food Friday
+[2026-12-28 13:11:10] Reminder: who I am at (Due: 5)
+[2026-12-28 13:11:22] Reminder: buy cat food Friday
+[2026-12-28 13:17:52] Reminder: clock out at (Due: 8)
+[2026-12-28 13:19:20] Reminder: buy cat food Friday
+[2026-12-28 13:19:31] Reminder: remind Drew
+[2026-12-28 13:19:50] Reminder: water the plants
+[2026-12-28 13:19:50] Reminder: at  what my name is (Due: 8)
+[2026-12-28 13:21:24] Reminder: call Drew
+[2026-12-28 13:21:24] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:21:24] Reminder: Friday
+[2026-12-28 13:21:24] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:21:24] Reminder: who I am at (Due: 5)
+[2026-12-28 13:21:29] Reminder: water the plants
+[2026-12-28 13:21:29] Reminder: who I am at (Due: 5)
+[2026-12-28 13:21:29] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:21:31] Reminder: water the plants
+[2026-12-28 13:21:36] Reminder: buy cat food Friday
+[2026-12-28 13:21:36] Reminder: who I am at (Due: 5)
+[2026-12-28 13:21:49] Reminder: buy cat food Friday
+[2026-12-28 13:22:49] Reminder: feed the cats at (Due: 8)
+[2026-12-28 13:22:50] Reminder: what my name is at (Due: 8)
+[2026-12-28 13:23:13] Reminder: clock out at (Due: 8)
+[2026-12-28 13:29:47] Reminder: clock out at (Due: 8)
+[2026-12-28 13:29:56] Reminder: feed the cats at (Due: 8)
+[2026-12-28 13:29:56] Reminder: what my name is at (Due: 8)
+[2026-12-28 13:30:04] Reminder: buy cat food Friday
+[2026-12-28 13:30:15] Reminder: remind Drew
+[2026-12-28 13:30:32] Reminder: water the plants
+[2026-12-28 13:30:32] Reminder: at  what my name is (Due: 8)
+[2026-12-28 13:32:05] Reminder: call Drew
+[2026-12-28 13:32:05] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:32:05] Reminder: Friday
+[2026-12-28 13:32:05] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:32:05] Reminder: who I am at (Due: 5)
+[2026-12-28 13:32:11] Reminder: water the plants
+[2026-12-28 13:32:11] Reminder: who I am at (Due: 5)
+[2026-12-28 13:32:11] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:32:13] Reminder: water the plants
+[2026-12-28 13:32:19] Reminder: buy cat food Friday
+[2026-12-28 13:32:19] Reminder: who I am at (Due: 5)
+[2026-12-28 13:32:33] Reminder: buy cat food Friday
+[2026-12-28 13:40:07] Reminder: clock out at (Due: 8)
+[2026-12-28 13:40:22] Reminder: call Drew
+[2026-12-28 13:40:22] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:40:22] Reminder: Friday
+[2026-12-28 13:40:22] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:40:23] Reminder: who I am at (Due: 5)
+[2026-12-28 13:40:30] Reminder: water the plants
+[2026-12-28 13:40:30] Reminder: who I am at (Due: 5)
+[2026-12-28 13:40:30] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:40:32] Reminder: water the plants
+[2026-12-28 13:40:39] Reminder: buy cat food Friday
+[2026-12-28 13:40:39] Reminder: who I am at (Due: 5)
+[2026-12-28 13:40:54] Reminder: buy cat food Friday
+[2026-12-28 13:55:44] Reminder: water the plants
+[2026-12-28 13:55:44] Reminder: at  what my name is (Due: 8)
+[2026-12-28 13:55:52] Reminder: remind Drew
+[2026-12-28 13:56:04] Reminder: buy cat food Friday
+[2026-12-28 13:56:10] Reminder: feed the cats at (Due: 8)
+[2026-12-28 13:56:10] Reminder: what my name is at (Due: 8)
+[2026-12-28 13:56:23] Reminder: clock out at (Due: 8)
+[2026-12-28 13:59:38] Reminder: call Drew
+[2026-12-28 13:59:38] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:59:38] Reminder: Friday
+[2026-12-28 13:59:38] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 13:59:38] Reminder: who I am at (Due: 5)
+[2026-12-28 13:59:43] Reminder: water the plants
+[2026-12-28 13:59:43] Reminder: who I am at (Due: 5)
+[2026-12-28 13:59:43] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 13:59:45] Reminder: water the plants
+[2026-12-28 13:59:50] Reminder: buy cat food Friday
+[2026-12-28 13:59:50] Reminder: who I am at (Due: 5)
+[2026-12-28 14:00:03] Reminder: buy cat food Friday
+[2026-12-28 14:02:45] Reminder: call Drew
+[2026-12-28 14:02:45] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:02:45] Reminder: Friday
+[2026-12-28 14:02:45] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 14:02:45] Reminder: who I am at (Due: 5)
+[2026-12-28 14:02:51] Reminder: water the plants
+[2026-12-28 14:02:51] Reminder: who I am at (Due: 5)
+[2026-12-28 14:02:51] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:02:53] Reminder: water the plants
+[2026-12-28 14:02:58] Reminder: buy cat food Friday
+[2026-12-28 14:02:58] Reminder: who I am at (Due: 5)
+[2026-12-28 14:03:11] Reminder: buy cat food Friday
+[2026-12-28 14:11:08] Reminder: call Drew
+[2026-12-28 14:11:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:11:08] Reminder: Friday
+[2026-12-28 14:11:08] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 14:11:08] Reminder: who I am at (Due: 5)
+[2026-12-28 14:11:13] Reminder: water the plants
+[2026-12-28 14:11:13] Reminder: who I am at (Due: 5)
+[2026-12-28 14:11:13] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:11:16] Reminder: water the plants
+[2026-12-28 14:11:21] Reminder: buy cat food Friday
+[2026-12-28 14:11:21] Reminder: who I am at (Due: 5)
+[2026-12-28 14:11:34] Reminder: buy cat food Friday
+[2026-12-28 14:26:21] Reminder: water the plants
+[2026-12-28 14:26:21] Reminder: at  what my name is (Due: 8)
+[2026-12-28 14:26:31] Reminder: remind Drew
+[2026-12-28 14:26:45] Reminder: buy cat food Friday
+[2026-12-28 14:26:52] Reminder: feed the cats at (Due: 8)
+[2026-12-28 14:26:52] Reminder: what my name is at (Due: 8)
+[2026-12-28 14:27:07] Reminder: clock out at (Due: 8)
+[2026-12-28 14:31:48] Reminder: water the plants
+[2026-12-28 14:31:48] Reminder: at  what my name is (Due: 8)
+[2026-12-28 14:32:00] Reminder: remind Drew
+[2026-12-28 14:32:17] Reminder: buy cat food Friday
+[2026-12-28 14:32:25] Reminder: feed the cats at (Due: 8)
+[2026-12-28 14:32:25] Reminder: what my name is at (Due: 8)
+[2026-12-28 14:32:44] Reminder: clock out at (Due: 8)
+[2026-12-28 14:32:46] Reminder: call Drew
+[2026-12-28 14:32:47] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:32:47] Reminder: Friday
+[2026-12-28 14:32:47] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 14:32:47] Reminder: who I am at (Due: 5)
+[2026-12-28 14:32:54] Reminder: water the plants
+[2026-12-28 14:32:54] Reminder: who I am at (Due: 5)
+[2026-12-28 14:32:54] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:32:58] Reminder: water the plants
+[2026-12-28 14:33:06] Reminder: buy cat food Friday
+[2026-12-28 14:33:06] Reminder: who I am at (Due: 5)
+[2026-12-28 14:33:23] Reminder: buy cat food Friday
+[2026-12-28 14:42:31] Reminder: call Drew
+[2026-12-28 14:42:31] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:42:32] Reminder: Friday
+[2026-12-28 14:42:32] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 14:42:32] Reminder: who I am at (Due: 5)
+[2026-12-28 14:42:37] Reminder: water the plants
+[2026-12-28 14:42:37] Reminder: who I am at (Due: 5)
+[2026-12-28 14:42:37] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 14:42:39] Reminder: water the plants
+[2026-12-28 14:42:44] Reminder: buy cat food Friday
+[2026-12-28 14:42:44] Reminder: who I am at (Due: 5)
+[2026-12-28 14:42:58] Reminder: buy cat food Friday
+[2026-12-28 15:03:59] Reminder: water the plants
+[2026-12-28 15:03:59] Reminder: at  what my name is (Due: 8)
+[2026-12-28 15:04:07] Reminder: remind Drew
+[2026-12-28 15:04:19] Reminder: buy cat food Friday
+[2026-12-28 15:04:25] Reminder: feed the cats at (Due: 8)
+[2026-12-28 15:04:25] Reminder: what my name is at (Due: 8)
+[2026-12-28 15:04:41] Reminder: clock out at (Due: 8)
+[2026-12-28 15:07:14] Reminder: call Drew
+[2026-12-28 15:07:14] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:07:14] Reminder: Friday
+[2026-12-28 15:07:14] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 15:07:14] Reminder: who I am at (Due: 5)
+[2026-12-28 15:07:19] Reminder: water the plants
+[2026-12-28 15:07:19] Reminder: who I am at (Due: 5)
+[2026-12-28 15:07:19] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:07:21] Reminder: water the plants
+[2026-12-28 15:07:27] Reminder: buy cat food Friday
+[2026-12-28 15:07:27] Reminder: who I am at (Due: 5)
+[2026-12-28 15:07:40] Reminder: buy cat food Friday
+[2026-12-28 15:16:57] Reminder: call Drew
+[2026-12-28 15:16:57] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:16:57] Reminder: Friday
+[2026-12-28 15:16:57] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 15:16:57] Reminder: who I am at (Due: 5)
+[2026-12-28 15:17:02] Reminder: water the plants
+[2026-12-28 15:17:02] Reminder: who I am at (Due: 5)
+[2026-12-28 15:17:02] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:17:05] Reminder: water the plants
+[2026-12-28 15:17:10] Reminder: buy cat food Friday
+[2026-12-28 15:17:10] Reminder: who I am at (Due: 5)
+[2026-12-28 15:17:27] Reminder: buy cat food Friday
+[2026-12-28 15:31:00] Reminder: water the plants
+[2026-12-28 15:31:00] Reminder: at  what my name is (Due: 8)
+[2026-12-28 15:31:11] Reminder: remind Drew
+[2026-12-28 15:31:22] Reminder: buy cat food Friday
+[2026-12-28 15:31:28] Reminder: feed the cats at (Due: 8)
+[2026-12-28 15:31:28] Reminder: what my name is at (Due: 8)
+[2026-12-28 15:31:42] Reminder: clock out at (Due: 8)
+[2026-12-28 15:35:35] Reminder: call Drew
+[2026-12-28 15:35:35] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:35:35] Reminder: Friday
+[2026-12-28 15:35:35] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 15:35:36] Reminder: who I am at (Due: 5)
+[2026-12-28 15:35:46] Reminder: water the plants
+[2026-12-28 15:35:46] Reminder: who I am at (Due: 5)
+[2026-12-28 15:35:46] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:35:51] Reminder: water the plants
+[2026-12-28 15:36:03] Reminder: buy cat food Friday
+[2026-12-28 15:36:03] Reminder: who I am at (Due: 5)
+[2026-12-28 15:36:23] Reminder: buy cat food Friday
+[2026-12-28 15:48:49] Reminder: call Drew
+[2026-12-28 15:48:50] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:48:50] Reminder: Friday
+[2026-12-28 15:48:50] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 15:48:50] Reminder: who I am at (Due: 5)
+[2026-12-28 15:48:55] Reminder: water the plants
+[2026-12-28 15:48:55] Reminder: who I am at (Due: 5)
+[2026-12-28 15:48:55] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 15:48:57] Reminder: water the plants
+[2026-12-28 15:49:03] Reminder: buy cat food Friday
+[2026-12-28 15:49:03] Reminder: who I am at (Due: 5)
+[2026-12-28 15:49:17] Reminder: buy cat food Friday
+[2026-12-28 16:06:01] Reminder: call Drew
+[2026-12-28 16:06:01] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:06:01] Reminder: Friday
+[2026-12-28 16:06:01] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 16:06:01] Reminder: who I am at (Due: 5)
+[2026-12-28 16:06:06] Reminder: water the plants
+[2026-12-28 16:06:06] Reminder: who I am at (Due: 5)
+[2026-12-28 16:06:06] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:06:09] Reminder: water the plants
+[2026-12-28 16:06:14] Reminder: buy cat food Friday
+[2026-12-28 16:06:14] Reminder: who I am at (Due: 5)
+[2026-12-28 16:06:41] Reminder: buy cat food Friday
+[2026-12-28 16:11:37] Reminder: call Drew
+[2026-12-28 16:11:37] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:11:37] Reminder: Friday
+[2026-12-28 16:11:37] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 16:11:38] Reminder: who I am at (Due: 5)
+[2026-12-28 16:11:43] Reminder: water the plants
+[2026-12-28 16:11:43] Reminder: who I am at (Due: 5)
+[2026-12-28 16:11:43] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:11:45] Reminder: water the plants
+[2026-12-28 16:11:51] Reminder: buy cat food Friday
+[2026-12-28 16:11:51] Reminder: who I am at (Due: 5)
+[2026-12-28 16:12:05] Reminder: buy cat food Friday
+[2026-12-28 16:14:28] Reminder: water the plants
+[2026-12-28 16:14:28] Reminder: at  what my name is (Due: 8)
+[2026-12-28 16:14:37] Reminder: remind Drew
+[2026-12-28 16:14:49] Reminder: buy cat food Friday
+[2026-12-28 16:14:54] Reminder: feed the cats at (Due: 8)
+[2026-12-28 16:14:54] Reminder: what my name is at (Due: 8)
+[2026-12-28 16:15:07] Reminder: clock out at (Due: 8)
+[2026-12-28 16:18:35] Reminder: feed the cats at (Due: 8)
+[2026-12-28 16:18:35] Reminder: what my name is at (Due: 8)
+[2026-12-28 16:20:02] Reminder: water the plants
+[2026-12-28 16:20:02] Reminder: at  what my name is (Due: 8)
+[2026-12-28 16:20:11] Reminder: remind Drew
+[2026-12-28 16:20:23] Reminder: buy cat food Friday
+[2026-12-28 16:20:29] Reminder: feed the cats at (Due: 8)
+[2026-12-28 16:20:29] Reminder: what my name is at (Due: 8)
+[2026-12-28 16:20:42] Reminder: clock out at (Due: 8)
+[2026-12-28 16:24:59] Reminder: call Drew
+[2026-12-28 16:24:59] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:24:59] Reminder: Friday
+[2026-12-28 16:24:59] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 16:25:00] Reminder: who I am at (Due: 5)
+[2026-12-28 16:25:05] Reminder: water the plants
+[2026-12-28 16:25:05] Reminder: who I am at (Due: 5)
+[2026-12-28 16:25:05] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:25:07] Reminder: water the plants
+[2026-12-28 16:25:13] Reminder: buy cat food Friday
+[2026-12-28 16:25:13] Reminder: who I am at (Due: 5)
+[2026-12-28 16:25:26] Reminder: buy cat food Friday
+[2026-12-28 16:39:08] Reminder: call Drew
+[2026-12-28 16:39:08] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:39:08] Reminder: Friday
+[2026-12-28 16:39:08] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 16:39:08] Reminder: who I am at (Due: 5)
+[2026-12-28 16:39:13] Reminder: water the plants
+[2026-12-28 16:39:13] Reminder: who I am at (Due: 5)
+[2026-12-28 16:39:13] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:39:15] Reminder: water the plants
+[2026-12-28 16:39:21] Reminder: buy cat food Friday
+[2026-12-28 16:39:21] Reminder: who I am at (Due: 5)
+[2026-12-28 16:39:35] Reminder: buy cat food Friday
+[2026-12-28 16:55:32] Reminder: water the plants
+[2026-12-28 16:55:32] Reminder: at  what my name is (Due: 8)
+[2026-12-28 16:55:42] Reminder: remind Drew
+[2026-12-28 16:55:53] Reminder: buy cat food Friday
+[2026-12-28 16:56:00] Reminder: feed the cats at (Due: 8)
+[2026-12-28 16:56:00] Reminder: what my name is at (Due: 8)
+[2026-12-28 16:56:12] Reminder: clock out at (Due: 8)
+[2026-12-28 16:59:31] Reminder: call Drew
+[2026-12-28 16:59:31] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:59:31] Reminder: Friday
+[2026-12-28 16:59:31] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 16:59:31] Reminder: who I am at (Due: 5)
+[2026-12-28 16:59:37] Reminder: water the plants
+[2026-12-28 16:59:37] Reminder: who I am at (Due: 5)
+[2026-12-28 16:59:37] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 16:59:39] Reminder: water the plants
+[2026-12-28 16:59:45] Reminder: buy cat food Friday
+[2026-12-28 16:59:45] Reminder: who I am at (Due: 5)
+[2026-12-28 16:59:59] Reminder: buy cat food Friday
+[2026-12-28 17:25:51] Reminder: call Drew
+[2026-12-28 17:25:51] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 17:25:51] Reminder: Friday
+[2026-12-28 17:25:51] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 17:25:52] Reminder: who I am at (Due: 5)
+[2026-12-28 17:25:57] Reminder: water the plants
+[2026-12-28 17:25:57] Reminder: who I am at (Due: 5)
+[2026-12-28 17:25:57] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 17:25:59] Reminder: water the plants
+[2026-12-28 17:26:05] Reminder: buy cat food Friday
+[2026-12-28 17:26:05] Reminder: who I am at (Due: 5)
+[2026-12-28 17:26:20] Reminder: buy cat food Friday
+[2026-12-28 17:32:00] Reminder: call Drew
+[2026-12-28 17:32:00] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 17:32:00] Reminder: Friday
+[2026-12-28 17:32:00] Reminder: can you remind me to call mom at ? (Due: 5)
+[2026-12-28 17:32:01] Reminder: who I am at (Due: 5)
+[2026-12-28 17:32:07] Reminder: water the plants
+[2026-12-28 17:32:07] Reminder: who I am at (Due: 5)
+[2026-12-28 17:32:07] Reminder: at  to take my meds (Due: 9)
+[2026-12-28 17:32:10] Reminder: water the plants
+[2026-12-28 17:32:17] Reminder: buy cat food Friday
+[2026-12-28 17:32:17] Reminder: who I am at (Due: 5)
+[2026-12-28 17:32:35] Reminder: buy cat food Friday

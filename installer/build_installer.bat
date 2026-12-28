@@ -12,7 +12,7 @@ REM     if it is missing, this script rebuilds it with npm.
 REM   - The app launcher is start_app.bat, which ships in the repo.
 REM     (Older revisions packaged a prebuilt Lumin.exe that only
 REM     existed on the author's machine - that is gone.)
-REM Output: dist_installer\LUMIN_Setup_v1.2.0.exe
+REM Output: dist_installer\LUMIN_Setup_v1.2.33.exe
 REM ============================================================
 
 cd /d "%~dp0"
@@ -86,6 +86,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo [OK] Installer built: %PROJ%\dist_installer\LUMIN_Setup_v1.2.0.exe
+echo [OK] Installer built: %PROJ%\dist_installer\LUMIN_Setup_v1.2.33.exe
 pause
 exit /b 0

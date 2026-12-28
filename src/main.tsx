@@ -510,6 +510,7 @@ export class GdmLiveAudio extends LitElement {
   @state() private openThreadLoading = false;
   @state() private activeThreadId: string | null = null;
   @state() activeContextSubTab: 'USER' | 'IDENTITY' | 'MEMORY' | 'RULES' = 'USER';
+  @state() contextTransferNotice: string = '';
   @state() activeSkillCategoryFilter: string = 'ALL';
   @state() isCreatingCustomSkill: boolean = false;
   @state() activeSkill: string = '';
