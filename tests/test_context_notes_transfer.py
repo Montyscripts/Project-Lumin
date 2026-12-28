@@ -91,6 +91,16 @@ class TestContextTransferServer(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # The staged server needs the Node packages (express) from
+        # node_modules. Where they are not installed — e.g. a CI job
+        # that runs pytest without `npm ci` — that is an environment
+        # gap, not a failure: skip, like the suite's other
+        # machine-dependent tests.
+        if not os.path.isdir(os.path.join(PROJECT_ROOT, "node_modules",
+                                          "express")):
+            raise unittest.SkipTest(
+                "node_modules/express not installed — transfer server "
+                "tests need `npm ci` first")
         cls.tmp = tempfile.mkdtemp(prefix="lumin-transfer-test-")
         for name in ("server.js", "package.json",
                      "agent_config.example.json", "connectors.json"):
