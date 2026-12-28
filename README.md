@@ -121,7 +121,7 @@ Most voice assistants send your voice to the cloud, answer slowly, and can't tou
 
 ---
 
-## ☁️ Cloud Brain (Optional)
+## 🧠 Cloud Brain (Optional)
 
 Lumin runs fully on local models — but if you want a bigger brain for the hard questions, the **Cloud Brain** lets you route chats to a hosted model instead:
 
