@@ -20,6 +20,14 @@ PyAudio>=0.2.14
 # removed — it is effectively unmaintained (last release 20231117) and
 # duplicated this engine. See core/upload_pipeline.py.
 faster-whisper>=1.0.0
+# PyAV is faster-whisper's audio decoder (a transitive dependency —
+# faster-whisper only floors it at av>=11). faster-whisper 1.2.x
+# decodes with av.open(..., metadata_errors="ignore"); PyAV removed
+# that keyword in 19, so an unpinned install now pairs the two
+# incompatibly and every transcription dies with "open() got an
+# unexpected keyword argument 'metadata_errors'". Verified working:
+# av 16/17/18; broken: av 19.
+av>=14,<19
 sounddevice>=0.4.6
 edge-tts>=7.2.0
 numpy>=1.26.0,<3.0.0

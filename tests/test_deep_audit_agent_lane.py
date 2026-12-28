@@ -32,6 +32,64 @@ from core.upload_pipeline import UploadPipeline
 from tools.registry import PRACTICE_MODE_MESSAGE
 
 
+def _make_claim_pdf_bytes() -> bytes:
+    """A well-formed one-page PDF carrying the claim sentence, produced
+    by a real PDF writer at test time.
+
+    The previous fixture was a hand-written byte string with no valid
+    xref table; lenient readers recovered it while strict ones (the
+    pypdf/PyMuPDF builds on CI runners) reported 0 pages, so the
+    report-shape assertions depended on which libraries happened to
+    be installed. A writer-produced file parses identically
+    everywhere. Falls back through the writers in dependency order,
+    and finally to the legacy bytes for library-free environments,
+    where the pipeline's stream-regex fallback reads them.
+    """
+    text = "Main Claim: AI models require 16GB RAM for optimal performance."
+    try:
+        import pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 720), text, fontsize=12)
+        data = doc.tobytes()
+        doc.close()
+        return data
+    except Exception:
+        pass
+    try:
+        import io as _io
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (DecodedStreamObject, DictionaryObject,
+                                   NameObject)
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        content = DecodedStreamObject()
+        content.set_data(
+            f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(content)
+        font = DictionaryObject()
+        font.update({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        fonts = DictionaryObject()
+        fonts[NameObject("/F1")] = font
+        resources = DictionaryObject()
+        resources[NameObject("/Font")] = fonts
+        page[NameObject("/Resources")] = resources
+        buf = _io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+    except Exception:
+        pass
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length 55 >>\nstream\nBT\n/F1 12 Tf\n"
+        b"(Main Claim: AI models require 16GB RAM for optimal performance.) Tj\n"
+        b"ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
+
+
 class AgentLaneBase(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -623,10 +681,7 @@ class TestConsolidation(AgentLaneBase):
     agent's private parser copies are gone; PDF reports keep their
     established shape, formatted from pipeline output."""
 
-    TEXT_PDF = (
-        b"%PDF-1.4\n1 0 obj\n<< /Length 55 >>\nstream\nBT\n/F1 12 Tf\n"
-        b"(Main Claim: AI models require 16GB RAM for optimal performance.) Tj\n"
-        b"ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
+    TEXT_PDF = _make_claim_pdf_bytes()
 
     def test_private_parser_copies_deleted(self):
         for name in ("_analyze_docx", "_analyze_xlsx", "_analyze_pptx",

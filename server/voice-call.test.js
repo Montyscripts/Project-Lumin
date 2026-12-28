@@ -604,10 +604,11 @@ test('chat send failure is a plain note, not a raw error dump', () => {
 });
 
 // --- Voice call machine behavior: closed mic + click-only skip -------
-// The machine is a self-contained TS module; Node imports it directly
-// (type stripping), so these pin real behavior, not just wiring.
+// The machine is a self-contained TS module; the test build compiles
+// it to plain JS (.test-services/), so these pin real behavior, not
+// just wiring, on any Node version.
 
-const { VoiceCallMachine } = await import('../src/services/voice-call-machine.ts');
+const { VoiceCallMachine } = await import('../.test-services/voice-call-machine.js');
 
 function speakingMachine() {
   const m = new VoiceCallMachine();
@@ -812,7 +813,7 @@ test('tts mode persists through the config path and reaches the agent', () => {
 });
 
 test('"just the short version" actually shortens what is spoken on web', async () => {
-  const { shortenForSpeech } = await import('../src/services/speech-utils.ts');
+  const { shortenForSpeech } = await import('../.test-services/speech-utils.js');
   assert.equal(
     shortenForSpeech('First sentence here. Second one follows with more detail.'),
     'First sentence here.',
@@ -827,7 +828,7 @@ test('"just the short version" actually shortens what is spoken on web', async (
 });
 
 test('wake/sleep matching is word-boundary based (behavior)', async () => {
-  const { containsPhrase, containsSleepCommand } = await import('../src/services/speech-utils.ts');
+  const { containsPhrase, containsSleepCommand } = await import('../.test-services/speech-utils.js');
   assert.equal(containsPhrase('illumination is pretty', 'lumin'), false,
     '"illumination" does not wake the assistant');
   assert.equal(containsPhrase('hey lumin, what time is it', 'lumin'), true);

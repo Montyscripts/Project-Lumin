@@ -7,15 +7,61 @@ Tests:
 4. Upload pipeline sandbox and Protected Mode validation.
 """
 
+import contextlib
+import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 from core.agent import LuminAgent
 from core.upload_pipeline import UploadPipeline, UploadMetadata
 
+
+@contextlib.contextmanager
+def _pdf_readers_unavailable():
+    """Deterministically put the upload pipeline in its no-reader
+    machine state: the PDF libraries fail to import and the page
+    renderer produces nothing, exactly as on a machine without them.
+    Which honest-error branch the pipeline takes must not depend on
+    which libraries the test machine happens to have installed."""
+    with patch.dict(sys.modules, {"pymupdf": None, "pypdf": None}), \
+            patch.object(UploadPipeline, "_convert_pdf_to_images",
+                         return_value=[]):
+        yield
+
 class TestUploadPipelineSummarize(unittest.TestCase):
+    # One page, no text layer: a content stream holding only an
+    # inline-image stub, so no extractor can pull text from it.
+    IMAGE_ONLY_PDF = b"""%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 12 >>
+stream
+BI /W 1 endstream
+endobj
+xref
+0 5
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000166 00000 n 
+trailer
+<< /Size 5 /Root 1 0 R >>
+startxref
+230
+%%EOF"""
+
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
         self.workspace_dir = os.path.join(self.temp_dir, "uploads")
@@ -220,39 +266,19 @@ startxref
         """Verifies image-only or streamless PDF returns honest 'no extractable text' failure."""
         agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
         pdf_path = os.path.join(self.temp_dir, "image_only.pdf")
-        
-        # Minimal valid PDF structure with no Tj/TJ text streams
-        pdf_bytes = b"""%PDF-1.4
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Kids [3 0 R] /Count 1 >>
-endobj
-3 0 obj
-<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>
-endobj
-4 0 obj
-<< /Length 12 >>
-stream
-BI /W 1 endstream
-endobj
-xref
-0 5
-0000000000 65535 f 
-0000000009 00000 n 
-0000000058 00000 n 
-0000000115 00000 n 
-0000000166 00000 n 
-trailer
-<< /Size 5 /Root 1 0 R >>
-startxref
-230
-%%EOF"""
-        with open(pdf_path, "wb") as f:
-            f.write(pdf_bytes)
 
-        res = agent._analyze_pdf(pdf_path, max_pages=10)
+        with open(pdf_path, "wb") as f:
+            f.write(self.IMAGE_ONLY_PDF)
+
+        # Exercise the no-reader branch deterministically. With the
+        # reader libraries live, this same file takes the rendered
+        # hand-off branch on machines whose renderer works (it did
+        # on CI runners), so the honest-error assertions below used
+        # to depend on the installed environment. The rendered
+        # branch has its own pin (test_pdf_analysis_image_only_
+        # rendered_branch_invents_no_text).
+        with _pdf_readers_unavailable():
+            res = agent._analyze_pdf(pdf_path, max_pages=10)
         # F7 contract (Dec 27, 2026 re-audit): a pipeline error is
         # returned as-is — the formatter must not decorate it with an
         # invented page count or a scanned/encrypted guess (the
@@ -261,6 +287,38 @@ startxref
         self.assertIn("couldn't read this PDF", res)
         self.assertNotIn("Total Pages", res)
         self.assertNotIn("scanned, or encrypted", res)
+
+    @patch.object(LuminAgent, "_init_mcp_server", return_value=None)
+    @patch.object(LuminAgent, "_ensure_starter_model", return_value=None)
+    @patch.object(LuminAgent, "_fetch_local_models", return_value=["llama3.2:3b"])
+    def test_pdf_analysis_image_only_rendered_branch_invents_no_text(self, mock_fetch, mock_ensure, mock_mcp):
+        """Rendered-but-unread branch: the page renderer works, OCR and
+        vision produce nothing, so the report hands off the page
+        images. It must never present invented 'extracted' text or
+        claims for a page nobody read."""
+        if importlib.util.find_spec("pymupdf") is None:
+            self.skipTest("page renderer (pymupdf) is not installed here")
+        agent = LuminAgent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+        pdf_path = os.path.join(self.temp_dir, "image_only.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(self.IMAGE_ONLY_PDF)
+
+        with patch.object(UploadPipeline, "_ocr_page_images", return_value={}), \
+                patch.object(UploadPipeline, "_vision_transcribe_page_images",
+                             return_value={}):
+            res = agent._analyze_pdf(pdf_path, max_pages=10)
+            meta = self.pipeline.process_file(pdf_path,
+                                              original_name="image_only.pdf")
+        # The hand-off happened: page images were rendered for a
+        # vision reader, and the report says exactly that.
+        self.assertIn("Page images rendered", res)
+        # At the pipeline level the result is the vision hand-off,
+        # not a transcription: no extracted text is presented, and
+        # no claim sentence appears for a page nobody read.
+        self.assertIn("extraction_method=vision_required",
+                      meta.parsed_content)
+        self.assertIn("Page images rendered", meta.parsed_content)
+        self.assertNotIn("Main Claim", meta.parsed_content)
 
     def test_multi_file_comparison_context_and_simple_mode(self):
         """Verifies multi-file comparison formats context properly and respects simple mode."""

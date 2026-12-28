@@ -24,7 +24,7 @@ const {
   dictationElapsedSeconds,
   mergeDictatedText,
   dictationShouldAutoSend,
-} = await import('../src/services/dictation-bar.ts');
+} = await import('../.test-services/dictation-bar.js');
 
 // --- Timer formatting ------------------------------------------------
 

@@ -6,11 +6,85 @@ Covers:
 - Agent hybrid model routing adaptation under resource constraints
 """
 
+import contextlib
+import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
 from core.resource_governor import ResourceGovernor
 from core.agent import LuminAgent
+from core.upload_pipeline import UploadPipeline
+
+
+def _make_claim_pdf_bytes() -> bytes:
+    """A well-formed one-page PDF carrying the claim sentence, produced
+    by a real PDF writer at test time.
+
+    The previous fixture was a hand-written byte string with no valid
+    xref table; lenient readers recovered it while strict ones (the
+    pypdf/PyMuPDF builds on CI runners) reported 0 pages, so the
+    assertions depended on which libraries happened to be installed.
+    A writer-produced file parses identically everywhere. Falls back
+    through the writers in dependency order, and finally to the
+    legacy bytes for library-free environments, where the pipeline's
+    stream-regex fallback reads them.
+    """
+    text = "Main Claim: AI models require 16GB RAM for optimal performance."
+    try:
+        import pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 720), text, fontsize=12)
+        data = doc.tobytes()
+        doc.close()
+        return data
+    except Exception:
+        pass
+    try:
+        import io as _io
+
+        from pypdf import PdfWriter
+        from pypdf.generic import (DecodedStreamObject, DictionaryObject,
+                                   NameObject)
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        content = DecodedStreamObject()
+        content.set_data(
+            f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(content)
+        font = DictionaryObject()
+        font.update({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        fonts = DictionaryObject()
+        fonts[NameObject("/F1")] = font
+        resources = DictionaryObject()
+        resources[NameObject("/Font")] = fonts
+        page[NameObject("/Resources")] = resources
+        buf = _io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+    except Exception:
+        pass
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length 55 >>\nstream\nBT\n/F1 12 Tf\n"
+        b"(Main Claim: AI models require 16GB RAM for optimal performance.) Tj\n"
+        b"ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
+
+
+@contextlib.contextmanager
+def _pdf_readers_unavailable():
+    """Deterministically put the upload pipeline in its no-reader
+    machine state: the PDF libraries fail to import and the page
+    renderer produces nothing, exactly as on a machine without them.
+    Which honest-error branch the pipeline takes must not depend on
+    which libraries the test machine happens to have installed."""
+    with patch.dict(sys.modules, {"pymupdf": None, "pypdf": None}), \
+            patch.object(UploadPipeline, "_convert_pdf_to_images",
+                         return_value=[]):
+        yield
 
 
 class TestHardwareClassRouting(unittest.TestCase):
@@ -193,9 +267,9 @@ class TestHardwareClassRouting(unittest.TestCase):
         import tempfile
         agent = LuminAgent()
 
-        # 1. Test text-extractable PDF simulation (native stream with text)
+        # 1. Test text-extractable PDF (well-formed, writer-produced)
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
-            f.write(b"%PDF-1.4\n1 0 obj\n<< /Length 55 >>\nstream\nBT\n/F1 12 Tf\n(Main Claim: AI models require 16GB RAM for optimal performance.) Tj\nET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
+            f.write(_make_claim_pdf_bytes())
             f_path = f.name
 
         pdf_out = agent._analyze_pdf(f_path, max_pages=5)
@@ -208,7 +282,12 @@ class TestHardwareClassRouting(unittest.TestCase):
             f.write(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
             img_pdf_path = f.name
 
-        no_text_out = agent._analyze_pdf(img_pdf_path, max_pages=5)
+        # Exercise the no-reader machine state deterministically:
+        # with working readers installed this file's branch depends
+        # on the installed libraries, which is how this test used to
+        # pass locally and fail on CI runners.
+        with _pdf_readers_unavailable():
+            no_text_out = agent._analyze_pdf(img_pdf_path, max_pages=5)
         # F7 contract (Dec 27, 2026 re-audit): the pipeline's honest
         # error stands alone — no invented "Total Pages: 1", no
         # scanned/encrypted guess appended under it (the pipeline

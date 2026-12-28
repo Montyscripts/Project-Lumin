@@ -18,7 +18,9 @@ const mainTsx = read('src/main.tsx');
 const modelSection = read('src/components/settings/model-settings-section.ts');
 const privacySection = read('src/components/settings/advanced-settings-section.ts');
 const exampleCfg = JSON.parse(read('agent_config.example.json'));
-const shippedCfg = JSON.parse(read('agent_config.json'));
+// The shipped defaults ARE the example config. The live
+// agent_config.json is personal state (gitignored, absent from a
+// fresh clone) and must never be read by a test.
 
 // --- F10: the stated 100MB upload limit must be the real limit ------
 
@@ -61,13 +63,21 @@ test('V2: reset defaults restore cloud fallback to false', () => {
 // --- V3: shipped config pairing is coherent --------------------------
 
 test('V3: shipped local_piper engine is paired with a Piper voice name', () => {
-  if (shippedCfg.tts_engine === 'local_piper') {
+  if (exampleCfg.tts_engine === 'local_piper') {
     assert.ok(
-      !/Neural$/i.test(String(shippedCfg.tts_voice || '')),
+      !/Neural$/i.test(String(exampleCfg.tts_voice || '')),
       'an Edge "Neural" voice name can never resolve as a Piper model');
-    assert.ok(String(shippedCfg.tts_voice).includes('_'),
+    assert.ok(String(exampleCfg.tts_voice).includes('_'),
       'Piper voice names look like en_US-lessac-medium');
   }
+  // Whatever engine the shipped defaults name, the shipped default
+  // voice must be a Piper-resolvable model name — the V3 bug was a
+  // shipped config pairing the local engine with an Edge voice.
+  assert.ok(String(exampleCfg.tts_voice).includes('_'),
+    'Piper voice names look like en_US-lessac-medium');
+  assert.ok(
+    !/Neural$/i.test(String(exampleCfg.tts_voice || '')),
+    'the shipped default voice can never be an Edge "Neural" name');
 });
 
 // --- M5: model downloads are offline-gated on both doors -------------

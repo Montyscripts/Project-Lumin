@@ -22,7 +22,7 @@ const modelSection = read('src/components/settings/model-settings-section.ts');
 const cloudSection = read('src/components/settings/cloud-brain-settings-section.ts');
 
 const { parseAssistantNameShift } = await import(
-  '../src/services/assistant-name-sync.ts'
+  '../.test-services/assistant-name-sync.js'
 );
 
 // --- Marker parsing ---------------------------------------------------
