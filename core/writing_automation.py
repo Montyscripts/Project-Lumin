@@ -36,6 +36,15 @@ class WritingAutomationEngine:
         self.config = config or {}
         self.writing_generator = writing_generator
         self.tool_registry = tool_registry
+        # Share the agent config with the generator (model lock /
+        # offline_mode) when it was built without one, so the writing
+        # path honors the same selected model and Offline Mode.
+        if writing_generator is not None and self.config:
+            if not getattr(writing_generator, "config", None):
+                try:
+                    writing_generator.config = self.config
+                except Exception:
+                    pass
 
     def is_word_installed(self) -> bool:
         """Checks if Microsoft Word (winword.exe) is installed on the system."""
@@ -319,6 +328,15 @@ class WritingAutomationEngine:
 
         if not text or not text.strip():
             return "Writing Workflow Error: Generated content is empty (0 words)."
+
+        # Honest failure passthrough (Dec 27, 2026 deep audit C1): when
+        # generation failed, the generator returns a failure message —
+        # it must be reported as a failure, never written into a
+        # document and reported as a successful workflow.
+        if (intent and intent.get("generation_failed")) or (
+            isinstance(text, str) and text.startswith("Writing generation failed")
+        ):
+            return f"Writing Workflow Error: {text}"
 
         ext = ".docx" if target_app == "word" else ".txt"
         temp_dir = tempfile.gettempdir()

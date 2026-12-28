@@ -175,17 +175,24 @@ class TestAudioLyricsTranscription(unittest.TestCase):
             # Ensure temp audio file is removed
             self.assertFalse(os.path.exists(mock_temp_wav))
 
-    def test_video_parse_without_audio_intent_does_not_extract_audio_by_default(self):
-        """Verifies parse_video skips audio extraction for pure visual requests when include_audio=False."""
+    def test_video_parse_extracts_audio_by_default(self):
+        """Verifies parse_video attempts audio extraction by default, even
+        for a pure visual question. (Updated Dec 27, 2026: this test
+        previously pinned the old keyword-gated behavior — transcription
+        only when the user's wording contained speech/lyrics keywords.
+        The upload cleanup round made transcription automatic whenever
+        the file has an audio track; the user shouldn't need magic words
+        to hear what their own video says.)"""
         video_path = os.path.join(self.workspace_dir, "visual_clip.mp4")
         with open(video_path, "wb") as f:
             f.write(b"fake video data")
 
-        with patch.object(self.pipeline, "extract_audio_track") as mock_extract, \
+        with patch.object(self.pipeline, "extract_audio_track", return_value=None) as mock_extract, \
              patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=("/usr/bin/ffmpeg", "/usr/bin/ffprobe")):
 
             full_content, summary = self.pipeline.parse_video(video_path, query_hint="what colors are in this video?")
-            mock_extract.assert_not_called()
+            mock_extract.assert_called_once()
+            # Extraction yielded nothing, so no transcription section appears
             self.assertNotIn("### Video Audio Transcription:", full_content)
 
     @patch.object(LuminAgent, "_init_mcp_server", return_value=None)
@@ -292,17 +299,24 @@ class TestAudioLyricsTranscription(unittest.TestCase):
             self.assertIn("Normalized AAC audio transcription", full_content)
 
     def test_missing_ffmpeg_non_wav_guidance(self):
-        """Verifies clear guidance message when ffmpeg is missing and STT cannot process non-WAV format."""
+        """Verifies the plain admission when ffmpeg is missing and STT cannot
+        process a non-WAV format. (Updated Dec 27, 2026: this test previously
+        pinned the old "download ffmpeg and edit your PATH" guidance; the
+        upload cleanup round replaced it with a bootstrap attempt followed
+        by an honest admission — no chores for the user.)"""
         audio_path = os.path.join(self.workspace_dir, "song.opus")
         with open(audio_path, "wb") as f:
             f.write(b"opus bytes")
 
         with patch.dict(sys.modules, {"faster_whisper": None, "torch": self._get_mock_torch()}), \
-             patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=(None, None)):
+             patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=(None, None)), \
+             patch.object(self.pipeline, "_attempt_ffmpeg_bootstrap", return_value=(None, None)) as mock_boot:
 
             full_content, summary = self.pipeline.parse_audio(audio_path)
-            self.assertIn("requires ffmpeg for decoding and normalization", full_content)
-            self.assertIn("https://www.gyan.dev/ffmpeg/builds/", full_content)
+            mock_boot.assert_called()
+            self.assertIn("couldn't get the audio tools set up on this machine", full_content)
+            self.assertNotIn("gyan.dev", full_content)
+            self.assertNotIn("system PATH", full_content)
 
 
 if __name__ == "__main__":

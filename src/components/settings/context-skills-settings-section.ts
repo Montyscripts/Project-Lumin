@@ -38,19 +38,19 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
 
   if (activeContextTab === 'USER') {
     currentFileContent = contextManager.getUserContext();
-    currentFileDesc = 'Defines who you are, your role, technical preferences, and primary goals. Injected into every prompt.';
+    currentFileDesc = 'Who you are and what you like. Lumin reads this in every chat.';
     currentFilePlaceholder = '# USER.md\n- Name: User\n- Role: Software Engineer...';
   } else if (activeContextTab === 'IDENTITY') {
     currentFileContent = contextManager.getIdentityContext();
-    currentFileDesc = 'Directives for LUMIN\'s tone, conversational demeanor, responsiveness, and problem-solving agency.';
+    currentFileDesc = 'How Lumin should talk and act.';
     currentFilePlaceholder = '# IDENTITY.md\nYou are LUMIN...';
   } else if (activeContextTab === 'MEMORY') {
     currentFileContent = contextManager.getMemoryContext();
-    currentFileDesc = 'Long-term facts, key project milestones, and persistent knowledge learned across sessions.';
+    currentFileDesc = 'Facts and milestones Lumin should never forget.';
     currentFilePlaceholder = '# MEMORY.md\n- System milestones...';
   } else {
     currentFileContent = contextManager.getRulesContext();
-    currentFileDesc = 'Operational boundaries, sandboxing constraints, privacy mandates, and output formatting rules.';
+    currentFileDesc = 'Hard rules Lumin must always follow.';
     currentFilePlaceholder = '# RULES.md\n1. Local-first privacy...';
   }
 
@@ -59,10 +59,10 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
     <div class="settings-tab-banner" id="context-skills-banner">
       <div class="settings-tab-banner-info">
         <h3>
-          <span class="section-icon">📁</span> Context Layer & Reusable Skills
+          <span class="section-icon">📁</span> Memory & Skills
         </h3>
         <p>
-          Hermes & OpenClaw-style personal agent architecture: structured local context (USER, IDENTITY, MEMORY, RULES) + reusable job capability packs.
+          Notes Lumin reads in every chat — about you, how it should talk, what to remember, and the AI's rules — plus skills: saved jobs it can run.
         </p>
       </div>
       <div style="display: flex; align-items: center; gap: 8px;">
@@ -81,7 +81,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
           <span>${isCreatingSkill ? 'Cancel' : 'New Skill'}</span>
         </button>
         <div class="settings-header-badge" style="color: #38bdf8; border-color: rgba(56, 189, 248, 0.3);">
-          ${skillsManager.getActiveSkills().length} Skills Active
+          ${skillsManager.getActiveSkills().length} skills on
         </div>
       </div>
     </div>
@@ -89,34 +89,34 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
     <!-- Architecture Hygiene Stack Overview -->
     <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 12px; padding: 12px 16px; margin-bottom: 18px;">
       <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; color: #38bdf8; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
-        <span>🏛️ AGENT SYSTEM ARCHITECTURE (Home → Harness → Model → Context → Skills)</span>
+        <span>🏛️ HOW LUMIN IS PUT TOGETHER</span>
       </div>
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px;">
         <div style="background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.08); padding: 8px 12px; border-radius: 8px;">
-          <div style="font-size: 0.75rem; font-weight: 700; color: #a855f7;">1. Model (Brain)</div>
+          <div style="font-size: 0.75rem; font-weight: 700; color: #a855f7;">1. Brain</div>
           <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 2px;">
             ${host.activeModelName || 'llama3.2:3b'} (${host.activePlatform || 'Ollama'})
           </div>
         </div>
 
         <div style="background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.08); padding: 8px 12px; border-radius: 8px;">
-          <div style="font-size: 0.75rem; font-weight: 700; color: #38bdf8;">2. Context (Memory)</div>
+          <div style="font-size: 0.75rem; font-weight: 700; color: #38bdf8;">2. Memory</div>
           <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 2px;">
             USER • IDENTITY • MEMORY • RULES
           </div>
         </div>
 
         <div style="background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.08); padding: 8px 12px; border-radius: 8px;">
-          <div style="font-size: 0.75rem; font-weight: 700; color: #34d399;">3. Skills (Jobs)</div>
+          <div style="font-size: 0.75rem; font-weight: 700; color: #34d399;">3. Skills</div>
           <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 2px;">
-            ${allSkills.length} Total Registered Packs
+            ${allSkills.length} skills
           </div>
         </div>
 
         <div style="background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.08); padding: 8px 12px; border-radius: 8px;">
-          <div style="font-size: 0.75rem; font-weight: 700; color: #fbbf24;">4. Harness (Runtime)</div>
+          <div style="font-size: 0.75rem; font-weight: 700; color: #fbbf24;">4. The app itself</div>
           <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 2px;">
-            ${host.unrestrictedMode ? 'UNRESTRICTED' : 'SANDBOXED'} · MCP ${host.isMcpEnabled ? 'Online' : 'Standby'}
+            ${host.unrestrictedMode ? 'Full access ON' : 'Full access off'} · Extra tools ${host.isMcpEnabled ? 'on' : 'off'}
           </div>
         </div>
       </div>
@@ -126,14 +126,14 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="context-workspace-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">🗂️</span> Local Context Workspace (<code>lumin_context/</code>)
+          <span class="section-icon">🗂️</span> Notes Lumin reads every time <span style="font-size: 0.72rem; color: var(--text-secondary, #94a3b8);">(the lumin_context folder)</span>
         </h4>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
           <button
             type="button"
             class="config-btn"
             id="btn-reload-context-disk"
-            title="Reload context files from disk"
+            title="Reload these notes from disk"
             style="display: flex; align-items: center; gap: 5px; color: #38bdf8; border-color: rgba(56, 189, 248, 0.4);"
             @click=${async () => {
               await contextManager.fetchServerContext();
@@ -141,13 +141,13 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               host.requestUpdate();
             }}
           >
-            <span>🔄</span> Reload from Disk
+            <span>🔄</span> Reload
           </button>
           <button
             type="button"
             class="config-btn"
             id="btn-save-context-disk"
-            title="Save context files directly to disk"
+            title="Save these notes to disk"
             style="display: flex; align-items: center; gap: 5px; background: rgba(16, 185, 129, 0.15); border-color: rgba(52, 211, 153, 0.5); color: #34d399; font-weight: 700;"
             @click=${async () => {
               await contextManager.saveToServer();
@@ -155,31 +155,31 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               host.requestUpdate();
             }}
           >
-            <span>💾</span> Save to Disk
+            <span>💾</span> Save
           </button>
           <button
             type="button"
             class="config-btn"
             id="btn-reset-context-file"
-            title="Reset active file to default template"
+            title="Put this note back the way it started"
             @click=${() => {
               contextManager.resetToDefaults(activeContextTab.toLowerCase() as any);
               soundFX.playClick();
               host.requestUpdate();
             }}
           >
-            Reset Template
+            Start this note over
           </button>
         </div>
       </div>
 
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
         <p class="setting-desc" style="margin: 0;">
-          Personalization is powered by persistent markdown files under <code>lumin_context/</code>. Disk is the single source of truth:
+          These notes live as files in the <code>lumin_context/</code> folder, and Lumin reads them in every chat:
         </p>
         <div style="display: flex; align-items: center; gap: 6px; font-size: 0.72rem; padding: 3px 10px; border-radius: 20px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(52, 211, 153, 0.3); color: #34d399; font-family: monospace;">
           <span style="width: 6px; height: 6px; border-radius: 50%; background: #10b981; box-shadow: 0 0 6px #10b981;"></span>
-          <span>Synced to lumin_context/ (${contextManager.getLastSyncedAt() ? new Date(contextManager.getLastSyncedAt()!).toLocaleTimeString() : 'Disk Synced'})</span>
+          <span>Saved in lumin_context/ (${contextManager.getLastSyncedAt() ? new Date(contextManager.getLastSyncedAt()!).toLocaleTimeString() : 'on disk'})</span>
         </div>
       </div>
 
@@ -236,7 +236,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
           <span style="font-size: 0.72rem; color: #10b981; display: flex; align-items: center; gap: 4px;">
             <span style="width: 6px; height: 6px; border-radius: 50%; background: #10b981;"></span>
-            Disk is single source of truth · Injected into every Python agent cycle
+            Saved on this computer · Read in every chat
           </span>
 
           ${activeContextTab === 'MEMORY' ? html`
@@ -244,7 +244,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               <input
                 id="quick-memory-input"
                 type="text"
-                placeholder="Append durable fact or milestone..."
+                placeholder="Add a fact to remember…"
                 style="padding: 4px 10px; font-size: 0.76rem; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 6px; color: #ffffff; width: 220px;"
                 @keydown=${(e: KeyboardEvent) => {
                   if (e.key === 'Enter') {
@@ -285,10 +285,10 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
       <div class="form-section-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
         <div>
           <h4 class="form-section-title" style="margin-bottom: 2px;">
-            <span class="section-icon">💼</span> Reusable Skills Registry ("Give Him Jobs")
+            <span class="section-icon">💼</span> Skills — jobs you can give Lumin
           </h4>
           <span style="font-size: 0.72rem; color: ${skillsManager.syncStatus === 'synced' ? '#34d399' : skillsManager.syncStatus === 'saving' ? '#38bdf8' : skillsManager.syncStatus === 'error' ? '#f87171' : '#94a3b8'};">
-            ${skillsManager.syncStatus === 'synced' ? '● Synced to lumin_context/SKILLS/registry.json' : skillsManager.syncStatus === 'saving' ? '⟳ Saving to disk...' : skillsManager.syncStatus === 'error' ? '⚠ Disk sync error' : '○ Standby'}
+            ${skillsManager.syncStatus === 'synced' ? '● Saved' : skillsManager.syncStatus === 'saving' ? '⟳ Saving…' : skillsManager.syncStatus === 'error' ? '⚠ Couldn\'t save' : '○ Ready'}
           </span>
         </div>
         <div style="display: flex; align-items: center; gap: 8px;">
@@ -301,7 +301,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               soundFX.playSuccess();
               host.requestUpdate();
             }}
-            title="Reload skills registry from disk"
+            title="Reload skills from disk"
           >
             🔄 Reload
           </button>
@@ -314,7 +314,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               soundFX.playSuccess();
               host.requestUpdate();
             }}
-            title="Save all skills and states to disk"
+            title="Save all skills to disk"
           >
             💾 Save to Disk
           </button>
@@ -328,45 +328,45 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               host.requestUpdate();
             }}
           >
-            ${isCreatingSkill ? '✕ Close Form' : '+ New Skill'}
+            ${isCreatingSkill ? '✕ Close' : '+ New Skill'}
           </button>
         </div>
       </div>
 
       <p class="setting-desc" style="margin-top: 4px;">
-        Skills are durable capability packs triggered via chat or voice (e.g. <em>"run morning brief"</em>, <em>"diagnostics report"</em>) or executed directly:
+        A skill is a saved job. Start one by chatting or talking (like <em>"run morning brief"</em>), or just hit Run:
       </p>
 
       <!-- Custom Skill Creator Form -->
       ${isCreatingSkill ? html`
         <div style="background: linear-gradient(135deg, rgba(16, 185, 129, 0.1), rgba(6, 182, 212, 0.1)); border: 1px solid rgba(52, 211, 153, 0.4); border-radius: 12px; padding: 16px; margin-bottom: 16px; display: flex; flex-direction: column; gap: 12px;">
           <h5 style="margin: 0; font-size: 0.95rem; font-weight: 700; color: #34d399; display: flex; align-items: center; gap: 6px;">
-            <span>➕ Create Custom Reusable Skill Pack</span>
+            <span>➕ Make your own skill</span>
           </h5>
 
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;">
             <div class="form-field">
-              <label for="custom-skill-name">Skill Display Name</label>
+              <label for="custom-skill-name">Name</label>
               <input id="custom-skill-name" type="text" placeholder="e.g. Weekly Code Review" />
             </div>
 
             <div class="form-field">
-              <label for="custom-skill-icon">Emoji Icon</label>
+              <label for="custom-skill-icon">Picture (emoji)</label>
               <input id="custom-skill-icon" type="text" placeholder="⚡" style="max-width: 80px;" value="⚡" />
             </div>
 
             <div class="form-field" style="grid-column: span 2;">
               <label for="custom-skill-desc">Description</label>
-              <input id="custom-skill-desc" type="text" placeholder="Brief summary of what this job performs..." />
+              <input id="custom-skill-desc" type="text" placeholder="One line on what it does…" />
             </div>
 
             <div class="form-field" style="grid-column: span 2;">
-              <label for="custom-skill-triggers">Trigger Phrases (comma-separated)</label>
+              <label for="custom-skill-triggers">Words that start it (separate with commas)</label>
               <input id="custom-skill-triggers" type="text" placeholder="e.g. code review, review pull request, audit code" />
             </div>
 
             <div class="form-field" style="grid-column: span 2;">
-              <label for="custom-skill-instructions">Step-by-Step Instructions Template</label>
+              <label for="custom-skill-instructions">Steps it should follow</label>
               <textarea
                 id="custom-skill-instructions"
                 style="width: 100%; min-height: 100px; background: rgba(5, 7, 13, 0.85); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; color: #e2e8f0; font-family: monospace; font-size: 0.78rem; padding: 10px; box-sizing: border-box;"
@@ -401,7 +401,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
                   skillsManager.addCustomSkill({
                     name: nameInput.value.trim(),
                     icon: iconInput?.value.trim() || '⚡',
-                    description: descInput?.value.trim() || 'Custom user-defined skill',
+                    description: descInput?.value.trim() || 'A skill you made',
                     category: 'Custom',
                     triggerHints: (triggersInput?.value || nameInput.value)
                       .split(',')
@@ -417,7 +417,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
                 }
               }}
             >
-              Save & Register Skill
+              Save skill
             </button>
           </div>
         </div>
@@ -473,7 +473,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
                   ${skill.isCustom ? html`
                     <button
                       type="button"
-                      title="Delete Custom Skill"
+                      title="Delete this skill"
                       style="background: transparent; border: none; color: #f43f5e; cursor: pointer; font-size: 0.9rem;"
                       @click=${() => {
                         skillsManager.deleteSkill(skill.id);
@@ -504,7 +504,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               <!-- Last Result Summary if available -->
               ${skill.lastResultSummary ? html`
                 <div style="margin-top: 8px; padding: 6px 8px; background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.15); border-radius: 6px; font-size: 0.68rem; color: #94a3b8; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;">
-                  <strong style="color: #38bdf8;">Last Result:</strong> ${skill.lastResultSummary}
+                  <strong style="color: #38bdf8;">Last time:</strong> ${skill.lastResultSummary}
                 </div>
               ` : ''}
             </div>
@@ -514,10 +514,10 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
               <span style="font-size: 0.68rem; color: #94a3b8; display: flex; align-items: center; gap: 5px;">
                 ${skill.lastRunAt ? html`
                   <span style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: ${skill.lastRunStatus === 'failed' ? '#f87171' : '#34d399'}; box-shadow: 0 0 4px ${skill.lastRunStatus === 'failed' ? '#f87171' : '#34d399'};"></span>
-                  <span style="color: ${skill.lastRunStatus === 'failed' ? '#f87171' : '#38bdf8'}; font-weight: 500;">${skill.lastRunStatus === 'failed' ? 'Failed' : 'Success'}</span>
+                  <span style="color: ${skill.lastRunStatus === 'failed' ? '#f87171' : '#38bdf8'}; font-weight: 500;">${skill.lastRunStatus === 'failed' ? 'Didn\'t work' : 'Worked'}</span>
                   <span style="color: #64748b;">· ${skill.lastRunAt}</span>
                 ` : html`
-                  <span style="color: #64748b;">Never executed</span>
+                  <span style="color: #64748b;">Never run</span>
                 `}
               </span>
 
@@ -534,7 +534,7 @@ export function renderContextSkillsSettingsSection(host: any): TemplateResult {
                   soundFX.playClick();
                 }}
               >
-                <span>▶ Run Job</span>
+                <span>▶ Run</span>
               </button>
             </div>
           </div>

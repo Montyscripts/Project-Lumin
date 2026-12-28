@@ -336,16 +336,17 @@ class TestScoping(_AgentCase):
         self.assertNotIn("PERSONA VOICE DIRECTIVE", calls[0][1])
         self.assertEqual(result, NARRATOR_STORY)
 
-    def test_deep_conversation_on_dolphin3_is_untouched(self):
-        # A deep-conversation turn runs on dolphin3 — the same
-        # model the persona guard regenerates with — yet neither
-        # mechanism engages: no persona was requested, the task
-        # is not a writing task, and even a displaced-SHAPED
+    def test_deep_conversation_is_untouched(self):
+        # A deep-conversation turn runs on the thinking partner
+        # (llama3.1:8b since the Dec 27, 2026 audit-M2 reorder —
+        # dolphin3 leads writing/persona, not deep) — yet neither
+        # persona mechanism engages: no persona was requested, the
+        # task is not a writing task, and even a displaced-SHAPED
         # answer (a name in the third person throughout) is
         # delivered exactly as generated.
         result, calls = self._run_and_capture(
             DEEP, lambda _n, _m: TIGGER_DISPLACED)
-        self.assertEqual(calls[0][0], "dolphin3")
+        self.assertEqual(calls[0][0], "llama3.1:8b")
         self.assertEqual(len(calls), 1)
         self.assertNotIn("PERSONA VOICE DIRECTIVE", calls[0][1])
         self.assertEqual(result, TIGGER_DISPLACED)

@@ -12,17 +12,17 @@
 
 [![Status](https://img.shields.io/badge/Status-Early%20Prototype-orange)](https://github.com/Montyscripts/Project-Lumin)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python: 3.11–3.14](https://img.shields.io/badge/Python-3.11--3.14-3776AB.svg?logo=python&logoColor=white)](https://python.org)
+[![Python: 3.11–3.13](https://img.shields.io/badge/Python-3.11--3.13-3776AB.svg?logo=python&logoColor=white)](https://python.org)
 [![Node.js: 20+](https://img.shields.io/badge/Node.js-20+-339933.svg?logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Ollama: Local Inference](https://img.shields.io/badge/Ollama-Local--First-black.svg?logo=ollama&logoColor=white)](https://ollama.com)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-Experimental-7057ff.svg)](#-model-context-protocol-dual-mcp-engine)
 [![Platform: Windows | Linux | macOS | Docker](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Docker-blueviolet.svg)](#-quick-start)
 
-**Lumin is a local-first AI desktop companion — a voice assistant, 3D audio visualizer, and coding agent that runs entirely on your own hardware, with local models via Ollama. No account, no cloud, no data leaving your machine by default.**
+**Lumin is a local-first AI desktop companion — a voice assistant, 3D audio visualizer, and coding agent that runs entirely on your own hardware, with local models via Ollama. No account required: it runs locally by default, and the optional cloud features stay off until you turn them on.**
 
 > **Current status**: Early prototype. The core features work on the author's machine; cross-platform reliability and polish are still limited. This is not a production-ready product.
 
-[Quick Start](#-quick-start) • [Why star this?](#-why-star-this) • [Current Capabilities](#-current-capabilities) • [Interface & Modes](#-workspace-modes) • [Dual MCP Engine](#-model-context-protocol-dual-mcp-engine) • [System Architecture](#-system-architecture-the-4-pillars) • [Roadmap](#-roadmap--current-status) • [Contributing](#-contributing--community)
+[Quick Start](#-quick-start) • [Why star this?](#-why-star-this) • [Current Capabilities](#-current-capabilities) • [Cloud Brain](#-cloud-brain-optional) • [Interface & Modes](#-workspace-modes) • [Dual MCP Engine](#-model-context-protocol-dual-mcp-engine) • [System Architecture](#-system-architecture-the-4-pillars) • [Roadmap](#-roadmap--current-status) • [Contributing](#-contributing--community)
 
 ---
 </div>
@@ -53,7 +53,7 @@ Most local LLM projects give you a chat box and a model. Lumin is built around a
   <br>
 
   <p><strong>🚀 Install</strong></p>
-  <p>Requires Python 3.11–3.14, Node.js 20+, and Ollama (pull a model like <code>llama3.2:3b</code>).<br>
+  <p>Requires Python 3.11–3.13, Node.js 20+, and Ollama (pull a model like <code>llama3.2:3b</code>).<br>
   From download to running in under a minute once those are installed.</p>
   <img src="assets/Install - Lumin - Tut.gif" alt="Lumin Install" width="900">
 
@@ -87,7 +87,7 @@ Most local LLM projects give you a chat box and a model. Lumin is built around a
 
 Most voice assistants send your voice to the cloud, answer slowly, and can't touch your desktop. Lumin is built on a different idea: everything runs locally, for developers who want privacy and real desktop control:
 
-1. **Local-First Engine** — Runs via Ollama with dynamic model routing (`qwen2.5-coder`, `llama3.2`, `phi4-mini`, `gemma3`, `minicpm-v`). No required cloud API keys and no data leaving your machine by default. Casual chat defaults to the fast `llama3.2:3b`; heavier models handle code, reasoning, and writing.
+1. **Local-First Engine** — Runs via Ollama with dynamic model routing (`qwen2.5-coder`, `llama3.2`, `phi4-mini`, `gemma3`, `minicpm-v`). No required cloud API keys — everything runs locally unless you choose to turn on an optional cloud feature (like the Cloud Brain below). Casual chat defaults to the fast `llama3.2:3b`; heavier models handle code, reasoning, and writing.
 2. **Honest by design** — Factual questions are grounded in web search with source links. Offline, Lumin says it doesn't know instead of guessing. It never invents facts, dates, prices, or links.
 3. **Audio-Reactive 3D Visualizer** — A Three.js GLSL vertex-deformed sphere with custom fragment shaders and bloom post-processing that responds to microphone input and TTS audio streams.
 4. **Voice Pipeline** — Conversational voice with STT, Edge-TTS neural speech, and basic feedback handling during playback. Continuous duplex mode exists but is still fragile.
@@ -107,7 +107,7 @@ Most voice assistants send your voice to the cloud, answer slowly, and can't tou
 | **Honest offline**                | Working            | Offline + can't verify = a plain "I can't verify this offline" — never a made-up answer or invented link. |
 | **Web-grounded research**         | Working            | Factual questions search the web first and answer from the results, with source links cited. |
 | **Background multitasking**       | Working            | Long tasks run in the background; keep talking and the result comes back when it's done. |
-| **In-app model management**       | Working            | Pick the active model per task, or type any model name to install it from inside the app (real pull progress, auto-activates). |
+| **In-app model management**       | Working            | Pick the active model per task, or type any model name to install it from inside the app (real pull progress, auto-activates). Models you download or create in Ollama yourself show up too — hit **Rescan** in the model picker and they appear in the list, no restart needed. |
 | **Local-First Voice Agent**       | Working            | Microphone STT + Edge-TTS with caching. Tap the mic on the Voice tab for a hands-free voice call: talk to the visualizer, it answers out loud, talk over it to interrupt, and the whole conversation lands in the chat history. |
 | **3D Audio-Reactive Visualizer**  | Working            | Three.js WebGL canvas with GLSL audio-reactive sphere, particles, lighting, and bloom. The sphere dances to the agent's voice only, and rendering quality adapts to your hardware — full quality on capable machines, lighter tiers on older ones. |
 | **Ollama Auto-Router**            | Working            | Task-based routing to different local models for coding, vision, documents, and general chat. |
@@ -118,6 +118,19 @@ Most voice assistants send your voice to the cloud, answer slowly, and can't tou
 | **Dual MCP Engine**               | Experimental       | Real MCP client (Streamable HTTP + stdio) and MCP server (stdio + HTTP bridge), plus a pluggable connector system. New in this build; not yet hardened. |
 | **Universal File & Doc Parser**   | Working            | Extraction support for PDF, DOCX, XLSX, PPTX, text files, and ZIP archives. |
 | **Cross-platform reliability**    | Limited            | Primarily validated on the author’s Windows setup. Expect rough edges elsewhere. |
+
+---
+
+## ☁️ Cloud Brain (Optional)
+
+Lumin runs fully on local models — but if you want a bigger brain for the hard questions, the **Cloud Brain** lets you route chats to a hosted model instead:
+
+- **Off by default.** Nothing changes until you turn it on in Settings and add your own API key.
+- **Your pick of provider**: **Gemini**, **ChatGPT** (OpenAI), **Claude** (Anthropic), or **DeepSeek**.
+- **Bring your own key.** You pay your provider directly; Lumin only sends requests while the Cloud Brain is on.
+- **Local still works without it.** Local models, web search, voice, and every tool keep working with the Cloud Brain off — it's an extra brain, not a requirement.
+
+Picking models stays simple either way: download or create a model in Ollama, hit **Rescan** in the model picker, and it appears in the list — no restart needed.
 
 ---
 
@@ -148,11 +161,11 @@ Lumin provides three primary workspace modes plus an ambient presentation mode:
 
 | Requirement | Version | Download |
 |-------------|---------|----------|
-| **Python** | 3.11, 3.12, 3.13, or 3.14 | [python.org](https://www.python.org/downloads/) |
+| **Python** | 3.11, 3.12, or 3.13 | [python.org](https://www.python.org/downloads/) |
 | **Node.js** | LTS (20+) | [nodejs.org](https://nodejs.org/) |
 | **Ollama** | Latest | [ollama.com](https://ollama.com/) |
 
-> **Important**: Python 3.11–3.14 is supported.  
+> **Important**: Python 3.11–3.13 is supported. Python 3.14 is **not** supported yet (it breaks NumPy) — see [docs/INSTALLATION.md](docs/INSTALLATION.md).  
 > After installing Ollama, pull a starter model:  
 > `ollama pull llama3.2:3b`
 
@@ -162,10 +175,24 @@ Lumin provides three primary workspace modes plus an ambient presentation mode:
 
 **Option A — Setup Installer (easiest)**
 
-1. Install the three requirements above.
-2. Download and run the latest `LUMIN-Setup-*.exe` from the [Releases](https://github.com/Montyscripts/Project-Lumin/releases) page (or build it from `installer/lumin.iss`).
-3. After installation, launch **LUMIN** from the Start Menu or desktop shortcut.
+1. Install the three requirements above (plus the [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) — the installer checks for Ollama and the VC++ runtime before installing and tells you in plain language if either is missing).
+2. Download and run the latest `LUMIN_Setup_v*.exe` from the [Releases](https://github.com/Montyscripts/Project-Lumin/releases) page (or build it yourself from a fresh clone — see *Building the installer* below).
+3. After installation, launch **LUMIN** from the Start Menu or desktop shortcut (the shortcut runs `start_app.bat`).
 4. The app opens at **http://localhost:3000**.
+
+**Building the installer (from a fresh clone)**
+
+Everything the installer packages either ships in this repo or is built by the build script — no file from the author's machine is needed:
+
+```cmd
+git clone https://github.com/Montyscripts/Project-Lumin.git
+cd Project-Lumin
+installer\build_installer.bat
+```
+
+`build_installer.bat` verifies every payload source in `installer/lumin.iss` exists, rebuilds the web page into `dist/` with npm if it is missing (the prebuilt `dist/` is committed, so this is normally a no-op), then compiles with Inno Setup 6 (install it from [jrsoftware.org](https://jrsoftware.org/isdl.php) if the script says it is missing). The result is `dist_installer\LUMIN_Setup_v1.2.0.exe`.
+
+> **Windows SmartScreen note**: the installer isn't code-signed yet, so Windows may show a "Windows protected your PC" prompt when you run it. Click **More info**, then **Run anyway** to continue — that's expected for now.
 
 **Option B — From source**
 
@@ -184,7 +211,7 @@ It does **not** install Python, Node.js, or Ollama — those must already be pre
 
 | Script | Purpose |
 |--------|---------|
-| `start_app.bat` / `Lumin.exe` | Normal silent launch |
+| `start_app.bat` | Normal silent launch |
 | `start_app_debug.bat` | Foreground console with live logs |
 | `start_agent.bat` | CLI-only agent |
 | `stop_app.bat` | Stop background services |
@@ -195,7 +222,7 @@ It does **not** install Python, Node.js, or Ollama — those must already be pre
 
 ```bash
 # 1. Install prerequisites
-#    Python 3.11–3.14, Node.js 20+, Ollama
+#    Python 3.11–3.13, Node.js 20+, Ollama
 
 # 2. Clone and set up
 git clone https://github.com/Montyscripts/Project-Lumin.git
@@ -385,7 +412,7 @@ Results vary significantly with model size, quantization, and system load.
 * [x] Core voice pipeline (STT + Edge-TTS)
 * [x] File, document, and terminal tools
 * [x] Connector hub: real MCP client/server plus a plugin system for any service
-* [x] 330 automated tests passing
+* [x] Automated test suites (Python `pytest` + Node) passing — run them for the current counts
 
 **Still early / needs significant work**
 * [ ] Reliable continuous duplex voice (echo cancellation, barge-in, robust turn-taking)

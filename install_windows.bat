@@ -197,7 +197,7 @@ if errorlevel 1 (
 "%VENV_PY%" -c "import pyaudio" >nul 2>&1
 if errorlevel 1 (
     echo      [WARNING] PyAudio is missing: microphone input and Whisper Mode listening are disabled.
-    echo      Fix: run "%VENV_PY% -m pip install PyAudio" and re-run this installer.
+    echo      Re-run this installer to try installing it again.
 ) else (
     echo      PyAudio verified — microphone input enabled.
 )
@@ -420,8 +420,8 @@ if defined OLLAMA_EXE (
         echo      [NOTICE] Ollama daemon did not respond on port 11434 within timeout. Model download can be completed in the UI.
     )
 ) else (
-    echo      [NOTICE] Ollama not found. LUMIN will operate in deterministic tool / offline mode.
-    echo      To enable local neural intelligence, install Ollama from https://ollama.com and run 'ollama pull llama3.2:3b'.
+    echo      [NOTICE] Ollama not found - it is not installed, so LUMIN's local models cannot run yet.
+    echo      Plain fix: install Ollama from https://ollama.com, then re-run this installer - it will pull the starter model 'llama3.2:3b' for you.
 )
 
 REM ===== Step 5: Portable FFmpeg Media Toolkit =====
@@ -484,6 +484,24 @@ if defined FFMPEG_EXE (
     )
 ) else (
     echo      [NOTICE] FFmpeg could not be downloaded. Video ingestion will use fallbacks.
+)
+
+REM ===== Step 6: Microsoft Visual C++ Runtime Check =====
+echo [6/6] Checking Microsoft Visual C++ runtime...
+if exist "%SystemRoot%\System32\vcruntime140.dll" if exist "%SystemRoot%\System32\msvcp140.dll" (
+    echo      Visual C++ runtime found.
+) else (
+    echo      [NOTICE] Microsoft Visual C++ 2015+ x64 runtime was not found - some Python packages ^(numpy, PyAudio^) need it to load.
+    echo      Attempting installation via winget...
+    where winget >nul 2>&1
+    if not errorlevel 1 (
+        winget install --id Microsoft.VCRedist.2015+.x64 --accept-package-agreements --accept-source-agreements >>"%LOG_FILE%" 2>&1
+    )
+    if exist "%SystemRoot%\System32\vcruntime140.dll" (
+        echo      Visual C++ runtime installed.
+    ) else (
+        echo      [NOTICE] Still missing. Plain fix: install "Microsoft Visual C++ Redistributable (x64)" from https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist, then re-run this installer.
+    )
 )
 
 echo.

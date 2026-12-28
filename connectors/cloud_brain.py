@@ -4,10 +4,13 @@
 Lumin is local/offline by design, but when the user is online the hard
 questions (deep conversation, research, complex reasoning) can go to a
 powerful cloud model instead of the local 8B — it can actually teach,
-not just give okay answers. Three providers are wired (Dec 16, 2026):
+not just give okay answers. Four providers are wired (Dec 16, 2026;
+DeepSeek added Dec 27, 2026):
 Google Gemini (the default, because its free tier costs nothing: a
 free API key from Google AI Studio, no credit card, no payment),
-OpenAI (ChatGPT) and Anthropic (Claude). Each provider has its own
+OpenAI (ChatGPT), Anthropic (Claude) and DeepSeek. DeepSeek's API is
+OpenAI-compatible, so it rides the OpenAI request/response plumbing
+with its own base URL — see ``build_deepseek_request``. Each provider has its own
 API key (``agent_config.json`` -> ``"mcp_api_keys"`` -> the
 provider's slot) and its own model, both set in Settings → Cloud
 Brain, and the top-left model selector can lock the chat to one
@@ -104,14 +107,17 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 # 2.5 models). Do not "fix" this back to a 2.x name.
 DEFAULT_MODEL = "gemini-3.8-flash"
 
-# Providers the config accepts — all three are wired (Dec 16, 2026).
-KNOWN_PROVIDERS = ("gemini", "openai", "anthropic")
+# Providers the config accepts — all four are wired (DeepSeek added
+# Dec 27, 2026; its API is OpenAI-compatible).
+KNOWN_PROVIDERS = ("gemini", "openai", "anthropic", "deepseek")
 
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_OPENAI_MODEL = "gpt-6.2-sol"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
 # Per-provider wiring: display label, org name (for error text), where
 # its API key lives (agent_config.json -> "mcp_api_keys" slot + env
@@ -153,6 +159,18 @@ PROVIDERS = {
         "key_hint": (
             "Get a key at Anthropic "
             "(https://console.anthropic.com/settings/keys)."
+        ),
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "org": "DeepSeek",
+        "key_slot": "cloud_deepseek",
+        "env": ["DEEPSEEK_API_KEY"],
+        "default_model": DEFAULT_DEEPSEEK_MODEL,
+        "host": "api.deepseek.com",
+        "key_hint": (
+            "Get a key at DeepSeek "
+            "(https://platform.deepseek.com/api_keys)."
         ),
     },
 }
@@ -265,9 +283,13 @@ def build_openai_request(
     system_instruction: str = "",
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
+    api_url: str = OPENAI_API_URL,
 ) -> Tuple[str, Dict[str, str], bytes]:
     """Build the exact HTTP request the OpenAI chat completions API
     expects. Returns ``(url, headers, body_bytes)`` — pure, no network.
+
+    ``api_url`` is the one seam the OpenAI-compatible providers
+    (DeepSeek) differ on: same body shape, different base URL.
     """
     headers = {
         "Content-Type": "application/json",
@@ -291,27 +313,55 @@ def build_openai_request(
     else:
         body["temperature"] = temperature
         body["max_tokens"] = max_output_tokens
-    return OPENAI_API_URL, headers, json.dumps(body).encode("utf-8")
+    return api_url, headers, json.dumps(body).encode("utf-8")
 
 
-def parse_openai_response(data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+def build_deepseek_request(
+    model: str,
+    api_key: str,
+    prompt: str,
+    system_instruction: str = "",
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> Tuple[str, Dict[str, str], bytes]:
+    """Build the exact HTTP request the DeepSeek chat API expects.
+
+    DeepSeek's API is OpenAI-compatible (same messages body, same
+    ``choices[0].message.content`` reply), so this is the OpenAI
+    builder pointed at DeepSeek's base URL. ``deepseek-chat`` is not
+    a reasoning-era id, so it takes the legacy body shape
+    (``temperature`` + ``max_tokens``) its API expects.
+    """
+    return build_openai_request(
+        model, api_key, prompt, system_instruction,
+        max_output_tokens, temperature, api_url=DEEPSEEK_API_URL,
+    )
+
+
+def parse_openai_response(
+    data: Dict[str, Any],
+    label: str = "ChatGPT",
+) -> Tuple[Optional[str], Optional[str]]:
     """Extract the reply text from a chat completions response.
 
     Real shape: ``{"choices": [{"message": {"content": ...}}]}``.
     Returns ``(text, None)`` or ``(None, error)`` — never raises.
+    Shared by every OpenAI-compatible provider; ``label`` names the
+    provider in error text so a DeepSeek failure never calls itself
+    ChatGPT (Dec 27, 2026 audit M4).
     """
     if not isinstance(data, dict):
-        return None, "ChatGPT returned a response I couldn't read. Try again in a bit."
+        return None, f"{label} returned a response I couldn't read. Try again in a bit."
     choices = data.get("choices") or []
     if not choices:
-        return None, "ChatGPT returned no answer. Try again in a bit."
+        return None, f"{label} returned no answer. Try again in a bit."
     first = choices[0] if isinstance(choices[0], dict) else {}
     text = str(((first.get("message") or {}).get("content") or "")).strip()
     if not text:
         finish = first.get("finish_reason")
         if finish and finish != "stop":
-            return None, f"ChatGPT stopped without an answer ({finish}). Try again in a bit."
-        return None, "ChatGPT returned an empty answer. Try again in a bit."
+            return None, f"{label} stopped without an answer ({finish}). Try again in a bit."
+        return None, f"{label} returned an empty answer. Try again in a bit."
     return text, None
 
 
@@ -367,36 +417,65 @@ def parse_anthropic_response(data: Dict[str, Any]) -> Tuple[Optional[str], Optio
 
 
 def _provider_error_message(provider: str, err: urllib.error.HTTPError) -> str:
-    """Pull the human message out of a provider error body. All three
+    """Pull the human message out of a provider error body. All four
     providers return ``{"error": {"message": ...}}`` (Anthropic nests
     it the same way under its ``error`` object), so one parser serves
-    all of them. A 401/403 is named as a bad key in the exact words
-    the agent's fallback note listens for; a 429 names the rate limit.
-    Falls back to the HTTP status when the body is another shape."""
-    label = provider_meta(provider)["label"]
+    all of them.
+
+    Status codes are mapped TRUTHFULLY (Dec 27, 2026 deep audit —
+    DeepSeek's 402 insufficient-balance used to be answered with
+    "check your key", and every 403 was labelled a key problem):
+    - 402 → out of balance/credit: add funds. It is never a key issue.
+    - 401 → the key itself is not valid (the exact words the agent's
+      fallback note listens for).
+    - 403 → forbidden: the key authenticated but lacks permission
+      (model access, API not enabled, region/org restriction) — a
+      different fix from a bad key, so it is never labelled one.
+    - 429 → rate limit.
+    Falls back to the same status mapping when the body is another
+    shape, so an unparseable 402 still names the balance."""
+    meta = provider_meta(provider)
+    label, org = meta["label"], meta["org"]
+    msg = ""
     try:
         raw = err.read().decode("utf-8", errors="replace")
         data = json.loads(raw)
         msg = ((data.get("error") or {}).get("message") or "").strip()
-        if msg:
-            if err.code in (401, 403):
-                return (
-                    f"{label} API key not valid: {msg} (HTTP {err.code}). "
-                    "Paste a fresh key in Settings → Cloud Brain."
-                )
-            if err.code == 429:
-                extra = (
-                    " The free tier only allows a few requests per minute —"
-                    if provider == "gemini"
-                    else ""
-                )
-                return (
-                    f"{label} rate limit hit ({msg}).{extra} Wait a bit "
-                    "and ask again. Your local model still works meanwhile."
-                )
-            return f"{label} API error: {msg} (HTTP {err.code})."
     except Exception:
-        pass
+        msg = ""
+    detail = f": {msg}" if msg else ""
+    if err.code == 402:
+        return (
+            f"{label} is out of balance/credit (HTTP 402{detail}). "
+            f"Add funds to your {org} account or check its billing, "
+            "then ask again. Your local model still works meanwhile."
+        )
+    if err.code == 401:
+        return (
+            f"{label} API key not valid{detail} (HTTP 401). "
+            "Paste a fresh key in Settings → Cloud Brain."
+        )
+    if err.code == 403:
+        return (
+            f"{label} refused the request as forbidden (HTTP 403{detail}). "
+            "The key was accepted but doesn't have permission for this — "
+            "usually the model isn't enabled for the account, the API "
+            f"isn't turned on, or {org} restricts it. Check the "
+            f"{org} console for this key's access; a new key only helps "
+            "if the old one was revoked."
+        )
+    if err.code == 429:
+        extra = (
+            " The free tier only allows a few requests per minute —"
+            if provider == "gemini"
+            else ""
+        )
+        return (
+            f"{label} rate limit hit ({msg}).{extra} Wait a bit "
+            "and ask again. Your local model still works meanwhile."
+        )
+    if msg:
+        return f"{label} API error: {msg} (HTTP {err.code})."
     return f"{label} API error: HTTP {err.code}."
 
 
@@ -490,9 +569,9 @@ def _classify_network_error(exc: BaseException, provider: str = "gemini") -> str
     if isinstance(cause, ssl.SSLError) or "certificate" in low or "ssl" in low:
         return (
             f"Could not reach {label}: {org}'s security certificate could "
-            f"not be verified ({detail}). Update Python's certificates "
-            "(pip install -U certifi) or check for antivirus TLS "
-            "interception, and ask again."
+            f"not be verified ({detail}). Check for antivirus TLS "
+            "interception or an out-of-date system certificate store, "
+            "and ask again."
         )
     # Proxy: urllib routes through a configured proxy that failed.
     if "proxy" in low:
@@ -524,8 +603,8 @@ class CloudBrainConnector(BaseConnector):
         "A frontier cloud LLM for the hard questions — deep "
         "conversation, research, complex reasoning — when Lumin is "
         "online. Providers: Google Gemini (free tier), OpenAI "
-        "(ChatGPT) and Anthropic (Claude), each with its own key and "
-        "model. The local model handles everything offline."
+        "(ChatGPT), Anthropic (Claude) and DeepSeek, each with its "
+        "own key and model. The local model handles everything offline."
     )
     api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
     config_key = "cloud_brain"
@@ -538,7 +617,7 @@ class CloudBrainConnector(BaseConnector):
                 "properties": {
                     "prompt": {"type": "string", "description": "The question or prompt for the cloud brain."},
                     "system_instruction": {"type": "string", "description": "Optional system instruction (persona, rules) for this turn."},
-                    "provider": {"type": "string", "description": "Optional provider override: gemini, openai or anthropic. Defaults to the configured provider."},
+                    "provider": {"type": "string", "description": "Optional provider override: gemini, openai, anthropic or deepseek. Defaults to the configured provider."},
                     "model": {"type": "string", "description": "Optional model override for the chosen provider."},
                     "max_output_tokens": {"type": "integer", "description": "Max reply length in tokens.", "default": 2048},
                     "temperature": {"type": "number", "description": "Creativity 0-1 (0.7 default).", "default": 0.7},
@@ -724,6 +803,11 @@ class CloudBrainConnector(BaseConnector):
                 model, api_key, prompt, system_instruction, max_tokens, temperature
             )
             parser = parse_openai_response
+        elif provider == "deepseek":
+            url, headers, body = build_deepseek_request(
+                model, api_key, prompt, system_instruction, max_tokens, temperature
+            )
+            parser = lambda data: parse_openai_response(data, label="DeepSeek")
         elif provider == "anthropic":
             url, headers, body = build_anthropic_request(
                 model, api_key, prompt, system_instruction, max_tokens, temperature

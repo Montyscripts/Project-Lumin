@@ -159,7 +159,10 @@ class TestUploadSummarizePath(unittest.TestCase):
 
         out = buffer.getvalue()
         self.assertIn("Pulling starter model llama3.2:3b (first run)…", out)
-        self.assertIn("Could not auto-pull llama3.2:3b. Offline mode active.", out)
+        # Deep-audit fix (Dec 27, 2026): the failure line names the real
+        # cause — Ollama unreachable — instead of blaming Offline Mode.
+        self.assertIn("Could not auto-pull llama3.2:3b — Ollama isn't running", out)
+        self.assertNotIn("Offline mode active.", out)
 
     @patch.object(LuminAgent, "_init_mcp_server", return_value=None)
     @patch.object(LuminAgent, "_ensure_starter_model", return_value=None)

@@ -253,7 +253,14 @@ startxref
             f.write(pdf_bytes)
 
         res = agent._analyze_pdf(pdf_path, max_pages=10)
-        self.assertIn("No extractable text found", res)
+        # F7 contract (Dec 27, 2026 re-audit): a pipeline error is
+        # returned as-is — the formatter must not decorate it with an
+        # invented page count or a scanned/encrypted guess (the
+        # pipeline's own message here says it is NOT a scanned
+        # document, so the old appended line contradicted it).
+        self.assertIn("couldn't read this PDF", res)
+        self.assertNotIn("Total Pages", res)
+        self.assertNotIn("scanned, or encrypted", res)
 
     def test_multi_file_comparison_context_and_simple_mode(self):
         """Verifies multi-file comparison formats context properly and respects simple mode."""
@@ -362,41 +369,60 @@ startxref
         self.assertIn("Video Media", meta.parsed_summary)
 
     def test_video_missing_tools_honest_fallback(self):
-        """Verifies that when ffmpeg and OpenCV are missing, an honest notice with install instructions is returned without hallucinated descriptions."""
+        """Verifies that when ffmpeg and OpenCV are missing, the pipeline
+        tries the portable ffmpeg bootstrap itself and then returns a plain
+        admission — no hand-install homework for the user, no hallucinated
+        descriptions. (Updated Dec 27, 2026: this test previously pinned
+        the old "download ffmpeg and edit your PATH" instructions; the
+        upload cleanup round replaced them with self-provisioning.)"""
         from unittest.mock import patch
         video_path = os.path.join(self.temp_dir, "dummy_video.mp4")
         with open(video_path, "wb") as f:
             f.write(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42")
 
-        with patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=(None, None)), patch.dict("sys.modules", {"cv2": None}):
+        with patch.object(self.pipeline, "_find_ffmpeg_binaries", return_value=(None, None)), \
+             patch.object(self.pipeline, "_attempt_ffmpeg_bootstrap", return_value=(None, None)) as mock_boot, \
+             patch.dict("sys.modules", {"cv2": None}):
             msg, summary = self.pipeline.parse_video(video_path)
-            self.assertIn("Video keyframe analysis requires ffmpeg (recommended) or OpenCV", msg)
-            self.assertIn("https://www.gyan.dev/ffmpeg/builds/", msg)
-            self.assertIn("add the bin folder to your system PATH", msg)
-            self.assertIn("Then upload the video again and I will describe it.", msg)
-            self.assertIn("not installed", summary)
+            mock_boot.assert_called()
+            self.assertIn("couldn't get the video tools set up on this machine", msg)
+            self.assertNotIn("gyan.dev", msg)
+            self.assertNotIn("system PATH", msg)
+            self.assertNotIn("Download the essentials build", msg)
+            self.assertIn("video tools unavailable", summary)
             # Ensure no hallucinated scenes or fake descriptions are present
             self.assertNotIn("Keyframe Breakdown", msg)
             self.assertNotIn("--- Keyframe", msg)
 
     def test_video_size_limit_raised_and_type_aware(self):
-        """Verifies type-aware size limits: 1GB for video/media, 20MB for documents."""
-        # 500 MB video inside workspace should be accepted
+        """Verifies the size limits are the TRUE caps: 100MB for
+        video/media AND 100MB for documents — the server's real upload
+        limit (server.js rejects any upload over 100MB).
+        (Updated Dec 27, 2026 deep audit: the old 1GB media limit was
+        unreachable — the server never accepted a file that big — so
+        the pipeline now states and enforces the honest 100MB cap for
+        every category.)"""
+        # 50 MB video inside workspace should be accepted
         movie_path = os.path.join(self.pipeline.workspace_dir, "movie.mp4")
-        valid, err = self.pipeline.validate_permissions(movie_path, "movie.mp4", 500 * 1024 * 1024)
+        valid, err = self.pipeline.validate_permissions(movie_path, "movie.mp4", 50 * 1024 * 1024)
         self.assertTrue(valid)
         self.assertIsNone(err)
 
-        # 2.5 GB video should be rejected with 2048MB limit message
-        valid, err = self.pipeline.validate_permissions(movie_path, "movie.mp4", int(1.5 * 1024 * 1024 * 1024))
+        # 500 MB video should be rejected with the true 100MB limit message
+        valid, err = self.pipeline.validate_permissions(movie_path, "movie.mp4", 500 * 1024 * 1024)
         self.assertFalse(valid)
-        self.assertIn("1024MB limit for video/media", err)
+        self.assertIn("100MB limit for video/media", err)
 
-        # 25 MB document should be rejected with 20MB limit message
+        # 25 MB document is now accepted (under the aligned 100MB cap)
         doc_path = os.path.join(self.pipeline.workspace_dir, "report.pdf")
         valid, err = self.pipeline.validate_permissions(doc_path, "report.pdf", 25 * 1024 * 1024)
+        self.assertTrue(valid)
+        self.assertIsNone(err)
+
+        # 150 MB document should be rejected with 100MB limit message
+        valid, err = self.pipeline.validate_permissions(doc_path, "report.pdf", 150 * 1024 * 1024)
         self.assertFalse(valid)
-        self.assertIn("20MB limit for document", err)
+        self.assertIn("100MB limit for document", err)
 
     def test_long_video_adaptive_sampling_and_degradation(self):
         """Verifies long video (e.g. 3 hours) produces capped adaptive keyframes and includes degradation note."""

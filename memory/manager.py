@@ -153,6 +153,16 @@ class MemoryManager:
         self.memory_file = filepath or memory_file
         self.max_context_turns = max_context_turns
         self.client = client  # OllamaClient reference (optional, for embeddings)
+        # Summarization model resolution (Dec 27, 2026 deep audit):
+        # background summarization used to call the client with no
+        # model, silently landing on the provider default 3B even
+        # when the user had locked a bigger model. Resolution mirrors
+        # the writing path: explicit kwarg/attribute → the client's
+        # active model → force_model re-read from agent_config.json.
+        self.summary_model = kwargs.get("model") or kwargs.get("summary_model")
+        self.model_resolver = kwargs.get("model_resolver")
+        self.config_path = kwargs.get("config_path")
+        self.last_compression_error = None
         self.lock = threading.Lock()
 
         # Load long-term memory and history
@@ -384,6 +394,63 @@ class MemoryManager:
         if len(self.short_term_context) > self.max_context_turns * 2:
             self.compress_context()
 
+    def _resolve_summary_model(self):
+        """The model background summarization must use: the one the
+        user selected/locked, resolved the same way the agent resolves
+        its turn model. Returns None when nothing resolves (provider
+        default applies, and that fact is the caller's to record)."""
+        if callable(getattr(self, "model_resolver", None)):
+            try:
+                value = self.model_resolver()
+                if isinstance(value, str) and value.strip() and not value.startswith("cloud_brain"):
+                    return value.strip()
+            except Exception:
+                pass
+        value = getattr(self, "summary_model", None)
+        if isinstance(value, str) and value.strip() and not value.startswith("cloud_brain"):
+            return value.strip()
+        client = getattr(self, "client", None)
+        for attr in ("active_model", "current_model"):
+            value = getattr(client, attr, None) if client is not None else None
+            if isinstance(value, str) and value.strip() and not value.startswith("cloud_brain"):
+                return value.strip()
+        # force_model re-read from agent_config.json at call time:
+        # next to the memory file, at the repo root, and in the cwd.
+        candidates = []
+        if getattr(self, "config_path", None):
+            candidates.append(self.config_path)
+        if getattr(self, "memory_file", None):
+            candidates.append(os.path.join(os.path.dirname(os.path.abspath(self.memory_file)), "agent_config.json"))
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agent_config.json"))
+        candidates.append(os.path.join(os.getcwd(), "agent_config.json"))
+        seen = set()
+        for path in candidates:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    value = cfg.get("force_model") if isinstance(cfg, dict) else None
+                    if isinstance(value, str) and value.strip() and not value.startswith("cloud_brain"):
+                        return value.strip()
+                    break
+            except Exception:
+                continue
+        return None
+
+    def _call_summary_model(self, prompt, system_instruction, model):
+        """One summarization call on the resolved model. Narrow test
+        doubles that accept no model kwarg are retried without it."""
+        if model:
+            try:
+                return self.client.generate_content(prompt, system_instruction=system_instruction, model=model)
+            except TypeError:
+                return self.client.generate_content(prompt, system_instruction=system_instruction)
+        return self.client.generate_content(prompt, system_instruction=system_instruction)
+
     def compress_context(self):
         """Compresses the oldest turns of the conversation context into a running summary.
         KEPT (pinned) messages are never summarized away: they stay in the
@@ -407,7 +474,6 @@ class MemoryManager:
         kept_unpinned = unpinned[-keep_count:] if len(unpinned) > keep_count else unpinned
         if not to_summarize:
             return
-        self.short_term_context = pinned + kept_unpinned
 
         # Create summary prompt
         turns_text = "\n".join([f"{m['speaker']}: {m['text']}" for m in to_summarize])
@@ -422,14 +488,34 @@ class MemoryManager:
             f"unanswered, the key claims and counterclaims, and what the user is trying to figure out."
         )
 
+        # Summarize FIRST, trim only on success (Dec 27, 2026 deep
+        # audit): the old order trimmed the live context before the
+        # call, so a summarization error silently swallowed the older
+        # turns. On any failure the older context is KEPT verbatim —
+        # the window simply stays longer until a later compression
+        # succeeds — and the error is recorded on
+        # self.last_compression_error instead of vanishing.
+        summary_model = self._resolve_summary_model()
         try:
             logger.info("Triggering automatic context summarization...")
-            updated_summary = self.client.generate_content(prompt, system_instruction="You are a helpful memory summary assistant.")
-            if updated_summary and not updated_summary.startswith("Error"):
-                self.summary = updated_summary.strip()
-                logger.info("Successfully updated running summary.")
+            updated_summary = self._call_summary_model(
+                prompt, "You are a helpful memory summary assistant.", summary_model
+            )
+            if not updated_summary or (isinstance(updated_summary, str) and updated_summary.startswith("Error")):
+                raise RuntimeError(
+                    f"Summarization returned no usable summary: {str(updated_summary)[:120]}"
+                )
+            self.summary = updated_summary.strip()
+            self.last_compression_error = None
+            self.short_term_context = pinned + kept_unpinned
+            logger.info("Successfully updated running summary.")
         except Exception as e:
-            logger.debug(f"Memory context summarization skipped: {e}")
+            self.last_compression_error = str(e)
+            logger.warning(
+                f"Memory context summarization failed ({e}); keeping the "
+                f"{len(to_summarize)} older turns in context instead of dropping them."
+            )
+            return
 
         # The running summary belongs to the active thread too, so a
         # resumed thread carries it.

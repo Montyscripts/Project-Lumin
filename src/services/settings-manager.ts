@@ -128,6 +128,7 @@ export interface LuminSettings {
   terminalPosition: 'left' | 'right' | 'top' | 'bottom';
   activeTheme: ThemeKey;
   unrestrictedMode: boolean;
+  offlineMode: boolean;
 }
 
 export class SettingsManager {
@@ -196,6 +197,7 @@ export class SettingsManager {
         : 'right';
 
     const unrestrictedMode = this.getItem('project_lumin_unrestricted_mode') === 'true';
+    const offlineMode = this.getItem('project_lumin_offline_mode') === 'true';
 
     return {
       terminalAutoOpenHover,
@@ -227,6 +229,7 @@ export class SettingsManager {
       terminalPosition,
       activeTheme: 'cyberware',
       unrestrictedMode,
+      offlineMode,
     };
   }
 
@@ -260,6 +263,7 @@ export class SettingsManager {
       terminalOpacity: 'project_lumin_terminal_opacity',
       terminalPosition: 'project_lumin_terminal_position',
       unrestrictedMode: 'project_lumin_unrestricted_mode',
+      offlineMode: 'project_lumin_offline_mode',
     };
 
     const storageKey = keyMap[key as string];

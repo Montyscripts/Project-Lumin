@@ -12,7 +12,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from llm.providers.base import BaseModelProvider, ModelCapabilities
 from llm.providers import get_provider
-from core.resource_governor import ResourceGovernor, MODEL_SIZE_GB
+from core.resource_governor import ResourceGovernor, MODEL_SIZE_GB, UNKNOWN_MODEL_SIZE_GB
 from core.diagnostics import get_logger
 
 logger = get_logger("model_manager")
@@ -64,7 +64,7 @@ class ModelManager:
         mod_key = clean_name.lower().split(":")[0] if clean_name else ""
         
         # Approximate size in GB
-        size_gb = MODEL_SIZE_GB.get(clean_name, MODEL_SIZE_GB.get(mod_key, 3.0))
+        size_gb = MODEL_SIZE_GB.get(clean_name, MODEL_SIZE_GB.get(mod_key, UNKNOWN_MODEL_SIZE_GB))
 
         # Admissibility under current resource governor constraints
         is_allowed, reason = True, "Allowed"
@@ -224,7 +224,7 @@ class ModelManager:
         """
         clean_name = (model_name or "llama3.2:3b").strip()
         mod_key = clean_name.lower().split(":")[0] if clean_name else "llama3.2"
-        size_gb = MODEL_SIZE_GB.get(clean_name, MODEL_SIZE_GB.get(mod_key, 2.0))
+        size_gb = MODEL_SIZE_GB.get(clean_name, MODEL_SIZE_GB.get(mod_key, UNKNOWN_MODEL_SIZE_GB))
         size_str = f"{size_gb:.1f} GB"
 
         display_name = clean_name

@@ -17,7 +17,7 @@ export interface TaskProgressInfo {
 
 export const AVAILABLE_VOICE_GROUPS = [
   {
-    label: 'Neural US English',
+    label: 'US English',
     voices: [
       { id: 'en-US-JennyNeural', label: 'Jenny (US Female)' },
       { id: 'en-US-GuyNeural', label: 'Guy (US Male)' },
@@ -34,7 +34,7 @@ export const AVAILABLE_VOICE_GROUPS = [
     ]
   },
   {
-    label: 'Neural International English',
+    label: 'English (other accents)',
     voices: [
       { id: 'en-GB-SoniaNeural', label: 'Sonia (UK Female)' },
       { id: 'en-GB-RyanNeural', label: 'Ryan (UK Male)' },
@@ -50,7 +50,7 @@ export const AVAILABLE_VOICE_GROUPS = [
     ]
   },
   {
-    label: 'Multilingual Neural',
+    label: 'Other languages',
     voices: [
       { id: 'es-ES-ElviraNeural', label: 'Elvira (Spanish)' },
       { id: 'es-MX-DaliaNeural', label: 'Dalia (Mexican Spanish)' },
@@ -64,11 +64,14 @@ export const AVAILABLE_VOICE_GROUPS = [
     ]
   },
   {
-    label: 'Local Offline (Piper TTS)',
+    // Truth in labeling (Dec 27, 2026): the web voice is always a
+    // Microsoft Edge cloud voice — these Piper names map to matching
+    // cloud voices here, they are NOT local Piper in the browser.
+    label: 'Piper names (cloud voices in the web app)',
     voices: [
-      { id: 'en_US-lessac-medium', label: 'Lessac (Piper Local)' },
-      { id: 'en_US-amy-medium', label: 'Amy (Piper Local)' },
-      { id: 'en_GB-alan-medium', label: 'Alan (Piper Local)' },
+      { id: 'en_US-lessac-medium', label: 'Lessac (Piper name, cloud here)' },
+      { id: 'en_US-amy-medium', label: 'Amy (Piper name, cloud here)' },
+      { id: 'en_GB-alan-medium', label: 'Alan (Piper name, cloud here)' },
     ]
   }
 ];
@@ -103,6 +106,13 @@ export class LuminStatusBar extends LitElement {
   @property({ type: String }) activeToolStatus: 'running' | 'success' | 'failed' | null = null;
   @property({ type: String }) agentErrorMessage: string | null = null;
   @property({ type: Boolean }) needsUserConfirmation = false;
+  // Slim mode (Dec 27, 2026): the constant ribbon row (mode chip,
+  // status capsule, model chip, Diagnostics button) is not rendered —
+  // the Muse-style shell surfaces those in the sidebar / top bar /
+  // overflow menu instead. The event-driven ribbons (task progress,
+  // errors, authorization) and the diagnostics flyout still render,
+  // and the flyout can be opened from the shell via openDiagnostics().
+  @property({ type: Boolean }) slim = false;
 
   @state() private isDetailsOpen = false;
 
@@ -335,12 +345,14 @@ export class LuminStatusBar extends LitElement {
       animation: capsule-pulse-amber 1.2s infinite alternate;
     }
 
+    /* Error state is amber, never red (Dec 27, 2026): the owner's rule
+       is no red/pink error text anywhere in the chat surface. */
     .agent-status-capsule.error {
-      background: linear-gradient(135deg, rgba(239, 68, 68, 0.25), rgba(185, 28, 28, 0.3));
-      border: 1px solid rgba(239, 68, 68, 0.7);
-      color: #fecaca;
-      box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);
-      animation: capsule-pulse-red 1.2s infinite alternate;
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.25), rgba(217, 119, 6, 0.3));
+      border: 1px solid rgba(245, 158, 11, 0.7);
+      color: #fef3c7;
+      box-shadow: 0 0 12px rgba(245, 158, 11, 0.4);
+      animation: capsule-pulse-amber 1.2s infinite alternate;
     }
 
     .agent-status-capsule.listening {
@@ -751,6 +763,14 @@ export class LuminStatusBar extends LitElement {
     this.isDetailsOpen = !this.isDetailsOpen;
   }
 
+  /** Open the diagnostics flyout from outside (the shell's overflow
+   *  menu, Dec 27, 2026) now that the Diagnostics button no longer
+   *  sits on the main surface in slim mode. */
+  public openDiagnostics() {
+    this.isDetailsOpen = true;
+    this.requestUpdate();
+  }
+
   private getGpuRendererInfo(): string {
     try {
       const canvas = document.createElement('canvas');
@@ -787,9 +807,11 @@ export class LuminStatusBar extends LitElement {
     let activityIcon = html`<span class="status-dot grey"></span>`;
 
     if (this.agentState === 'error' || this.agentErrorMessage) {
-      activityLabel = this.agentErrorMessage ? `Error: ${this.agentErrorMessage.slice(0, 26)}` : 'Agent Error';
+      // Plain language only (Dec 27, 2026): the raw agent error is
+      // never rendered — it goes to the console / Diagnostics.
+      activityLabel = 'Something hiccuped';
       activityClass = 'error';
-      activityIcon = html`<span class="status-dot red pulse"></span>`;
+      activityIcon = html`<span style="font-size: 0.75rem;">⚠️</span>`;
     } else if (this.agentState === 'needs_user' || this.needsUserConfirmation) {
       activityLabel = 'Awaiting User Input';
       activityClass = 'needs-user';
@@ -844,10 +866,18 @@ export class LuminStatusBar extends LitElement {
     const taskStep = this.taskProgress?.stepDescription || (this.activeToolName ? `Executing tool '${this.activeToolName}'...` : (this.isGeneratingResponse ? 'Synthesizing response...' : this.isStartingAgent ? 'Establishing WebSocket stream...' : 'Executing command...'));
     const progressPercent = this.taskProgress?.progressPercent;
 
+    // Slim mode: with the ribbon row gone, the container itself must
+    // collapse to nothing when no event-driven ribbon is showing —
+    // otherwise an empty bordered strip hangs under the top bar.
+    const slimEmpty = this.slim && !this.isDetailsOpen && !this.agentErrorMessage
+      && !this.needsUserConfirmation && this.agentState !== 'needs_user'
+      && !hasActiveTask && !this.showTaskProgress;
+
     return html`
-      <div class="status-bar-container" id="lumin-global-status-bar">
+      <div class="status-bar-container" id="lumin-global-status-bar" style=${slimEmpty ? 'display: none;' : ''}>
         
-        <!-- Main Compact Ribbon -->
+        <!-- Main Compact Ribbon (hidden in slim mode, Dec 27, 2026) -->
+        ${!this.slim ? html`
         <div class="status-ribbon">
           
           <!-- Left: Current Mode & Active Feeds -->
@@ -917,11 +947,12 @@ export class LuminStatusBar extends LitElement {
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
               </svg>
-              <span>Diagnostics</span>
+              <span>Health</span>
             </button>
           </div>
 
         </div>
+        ` : ''}
 
         <!-- Needs User Authorization / Model Download Ribbon -->
         ${(this.needsUserConfirmation || this.agentState === 'needs_user') ? html`
@@ -955,19 +986,22 @@ export class LuminStatusBar extends LitElement {
           </div>
         ` : ''}
 
-        <!-- Error Banner Ribbon (Visible when agent error is present) -->
+        <!-- Error Banner Ribbon (Visible when agent error is present).
+             Plain language only (Dec 27, 2026): the raw agent error
+             string is NEVER rendered here — the host logs it to the
+             console, and the details live in Diagnostics / lumin.log. -->
         ${this.agentErrorMessage ? html`
-          <div class="task-progress-ribbon" id="error-banner" style="background: rgba(45, 12, 12, 0.96); border-top: 1px solid rgba(239, 68, 68, 0.45);">
+          <div class="task-progress-ribbon" id="error-banner" style="background: rgba(30, 27, 12, 0.96); border-top: 1px solid rgba(245, 158, 11, 0.45);">
             <div class="task-info-group">
-              <div class="task-name-text" style="color: #f87171; display: flex; align-items: center; gap: 4px;">
+              <div class="task-name-text" style="color: #fde68a; display: flex; align-items: center; gap: 4px;">
                 <span>⚠️</span>
-                <span>System Error</span>
+                <span>Heads up</span>
               </div>
-              <div class="task-step-text" style="color: #fca5a5;" title="${this.agentErrorMessage}">
-                ${this.agentErrorMessage}
+              <div class="task-step-text" style="color: #e2e8f0;">
+                Something hiccuped on my end — the details are under Health & logs in Settings.
               </div>
             </div>
-            <button class="cancel-task-btn" style="background: rgba(239, 68, 68, 0.3); border-color: rgba(239, 68, 68, 0.6); color: #ffffff;" @click=${() => this.dispatchEvent(new CustomEvent('clear-error', { bubbles: true, composed: true }))} title="Dismiss Error Banner">
+            <button class="cancel-task-btn" style="background: rgba(245, 158, 11, 0.25); border-color: rgba(245, 158, 11, 0.6); color: #ffffff;" @click=${() => this.dispatchEvent(new CustomEvent('clear-error', { bubbles: true, composed: true }))} title="Dismiss">
               Dismiss
             </button>
           </div>
@@ -1017,11 +1051,11 @@ export class LuminStatusBar extends LitElement {
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
                   <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
                 </svg>
-                <span>SYSTEM DIAGNOSTICS & TELEMETRY</span>
+                <span>HOW LUMIN IS DOING</span>
               </div>
               <button 
                 @click=${this.toggleDetails} 
-                title="Close Diagnostics"
+                title="Close"
                 style="background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 1.1rem; line-height: 1; padding: 0 4px;"
               >
                 &times;
@@ -1031,12 +1065,12 @@ export class LuminStatusBar extends LitElement {
             <!-- Voice Selection Control (Task 3) -->
             <div class="diagnostics-voice-box" style="margin-top: 8px; background: rgba(168, 85, 247, 0.08); border: 1px solid rgba(168, 85, 247, 0.25); border-radius: 6px; padding: 6px 8px;">
               <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span class="details-label" style="color: #d8b4fe;">🎙️ Voice Synthesis Model</span>
-                <span style="font-size: 0.65rem; color: #c084fc; font-weight: 700; font-family: monospace;">EDGE / PIPER</span>
+                <span class="details-label" style="color: #d8b4fe;">🎙️ Speaking voice</span>
+                <span style="font-size: 0.65rem; color: #c084fc; font-weight: 700; font-family: monospace;">ONLINE / ON THIS PC</span>
               </div>
               <select
                 class="diagnostics-voice-select"
-                aria-label="Select Voice Synthesis Model"
+                aria-label="Pick the speaking voice"
                 .value=${this.piperVoice}
                 @change=${(e: Event) => {
                   let val = (e.target as HTMLSelectElement).value;
@@ -1082,7 +1116,7 @@ export class LuminStatusBar extends LitElement {
             <!-- Personal Agent Runtime Stack (Model -> Context -> Skills -> Harness) -->
             <div class="details-grid">
               <div class="details-item" style="grid-column: span 2;">
-                <div class="details-label">1. Brain / Active Model</div>
+                <div class="details-label">1. Brain answering you</div>
                 <div class="details-val" style="color: #38bdf8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.activeModelName} (${this.activePlatform})">
                   ${this.activeModelName}
                 </div>
@@ -1093,37 +1127,31 @@ export class LuminStatusBar extends LitElement {
                 ` : ''}
               </div>
               <div class="details-item">
-                <div class="details-label">2. Context Layer</div>
-                <div class="details-val" style="color: #c084fc;">
-                  lumin_context/ · 4 Files
-                </div>
-              </div>
-              <div class="details-item">
-                <div class="details-label">3. Skills Layer</div>
+                <div class="details-label">2. Skills</div>
                 <div class="details-val" style="color: #34d399;">
-                  ${this.activeSkill ? `Running: ${this.activeSkill}` : `${this.activeSkillsCount || 5} Active Packs`}
+                  ${this.activeSkill ? `Running: ${this.activeSkill}` : `${this.activeSkillsCount || 5} skills on`}
                 </div>
               </div>
               <div class="details-item">
                 <div class="details-label">Last Skill Run</div>
-                <div class="details-val" style="color: ${this.lastRunSkill ? (this.lastRunSkill.success ? '#38bdf8' : '#f87171') : '#94a3b8'}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.lastRunSkill ? `${this.lastRunSkill.name} (${this.lastRunSkill.success ? 'Success' : 'Failed'} at ${this.lastRunSkill.time})` : 'No skills executed yet'}">
+                <div class="details-val" style="color: ${this.lastRunSkill ? (this.lastRunSkill.success ? '#38bdf8' : '#f87171') : '#94a3b8'}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.lastRunSkill ? `${this.lastRunSkill.name} (${this.lastRunSkill.success ? 'Worked' : 'Didn\'t work'} at ${this.lastRunSkill.time})` : 'No skills run yet'}">
                   ${this.lastRunSkill ? `${this.lastRunSkill.icon} ${this.lastRunSkill.name} (${this.lastRunSkill.success ? '✓' : '✗'} ${this.lastRunSkill.time})` : 'None yet'}
                 </div>
               </div>
               <div class="details-item">
-                <div class="details-label">Access Level</div>
+                <div class="details-label">How far it can reach</div>
                 <div class="details-val" style="color: ${this.unrestrictedMode ? '#facc15' : '#94a3b8'}; font-weight: 700;">
-                  ${this.unrestrictedMode ? '⚡ UNRESTRICTED (Elevated)' : '🔒 SANDBOXED (Protected)'}
+                  ${this.unrestrictedMode ? '⚡ FULL ACCESS' : '🔒 SAFE (own folders only)'}
                 </div>
               </div>
               <div class="details-item">
-                <div class="details-label">Harness Process</div>
+                <div class="details-label">Lumin itself</div>
                 <div class="details-val" style="color: ${this.isAgentRunning ? '#4ade80' : '#94a3b8'};">
-                  ${this.isAgentRunning ? 'ONLINE (WebSocket)' : 'STANDBY'}
+                  ${this.isAgentRunning ? 'RUNNING' : 'OFF'}
                 </div>
               </div>
               <div class="details-item">
-                <div class="details-label">Continuous Voice</div>
+                <div class="details-label">Hands-free listening</div>
                 <div class="details-val" style="color: ${this.isContinuousActive ? '#4ade80' : '#94a3b8'};">
                   ${this.isContinuousActive ? 'ACTIVE' : 'OFF'}
                 </div>
@@ -1133,29 +1161,17 @@ export class LuminStatusBar extends LitElement {
             <!-- Hardware & Performance Metrics (Task 4) -->
             <div style="margin-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 6px;">
               <div class="details-label" style="color: #38bdf8; margin-bottom: 4px; display: flex; align-items: center; gap: 4px;">
-                <span>⚡ HARDWARE & DEV METRICS</span>
+                <span>⚡ THIS COMPUTER</span>
               </div>
               <div class="details-grid" style="margin-top: 4px;">
                 <div class="details-item">
-                  <div class="details-label">GPU Acceleration</div>
+                  <div class="details-label">Graphics card</div>
                   <div class="details-val" style="color: #38bdf8; font-size: 0.65rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.getGpuRendererInfo()}">
                     ${this.getGpuRendererInfo()}
                   </div>
                 </div>
                 <div class="details-item">
-                  <div class="details-label">Rendering Target</div>
-                  <div class="details-val" style="color: #4ade80;">
-                    60 FPS · WebGL 2.0
-                  </div>
-                </div>
-                <div class="details-item">
-                  <div class="details-label">Audio Pipeline</div>
-                  <div class="details-val" style="color: #22d3ee;">
-                    WebAudio 48kHz
-                  </div>
-                </div>
-                <div class="details-item">
-                  <div class="details-label">Memory Footprint</div>
+                  <div class="details-label">Memory being used</div>
                   <div class="details-val" style="color: #e2e8f0;">
                     ${this.getMemoryMetric()}
                   </div>

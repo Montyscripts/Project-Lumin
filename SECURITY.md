@@ -59,6 +59,7 @@ If you discover a security vulnerability within LUMIN AI Agent, please report it
 1. **Set `unrestricted_mode: false`** when hosting LUMIN in multi-user environments or untrusted host contexts.
 2. **Environment Variables**: Store optional external API keys or credentials in `.env` files rather than hardcoding in JSON configurations.
 3. **Localhost Binding**: The web and WebSocket servers bind `127.0.0.1` only. There is no bind-all option and no remote access. Keep `.lumin_token` private.
+4. **Ollama Port**: Ollama's API (port 11434) has no authentication of its own, so it stays localhost-only — the Docker Compose file binds it to `127.0.0.1`, and it should never be published to a LAN or the internet.
 
 ---
 

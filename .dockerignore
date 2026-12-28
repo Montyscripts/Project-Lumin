@@ -1,0 +1,54 @@
+# Docker build context exclusions.
+# The Dockerfile does "COPY . ." - without this file, a build from a
+# lived-in working copy would bake personal state and secrets into the
+# image. This mirrors the .gitignore / GITHUB-READY zip exclusions:
+# never ship the local API token, the user's real config, memory, or logs.
+
+# Version control & dependencies (rebuilt inside the image)
+.git
+.gitignore
+.github
+node_modules
+
+# Secrets & local credentials
+.lumin_token
+.env
+.env.*
+!.env.example
+
+# Personal state & user data (generated at runtime)
+agent_config.json
+agent_memory.json
+agent_memory.json.tmp
+router_learning.json
+connector_notes.jsonl
+.agent_lock
+.auto_launch_wake
+.auto_stop_sleep
+.deps_installed.flag
+
+# Logs & caches
+logs/
+*.log
+lumin.log*
+audit_log.jsonl
+install_log.txt
+setup_log_*.txt
+driver.log
+tts_cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Runtime / transient directories & files
+uploads/
+screenshots/
+.backups/
+dist_installer/
+*.tmp
+*.wav
+*.mp3
+
+# Build outputs produced on the host, not needed in the image
+*.exe
+Lumin.exe

@@ -122,6 +122,100 @@ class TestTemporalHistoricalResearch(unittest.TestCase):
                 self.assertIn("Today's date is", res)
                 self.assertTrue("Historical Events" in res or "milestones" in res or "September 15" in res)
 
+    # ------------------------------------------------------------------
+    # R9 (Dec 27, 2026 re-audit #2): BOTH synthesis returns in the
+    # temporal handler pass through the summary guard — a
+    # detector-positive summary dump from the model is never the
+    # delivered answer, on the search-grounded branch or the
+    # no-search branch.
+    # ------------------------------------------------------------------
+    DUMP = (
+        "CONVERSATION SUMMARY UPDATE\n\n"
+        "Current State: The user asked about historical events.\n\n"
+        "Open Questions: None remaining at this time.\n\n"
+        "Next Steps: Continue helping with the original request."
+    )
+
+    _SNIPPETS = (
+        "Retrieved 2 search snippet(s) for 'On this day in history':\n"
+        "• **Title**: On This Day in History - History.com\n"
+        "  **Source**: https://www.history.com/this-day-in-history\n"
+        "  **Snippet**: On September 15, 1821, Costa Rica declared independence from Spain."
+    )
+
+    def test_temporal_search_branch_dump_never_delivered(self):
+        """Search-grounded branch: the model answers with a summary
+        dump (and the regeneration attempt dumps too) — the guard
+        fails closed and the delivered answer is the failure line,
+        never the dump."""
+        self.agent.local_models = ["llama3.2:3b"]
+        with patch.object(self.agent.tool_registry, "execute_tool", return_value=ToolResult(
+            status="success",
+            tool="web_search",
+            succeeded=self._SNIPPETS
+        )), patch.object(
+            self.agent.ollama_client, "generate_content",
+            return_value=self.DUMP,
+        ):
+            res = self.agent._handle_temporal_historical_research_query(
+                "What important historical event happened on this day?",
+                active_model="llama3.2:3b"
+            )
+        self.assertNotIn("CONVERSATION SUMMARY UPDATE", res)
+        self.assertEqual(res, self.agent._SUMMARY_GUARD_FAILURE_LINE)
+
+    def test_temporal_no_search_branch_dump_never_delivered(self):
+        """No-search branch: same dump from the model, same result —
+        the guard's failure line, not the dump."""
+        self.agent.local_models = ["llama3.2:3b"]
+        with patch.object(self.agent.tool_registry, "execute_tool", return_value=ToolResult(
+            status="failed",
+            tool="web_search",
+            error="Network disconnected"
+        )), patch.object(
+            self.agent.ollama_client, "generate_content",
+            return_value=self.DUMP,
+        ):
+            res = self.agent._handle_temporal_historical_research_query(
+                "What important historical event happened on this day?",
+                active_model="llama3.2:3b"
+            )
+        self.assertNotIn("CONVERSATION SUMMARY UPDATE", res)
+        self.assertEqual(res, self.agent._SUMMARY_GUARD_FAILURE_LINE)
+
+    def test_temporal_search_branch_regen_clean_answer_delivered(self):
+        """When the guard's regeneration produces a clean answer, the
+        temporal lane delivers THAT — the guard is a filter, not a
+        roadblock for recoverable turns."""
+        self.agent.local_models = ["llama3.2:3b"]
+        clean = (
+            "On September 15, 1821, Costa Rica, El Salvador, Guatemala, "
+            "Honduras, and Nicaragua declared independence from Spain — "
+            "a turning point that ended three centuries of colonial rule "
+            "in Central America."
+        )
+
+        def fake_regen(query, model):
+            self.agent._last_regen_model = "llama3.2:3b"
+            return clean
+
+        with patch.object(self.agent.tool_registry, "execute_tool", return_value=ToolResult(
+            status="success",
+            tool="web_search",
+            succeeded=self._SNIPPETS
+        )), patch.object(
+            self.agent.ollama_client, "generate_content",
+            return_value=self.DUMP,
+        ), patch.object(
+            self.agent, "_regenerate_after_meta_summary_general",
+            side_effect=fake_regen,
+        ):
+            res = self.agent._handle_temporal_historical_research_query(
+                "What important historical event happened on this day?",
+                active_model="llama3.2:3b"
+            )
+        self.assertEqual(res, clean)
+
     def test_full_process_query_temporal_historical_flow(self):
         """Tests that full agent.process_query runs end-to-end on temporal queries."""
         mock_snippets = (

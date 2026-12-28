@@ -319,7 +319,11 @@ class OllamaProvider(BaseModelProvider):
         url = f"{self.base_url}/api/tags"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "LUMIN-Provider"})
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
+            # 3s, not 1s (Dec 27, 2026 audit F1): on a cold or busy
+            # low-end machine Ollama can miss a 1s window, and an empty
+            # result here reads downstream as "no models installed"
+            # while models exist.
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     return [m.get("name") for m in data.get("models", []) if m.get("name")]
@@ -332,7 +336,7 @@ class OllamaProvider(BaseModelProvider):
         url = f"{self.base_url}/api/ps"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "LUMIN-Provider"})
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     return [m.get("name") for m in data.get("models", []) if m.get("name")]
@@ -345,7 +349,10 @@ class OllamaProvider(BaseModelProvider):
         url = f"{self.base_url}/api/tags"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "LUMIN-Health"})
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
+            # Same 3s window as list_models: this check decides the
+            # agent's reachable/unreachable distinction, so it must not
+            # be the flakiest probe in the chain.
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
                 return resp.status == 200
         except Exception:
             return False

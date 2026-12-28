@@ -19,7 +19,17 @@ import logging
 import subprocess
 import tempfile
 import concurrent.futures
-from tools.registry import _tool_result_to_display
+from tools.registry import (
+    _tool_result_to_display,
+    animated_first_frame_note,
+    call_vision_generate,
+    is_vision_model_failed,
+    is_vision_unavailable,
+    is_vision_unreadable,
+    pick_vision_model,
+    vision_empty_file_text,
+    vision_unavailable_text,
+)
 from utils.helpers import flush_stdout
 import hashlib
 import datetime
@@ -101,26 +111,38 @@ class UploadPipeline:
     """
 
     AUDIO_EXTENSIONS = {
-        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma",
+        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".m4b", ".aac", ".wma",
         ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3"
     }
 
     ALLOWED_EXTENSIONS = {
-        ".txt", ".md", ".json", ".csv", ".xml", ".html", ".css", ".js", ".ts", ".py", ".sql", ".sh", ".bat",
+        # NOTE: ".sh" / ".bat" are deliberately NOT here. They used to be
+        # allowlisted as "text" while also sitting on the executable
+        # deny-list in validate_permissions — a contradiction that meant
+        # the deny-list never fired for them. Scripts are not read as
+        # text (nobody asked for that); they now get the plain
+        # Protected Mode admission from the deny-list like other scripts.
+        ".txt", ".md", ".json", ".csv", ".xml", ".html", ".css", ".js", ".ts", ".py", ".sql",
+        ".log", ".yaml", ".yml",
         ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
-        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
-        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3",
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".svg", ".heic", ".heif", ".avif",
+        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".m4b", ".aac", ".wma", ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3",
         ".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv",
-        ".zip", ".tar", ".gz", ".rar", ".7z"
+        ".zip", ".tar", ".gz", ".tgz", ".rar", ".7z"
     }
 
     MEDIA_EXTENSIONS = {
         ".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv",
-        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3"
+        ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".m4b", ".aac", ".wma", ".aiff", ".aif", ".opus", ".amr", ".mp2", ".ac3"
     }
 
-    MAX_FILE_SIZE = 20 * 1024 * 1024  # 20MB limit per document / general file
-    MAX_MEDIA_FILE_SIZE = 1024 * 1024 * 1024  # 1GB limit for video and audio media files
+    MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB per document / general file — aligned with the server.js upload cap (100MB), so a file the server accepts is never rejected here for size
+    # Media files get the SAME 100MB cap, because that is the server's real
+    # upload limit for every file (server.js rejects anything over 100MB).
+    # This used to claim 1GB — a limit no upload could ever reach, since
+    # the server turned the file away long before the pipeline saw it.
+    # The constant and every user-facing message now state the true cap.
+    MAX_MEDIA_FILE_SIZE = 100 * 1024 * 1024  # 100MB — the server's real upload cap for media files too
 
     def __init__(self, workspace_dir: Optional[str] = None, config: Optional[dict] = None, tool_registry: Any = None, resource_governor: Any = None):
         if workspace_dir:
@@ -211,8 +233,11 @@ class UploadPipeline:
             if not resolved.startswith(self.workspace_dir) and not resolved.startswith(os.path.abspath(".")):
                 return False, f"Permission Denied: Path '{file_path}' is outside managed workspace '{self.workspace_dir}'."
 
-            # 2. Path Traversal Check
-            if ".." in file_path or ".." in file_name:
+            # 2. Path Traversal Check — only a real ".." path SEGMENT is
+            # traversal. The old substring check also rejected innocent
+            # names that merely contain two dots ("my..notes.txt",
+            # "report..final.pdf"), which are not traversal at all.
+            if self._has_traversal_segment(file_path) or self._has_traversal_segment(file_name):
                 return False, "Security Violation: Path traversal characters ('..') detected."
 
             # 3. Type-Aware Size Limit Check
@@ -242,6 +267,15 @@ class UploadPipeline:
             return True, None
         except Exception as ex:
             return False, f"Permission Validation Exception: {ex}"
+
+    @staticmethod
+    def _has_traversal_segment(path_str: str) -> bool:
+        """True only when a path contains a real ".." segment (a whole
+        path component), not merely two consecutive dots inside a name."""
+        if not path_str:
+            return False
+        parts = re.split(r"[\\/]+", str(path_str))
+        return ".." in parts
 
     def sanitize_filename(self, filename: str) -> str:
         """Sanitizes filename for cross-platform filesystem safety."""
@@ -475,27 +509,88 @@ class UploadPipeline:
 
     # ── Specialized Parsers ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _raw_looks_binary(raw: bytes) -> bool:
+        """True when raw bytes carry a heavy load of control bytes
+        (excluding NUL, tab, LF, CR) that no text encoding produces —
+        catches binary data that a lenient decoder (UTF-16, latin-1)
+        would otherwise 'successfully' turn into garbage text."""
+        if not raw:
+            return False
+        ctrl = sum(1 for b in raw if 0 < b < 32 and b not in (9, 10, 13))
+        return (ctrl / float(len(raw))) > 0.05
+
+    @staticmethod
+    def _looks_like_binary_text(content: str) -> bool:
+        """True when decoded text is really binary garbage: a heavy
+        load of NUL bytes or control characters no text file carries.
+        Used so binary bytes are never raw-decoded into 'content' that
+        follow-up answers then quote as if it were the file's text."""
+        if not content:
+            return False
+        n = float(len(content))
+        if content.count("\x00") / n > 0.02:
+            return True
+        ctrl = sum(1 for ch in content if ord(ch) < 32 and ch not in "\n\r\t")
+        return (ctrl / n) > 0.30
+
     def parse_txt(self, file_path: str) -> str:
-        """Parses plain text / Markdown / code file with multi-encoding fallback."""
-        encodings = ["utf-8", "utf-16", "cp1252", "latin-1"]
-        content = ""
-        for enc in encodings:
-            try:
-                with open(file_path, "r", encoding=enc) as f:
-                    content = f.read()
-                break
-            except Exception:
-                continue
+        """Parses plain text / Markdown / code file with multi-encoding fallback.
 
-        if not content and os.path.exists(file_path):
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
+        UTF-16 is decoded properly, with or without a BOM. The old
+        reader tried UTF-8 first — and UTF-16LE text "decodes" as
+        UTF-8 without error (every ASCII byte is followed by a NUL),
+        producing NUL-riddled content that then tripped the binary
+        check and got the file called corrupted. It isn't corrupted;
+        it's UTF-16.
+        """
+        with open(file_path, "rb") as f:
+            raw = f.read()
+        if not raw:
+            return ""
 
-        # Check binary corruption threshold in text files
-        if "\x00" in content:
-            null_count = content.count("\x00")
-            if len(content) > 0 and (null_count / float(len(content))) > 0.02:
-                raise ValueError(f"Corrupted File: File '{os.path.basename(file_path)}' contains raw binary data / null bytes and cannot be parsed as text.")
+        if self._raw_looks_binary(raw):
+            raise ValueError(f"Corrupted File: File '{os.path.basename(file_path)}' contains raw binary data and cannot be parsed as text.")
+
+        content: Optional[str] = None
+        # BOM-marked encodings first — the BOM is the file saying
+        # exactly what it is.
+        if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+            content = raw.decode("utf-32", errors="replace")
+        elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            content = raw.decode("utf-16", errors="replace")
+        elif raw.startswith(b"\xef\xbb\xbf"):
+            content = raw.decode("utf-8-sig", errors="replace")
+        else:
+            # BOM-less UTF-16: for Latin text every other byte is NUL.
+            # Detect that pattern BEFORE accepting a UTF-8 decode,
+            # because UTF-8 happily "decodes" it into NUL garbage.
+            sample = raw[:4096]
+            if len(sample) >= 4:
+                even_nulls = sample[0::2].count(0)
+                odd_nulls = sample[1::2].count(0)
+                half = max(1, len(sample) // 2)
+                try:
+                    if odd_nulls > half * 0.5 and even_nulls < half * 0.05:
+                        content = raw.decode("utf-16-le")
+                    elif even_nulls > half * 0.5 and odd_nulls < half * 0.05:
+                        content = raw.decode("utf-16-be")
+                except Exception:
+                    content = None
+            if content is None:
+                for enc in ("utf-8", "utf-16", "cp1252", "latin-1"):
+                    try:
+                        content = raw.decode(enc)
+                        break
+                    except Exception:
+                        continue
+            if content is None:
+                content = raw.decode("utf-8", errors="ignore")
+
+        # Binary data wearing a text name: say so honestly instead of
+        # storing raw-decoded garbage as the file's content.
+        if self._looks_like_binary_text(content):
+            raise ValueError(f"Corrupted File: File '{os.path.basename(file_path)}' contains raw binary data / null bytes and cannot be parsed as text.")
 
         return content
 
@@ -580,26 +675,51 @@ class UploadPipeline:
 
         return []
 
+    # Plain admission surfaced in parse results when the OCR engine itself
+    # (pytesseract library or the Tesseract binary it shells out to) is not
+    # on this machine. OCR used to skip silently in that case — the user
+    # just got less text with no idea a whole reading path never ran.
+    OCR_ENGINE_MISSING_NOTE = (
+        "[OCR NOTICE]: The page-scan reader isn't available on this machine yet, "
+        "so scanned pages couldn't be read that way."
+    )
+
     def _ocr_page_images(self, page_tuples: List[Tuple[int, str, Any]]) -> Dict[int, str]:
         """
         Runs pytesseract OCR on page images if pytesseract is available.
         Returns dict mapping page_number -> extracted_ocr_text.
+        Sets self._ocr_engine_missing when the OCR engine itself is absent
+        (library or binary) so callers can surface the plain admission.
         """
         ocr_results = {}
+        self._ocr_engine_missing = False
         try:
             import pytesseract
-            for page_num, img_path, pil_img in page_tuples:
-                try:
-                    img_to_process = pil_img if pil_img is not None else img_path
-                    text = pytesseract.image_to_string(img_to_process)
-                    if text and text.strip():
-                        ocr_results[page_num] = text.strip()
-                except Exception as ocr_err:
-                    logger.warning(f"[Upload Pipeline] OCR failed for page {page_num}: {ocr_err}")
         except ImportError:
+            self._ocr_engine_missing = True
             logger.debug("[Upload Pipeline] pytesseract library not installed; skipping OCR path.")
+            return ocr_results
         except Exception as ex:
             logger.warning(f"[Upload Pipeline] OCR execution error: {ex}")
+            return ocr_results
+
+        # pytesseract is only a wrapper — without the tesseract binary on
+        # PATH every page call fails. Detect that once, up front.
+        if shutil.which("tesseract") is None:
+            self._ocr_engine_missing = True
+            logger.debug("[Upload Pipeline] tesseract binary not found on PATH; skipping OCR path.")
+            return ocr_results
+
+        for page_num, img_path, pil_img in page_tuples:
+            try:
+                img_to_process = pil_img if pil_img is not None else img_path
+                text = pytesseract.image_to_string(img_to_process)
+                if text and text.strip():
+                    ocr_results[page_num] = text.strip()
+            except Exception as ocr_err:
+                if type(ocr_err).__name__ == "TesseractNotFoundError":
+                    self._ocr_engine_missing = True
+                logger.warning(f"[Upload Pipeline] OCR failed for page {page_num}: {ocr_err}")
 
         return ocr_results
 
@@ -609,27 +729,43 @@ class UploadPipeline:
         Returns dict mapping page_number -> extracted_vision_text.
         """
         ocr_results = {}
+
+        # Governor gate (Dec 27 deep audit): this scanned-PDF vision
+        # door used to bypass the resource governor's vision policy —
+        # and the model auto-pull seam — exactly like the describe_image
+        # tool door did. Same rules as every other vision door now:
+        # governor denial means no vision model runs here either.
+        gov = getattr(self, "resource_governor", None)
+        if gov is not None:
+            try:
+                permitted, _reason = gov.is_feature_permitted("vision")
+            except Exception:
+                permitted = True
+            if not permitted:
+                logger.info("[Upload Pipeline] Resource governor forbids vision; skipping PDF page vision transcription.")
+                return {}
+
         try:
             from llm.providers import get_provider
             prov = get_provider("ollama")
             installed = prov.list_models()
 
-            vision_candidates = [
-                "minicpm-v:8b", "minicpm-v",
-                "gemma4:e4b", "gemma4:12b", "gemma4",
-                "qwen2.5vl:7b", "llava:7b", "bakllava", "llava", "qwen2.5vl",
-                "llama3.2-vision", "moondream"
-            ]
-            active_vision = None
-            for cand in vision_candidates:
-                if cand in installed:
-                    active_vision = cand
-                    break
-            if not active_vision:
-                for m in installed:
-                    if any(kw in m.lower() for kw in ("minicpm", "gemma4", "llava", "qwen2.5vl", "bakllava", "vision", "vl", "moondream")):
-                        active_vision = m
-                        break
+            # The ONE strict vision-candidate seam, shared with the
+            # describe_image tool door and the agent's chat path —
+            # never a model whose name merely contains "vl". The
+            # governor predicate makes it size-aware here too (M9):
+            # an over-cap priority model falls through to the next
+            # installed vision model instead of being picked anyway.
+            def _within_cap(model_name: str) -> bool:
+                if gov is None:
+                    return True
+                try:
+                    ok, _r = gov.is_model_allowed(model_name)
+                    return bool(ok)
+                except Exception:
+                    return True
+
+            active_vision = pick_vision_model(installed, is_allowed=_within_cap)
 
             if not active_vision:
                 logger.info("[Upload Pipeline] No local vision model found for PDF page image transcription.")
@@ -646,7 +782,8 @@ class UploadPipeline:
                         "dates, checkboxes, numbers, section titles, and details visible on this page image accurately. "
                         "Provide a clean, comprehensive text transcription of this document page."
                     )
-                    page_text = prov.generate(
+                    page_text = call_vision_generate(
+                        prov,
                         prompt=v_prompt,
                         model=active_vision,
                         image_path=img_path,
@@ -661,6 +798,43 @@ class UploadPipeline:
             logger.warning(f"[Upload Pipeline] Vision page transcription error: {ex}")
 
         return ocr_results
+
+    def _pdf_is_encrypted(self, file_path: str) -> bool:
+        """True when the PDF is password-protected / encrypted.
+
+        Detection layers: pypdf's is_encrypted, PyMuPDF's
+        is_encrypted/needs_pass, and — when neither library is on the
+        machine — the /Encrypt entry every encrypted PDF carries in
+        its trailer. An encrypted PDF used to fall through all the
+        text extractors, yield zero text, and get misdiagnosed as a
+        'scanned' document."""
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(file_path)
+            if reader.is_encrypted:
+                return True
+        except Exception:
+            pass
+        try:
+            import pymupdf
+            doc = pymupdf.open(file_path)
+            try:
+                if getattr(doc, "is_encrypted", False) or getattr(doc, "needs_pass", 0):
+                    return True
+            finally:
+                doc.close()
+        except Exception:
+            pass
+        try:
+            with open(file_path, "rb") as f:
+                data = f.read()
+            if re.search(rb"/Encrypt\s+\d+\s+\d+\s+R", data):
+                return True
+            if b"/Encrypt" in data[-8192:]:
+                return True
+        except Exception:
+            pass
+        return False
 
     def parse_pdf(self, file_path: str, max_pages: int = 50, max_vision_pages: int = 15) -> str:
         """
@@ -694,10 +868,25 @@ class UploadPipeline:
         except Exception as e:
             raise ValueError(f"Corrupted File: Cannot read PDF '{filename}': {e}")
 
+        # Encryption check BEFORE any text extraction: an encrypted
+        # PDF yields no text from every extractor and was misdiagnosed
+        # as a scan. It isn't a scan — it's locked, and it gets called
+        # exactly that.
+        if self._pdf_is_encrypted(file_path):
+            raise ValueError(
+                f"Password-Protected PDF: PDF document '{filename}' is password-protected (encrypted), "
+                f"so I can't open it without the password — I haven't read anything inside it. "
+                f"The file isn't corrupted; it's locked."
+            )
+
         # Tier 1: Fast & rich native text + structural extraction (PyMuPDF primary, pypdf fallback)
         extracted_pages: List[str] = []
         num_pages = 0
         used_native_parser = False
+        # Tracks whether ANY reader actually opened the document. A
+        # file no reader could open is malformed — not a "scan" — and
+        # the final fallback must say so instead of misdiagnosing it.
+        pdf_opened = False
         pdf_metadata: Dict[str, str] = {}
 
         # Try PyMuPDF first - superior layout, tables, form fields, and text block extraction
@@ -705,6 +894,7 @@ class UploadPipeline:
             import pymupdf
             doc = pymupdf.open(file_path)
             num_pages = len(doc)
+            pdf_opened = True
             if num_pages == 0:
                 raise ValueError(f"Corrupted File: PDF document '{filename}' has 0 pages.")
 
@@ -779,6 +969,7 @@ class UploadPipeline:
                 import pypdf
                 reader = pypdf.PdfReader(file_path)
                 num_pages = len(reader.pages)
+                pdf_opened = True
                 if num_pages == 0:
                     raise ValueError(f"Corrupted File: PDF document '{filename}' has 0 pages.")
 
@@ -823,12 +1014,14 @@ class UploadPipeline:
                 if text_parts:
                     extracted_pages = ["\n".join(text_parts[:1000])]
                     num_pages = 1
+                    pdf_opened = True
                 else:
                     raw_strings = re.findall(rb'\(([\w\s.,!?:;\-\'\"]{3,100})\)', data)
                     extracted = [s.decode("ascii", errors="ignore").strip() for s in raw_strings if len(s.strip()) > 3]
                     if extracted:
                         extracted_pages = ["\n".join(extracted[:500])]
                         num_pages = 1
+                        pdf_opened = True
             except Exception:
                 pass
 
@@ -888,6 +1081,13 @@ class UploadPipeline:
 
             return "\n\n".join(pages_output)
 
+        # If OCR was attempted but the OCR engine itself isn't on this
+        # machine, say so in the result — don't let the missing reading
+        # path stay invisible. Whatever text WAS extracted still returns.
+        ocr_note_block = ""
+        if getattr(self, "_ocr_engine_missing", False):
+            ocr_note_block = f"\n\n{self.OCR_ENGINE_MISSING_NOTE}"
+
         # Tier 3b: Vision Model Hand-off if page images were generated
         if rendered_page_tuples:
             status_msg = "Status: Detected image-based PDF → using vision model"
@@ -908,6 +1108,7 @@ class UploadPipeline:
                 f"Page images rendered:\n"
                 f"{img_list_formatted}"
                 f"{partial_text_block}"
+                f"{ocr_note_block}"
             )
 
         # Tier 4: Graceful Degradation if neither OCR nor image renderer is available
@@ -921,18 +1122,44 @@ class UploadPipeline:
                 f"Total Pages: {total_p_count}\n"
                 f"[LOW TEXT DENSITY NOTICE]: This document appears to be scanned or image-heavy.\n"
                 f"Extracted partial text layers across {pages_processed} pages:\n\n" + "\n\n".join(fragments)
+                + ocr_note_block
+            )
+
+        if not pdf_opened:
+            # No reader could open this file at all and nothing could
+            # be extracted or rendered. That is a malformed/unreadable
+            # PDF — NOT a scan. Say the real thing instead of sending
+            # the user hunting for a scanner setting that doesn't
+            # exist.
+            raise ValueError(
+                f"Unreadable PDF: I couldn't read this PDF ('{filename}'). No PDF reader on this "
+                f"machine could open it and no text could be pulled from it — the file may be "
+                f"corrupted or damaged, or written in a variant the readers here don't understand. "
+                f"It isn't a scanned document; it just couldn't be opened."
             )
 
         raise ValueError(
-            f"Image-Based PDF Error: PDF document '{filename}' contains scanned pages/images without an extractable text layer. "
-            f"To process image-based PDFs, install PyMuPDF or pdf2image (for page rendering) or pytesseract (for OCR): "
-            f"pip install pymupdf pytesseract pdf2image"
+            f"Image-Based PDF: PDF document '{filename}' is made of scanned page images with no text layer to pull, "
+            f"and the page readers aren't available on this machine yet — so I couldn't read any of it. "
+            f"The file itself isn't corrupted; it's a scan, and this machine can't read scans yet."
         )
 
     def parse_docx(self, file_path: str) -> str:
         """Parses DOCX Word document using python-docx if available, or native Zip/XML fallback."""
         if not os.path.exists(file_path):
             raise ValueError(f"File '{file_path}' does not exist.")
+
+        # Legacy .doc honesty: a real pre-2007 Word file is an OLE compound
+        # document, not a ZIP. It used to fall through to the ZIP parser and
+        # get mislabeled "Corrupted File: not a valid ZIP" — the file isn't
+        # corrupted, it's just a format with no reader here yet. Say so.
+        sniffed = self._sniff_file_kind(file_path)
+        if sniffed and sniffed[0] == "ole":
+            return (
+                f"Word Document: {os.path.basename(file_path)}\n"
+                f"This file is in the old pre-2007 Word format (.doc). I can't read that format yet, "
+                f"so I haven't read anything inside it — the file itself isn't corrupted, it's just the older format."
+            )
 
         # Method 1: Try python-docx if available
         try:
@@ -949,6 +1176,15 @@ class UploadPipeline:
                     for row in table.rows:
                         row_cells = [cell.text.strip() for cell in row.cells]
                         output.append("| " + " | ".join(row_cells) + " |")
+            # Headers and footers carry real content (titles, page
+            # numbers, disclaimers) and used to be silently dropped.
+            header_texts, footer_texts = self._docx_header_footer_texts_docx(doc)
+            if header_texts:
+                output.append("\n--- Headers ---")
+                output.extend(header_texts)
+            if footer_texts:
+                output.append("\n--- Footers ---")
+                output.extend(footer_texts)
             return "\n".join(output)
         except Exception:
             pass
@@ -970,8 +1206,20 @@ class UploadPipeline:
                         if p_text.strip():
                             paragraphs.append(p_text.strip())
 
-                if paragraphs:
-                    return f"Word Document: {os.path.basename(file_path)} (Parsed via Native XML Engine)\n\n" + "\n\n".join(paragraphs)
+                # Headers/footers live in their own parts
+                # (word/header*.xml, word/footer*.xml) — extract them
+                # too instead of dropping them silently.
+                header_texts, footer_texts = self._docx_header_footer_texts_zip(z)
+
+                if paragraphs or header_texts or footer_texts:
+                    out = f"Word Document: {os.path.basename(file_path)} (Parsed via Native XML Engine)\n"
+                    if paragraphs:
+                        out += "\n" + "\n\n".join(paragraphs)
+                    if header_texts:
+                        out += "\n\n--- Headers ---\n" + "\n".join(header_texts)
+                    if footer_texts:
+                        out += "\n\n--- Footers ---\n" + "\n".join(footer_texts)
+                    return out
 
             raise ValueError(f"Corrupted File: Word document '{os.path.basename(file_path)}' contains no text elements in document XML.")
         except zipfile.BadZipFile:
@@ -983,13 +1231,183 @@ class UploadPipeline:
         except Exception as ex:
             raise ValueError(f"Corrupted File: Error parsing Word document '{os.path.basename(file_path)}': {ex}")
 
-    def parse_archive(self, file_path: str) -> Tuple[str, str, str]:
+    @staticmethod
+    def _docx_header_footer_texts_docx(doc) -> Tuple[List[str], List[str]]:
+        """Header/footer paragraph texts from a python-docx Document,
+        deduped across sections (the same header usually repeats)."""
+        headers: List[str] = []
+        footers: List[str] = []
+        try:
+            for section in doc.sections:
+                for part, acc in ((section.header, headers), (section.footer, footers)):
+                    try:
+                        for p in part.paragraphs:
+                            t = (p.text or "").strip()
+                            if t and t not in acc:
+                                acc.append(t)
+                        for table in getattr(part, "tables", []) or []:
+                            for row in table.rows:
+                                for cell in row.cells:
+                                    t = (cell.text or "").strip()
+                                    if t and t not in acc:
+                                        acc.append(t)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return headers, footers
+
+    @staticmethod
+    def _docx_header_footer_texts_zip(z: zipfile.ZipFile) -> Tuple[List[str], List[str]]:
+        """Header/footer paragraph texts from a DOCX zip's
+        word/header*.xml / word/footer*.xml parts (native path)."""
+        def _part_texts(prefix: str) -> List[str]:
+            texts: List[str] = []
+            names = sorted(
+                n for n in z.namelist()
+                if n.startswith(prefix) and n.endswith(".xml")
+            )
+            for name in names:
+                try:
+                    tree = ET.fromstring(z.read(name))
+                except Exception:
+                    continue
+                for p_elem in tree.iter():
+                    if p_elem.tag.endswith("p"):
+                        p_text = "".join(
+                            t.text for t in p_elem.iter()
+                            if t.tag.endswith("t") and t.text
+                        ).strip()
+                        if p_text and p_text not in texts:
+                            texts.append(p_text)
+            return texts
+
+        return _part_texts("word/header"), _part_texts("word/footer")
+
+    # Extensions whose archive children are read as plain text directly.
+    _ARCHIVE_TEXT_CHILD_EXTS = {".txt", ".md", ".json", ".csv", ".xml", ".html", ".css", ".js", ".ts", ".py", ".sql"}
+    # Extensions whose archive children go through the real per-type parsers.
+    _ARCHIVE_DOC_CHILD_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+                               ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+    _ARCHIVE_CHILD_MAX_BYTES = 10 * 1024 * 1024  # per-entry read cap inside archives
+
+    def _parse_archive_child(self, entry_name: str, raw: bytes) -> Optional[str]:
+        """
+        Reads one archive entry's bytes the way a direct upload would be read.
+        Text entries decode as text; document/image entries are written to a
+        temp file and run through the real per-type parsers — never
+        raw-decoded UTF-8-ignore into garbage "content". Returns display
+        text (truncated), or None when the entry can't be read here.
+        """
+        child_ext = os.path.splitext(entry_name)[1].lower()
+        if child_ext in self._ARCHIVE_TEXT_CHILD_EXTS:
+            text = raw.decode("utf-8", errors="ignore")
+            # A binary file wearing a text extension decodes into
+            # garbage, not content — never hand that to follow-ups.
+            if self._looks_like_binary_text(text):
+                return None
+            return text[:1500] if text.strip() else None
+
+        if child_ext not in self._ARCHIVE_DOC_CHILD_EXTS:
+            # Unknown or media entry: trust the bytes, not the name.
+            sniffed = self._sniff_bytes(raw[:512])
+            if sniffed:
+                kind = sniffed[0]
+                if kind == "pdf":
+                    child_ext = ".pdf"
+                elif kind == "image":
+                    child_ext = ".png"
+                elif kind == "ole":
+                    child_ext = ".doc"
+                else:
+                    return None
+            else:
+                # No signature — if it cleanly decodes as text, it is text.
+                try:
+                    text = raw.decode("utf-8")
+                    if "\x00" not in text and text.strip():
+                        return text[:1500]
+                except Exception:
+                    pass
+                return None
+
+        tmp_dir = tempfile.mkdtemp(prefix="lumin_archive_child_", dir=self.workspace_dir)
+        try:
+            base = self.sanitize_filename(os.path.basename(entry_name) or f"entry{child_ext}")
+            if not os.path.splitext(base)[1]:
+                base += child_ext
+            tmp_path = os.path.join(tmp_dir, base)
+            with open(tmp_path, "wb") as tf:
+                tf.write(raw)
+            try:
+                if child_ext == ".pdf":
+                    text = self.parse_pdf(tmp_path)
+                elif child_ext in (".docx", ".doc"):
+                    text = self.parse_docx(tmp_path)
+                elif child_ext in (".xlsx", ".xls"):
+                    text, _ = self.parse_excel(tmp_path)
+                elif child_ext in (".pptx", ".ppt"):
+                    text, _ = self.parse_pptx(tmp_path)
+                else:  # image formats
+                    text, _ = self.parse_image(tmp_path)
+            except Exception as child_err:
+                logger.debug(f"Archive entry '{entry_name}' could not be parsed: {child_err}")
+                return None
+            return text[:1500] if text and text.strip() else None
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _parse_gzip_single_file(self, file_path: str, filename: str, nested_archive_exts, max_uncompressed: int) -> Tuple[str, str, str]:
+        """
+        Handles a plain single-file .gz (NOT a tarball): decompresses the
+        one inner file and parses it by its real type. A bare .gz used to
+        fall into the tar branch and come back "Corrupted Archive".
+        """
+        import gzip as gzip_module
+        try:
+            with gzip_module.open(file_path, "rb") as gf:
+                raw = gf.read(max_uncompressed + 1)
+        except Exception as gz_err:
+            raise ValueError(f"Corrupted Archive: gzip file '{filename}' could not be decompressed ({gz_err}).")
+
+        if len(raw) > max_uncompressed:
+            return (
+                f"Archive Quarantined: Decompressed size of '{filename}' exceeds safety limits.",
+                f"Quarantined Archive ({filename})",
+                "quarantined"
+            )
+
+        inner_name = filename[:-3] if filename.lower().endswith(".gz") else f"{filename} (decompressed)"
+        inner_ext = os.path.splitext(inner_name)[1].lower()
+        if inner_ext in nested_archive_exts:
+            return (
+                f"Archive Quarantined: Nested archive '{inner_name}' detected inside '{filename}'. Nested archives are prohibited for safety.",
+                f"Quarantined Archive ({filename})",
+                "quarantined"
+            )
+
+        inner_text = self._parse_archive_child(inner_name, raw)
+        if inner_text:
+            entry_block = f"--- Archive Entry: {inner_name} ({len(raw)} bytes) ---\n{inner_text}"
+        else:
+            entry_block = f"--- Archive Entry: {inner_name} ({len(raw)} bytes) ---\n(I couldn't read this file's contents here.)"
+        content = (
+            f"Archive Document: {filename} (gzip)\n"
+            f"Contains: {inner_name} ({len(raw)} bytes)\n\n"
+            f"{entry_block}"
+        )
+        summary = f"Archive ({filename}, gzip, 1 entry)"
+        return content, summary, "parsed"
+
+    def parse_archive(self, file_path: str, force_archive_ext: Optional[str] = None) -> Tuple[str, str, str]:
         """
         Parses archive formats (.zip, .tar, .gz) with memory awareness and nested archive quarantine.
         Returns (parsed_content, summary, status).
+        force_archive_ext lets content sniffing route a misnamed file here as
+        the archive type its bytes actually are (e.g. a ZIP named ".pdf").
         """
         filename = os.path.basename(file_path)
-        ext = os.path.splitext(filename)[1].lower()
+        ext = force_archive_ext or os.path.splitext(filename)[1].lower()
 
         nested_archive_exts = {".zip", ".tar", ".gz", ".tgz", ".rar", ".7z", ".bz2", ".xz"}
         MAX_UNCOMPRESSED = 50 * 1024 * 1024  # 50MB
@@ -998,13 +1416,40 @@ class UploadPipeline:
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(file_path, "r") as z:
-                    bad = z.testzip()
+                    infolist = z.infolist()
+
+                    # Password-protected entries carry the encryption
+                    # flag in their headers. Detect that up front and
+                    # SAY password-protected — the old path let the
+                    # RuntimeError from reading an encrypted entry
+                    # escape as a generic parse failure, and "corrupted"
+                    # was the label users heard for locked archives.
+                    if any(getattr(info, "flag_bits", 0) & 0x1 for info in infolist):
+                        return (
+                            f"Password-Protected Archive: ZIP archive '{filename}' is password-protected — "
+                            f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                            f"The archive isn't corrupted; it's locked.",
+                            f"Password-Protected ZIP Archive ({filename})",
+                            "error"
+                        )
+
+                    try:
+                        bad = z.testzip()
+                    except RuntimeError:
+                        return (
+                            f"Password-Protected Archive: ZIP archive '{filename}' is password-protected — "
+                            f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                            f"The archive isn't corrupted; it's locked.",
+                            f"Password-Protected ZIP Archive ({filename})",
+                            "error"
+                        )
                     if bad:
                         raise ValueError(f"Corrupted Archive: Corrupted file '{bad}' detected inside ZIP.")
 
-                    infolist = z.infolist()
                     total_size = 0
                     parsed_texts = []
+                    unread_texts = []
+                    skipped_texts = []
                     parsed_count = 0
 
                     for info in infolist:
@@ -1015,7 +1460,7 @@ class UploadPipeline:
                                 f"Quarantined Archive ({filename})",
                                 "quarantined"
                             )
-                        
+
                         total_size += info.file_size
                         if info.compress_size > 0:
                             ratio = info.file_size / float(info.compress_size)
@@ -1033,18 +1478,42 @@ class UploadPipeline:
                                 "quarantined"
                             )
 
-                        if not info.is_dir() and child_ext in self.ALLOWED_EXTENSIONS and child_ext not in nested_archive_exts:
-                            try:
-                                with z.open(info) as subf:
-                                    sub_raw = subf.read(30000)
-                                    sub_txt = sub_raw.decode("utf-8", errors="ignore")
-                                    if sub_txt.strip():
-                                        parsed_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n{sub_txt[:1500]}")
-                                        parsed_count += 1
-                            except Exception:
-                                pass
+                        if info.is_dir():
+                            continue
 
-                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts)
+                        # Entries of a type the pipeline doesn't open
+                        # inside archives used to vanish silently. List
+                        # them by name so the user can see what was in
+                        # the archive and what wasn't read.
+                        if child_ext not in self.ALLOWED_EXTENSIONS:
+                            skipped_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I skipped this one — I don't open '{child_ext or 'files with no extension'}' files from inside archives.)")
+                            continue
+
+                        if info.file_size > self._ARCHIVE_CHILD_MAX_BYTES:
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I didn't read this one here — it's too large to open inside an archive.)")
+                            continue
+                        try:
+                            with z.open(info) as subf:
+                                sub_raw = subf.read(self._ARCHIVE_CHILD_MAX_BYTES + 1)
+                            sub_txt = self._parse_archive_child(info.filename, sub_raw)
+                            if sub_txt:
+                                parsed_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n{sub_txt}")
+                                parsed_count += 1
+                            else:
+                                unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I couldn't read this file's contents here.)")
+                        except Exception as entry_err:
+                            err_low = str(entry_err).lower()
+                            if "password" in err_low or "encrypted" in err_low:
+                                return (
+                                    f"Password-Protected Archive: ZIP archive '{filename}' is password-protected — "
+                                    f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                                    f"The archive isn't corrupted; it's locked.",
+                                    f"Password-Protected ZIP Archive ({filename})",
+                                    "error"
+                                )
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I couldn't read this file's contents here.)")
+
+                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts + unread_texts + skipped_texts)
                     summary = f"Archive ({filename}, {len(infolist)} entries)"
                     return content, summary, "parsed"
             except zipfile.BadZipFile:
@@ -1054,20 +1523,30 @@ class UploadPipeline:
                 import rarfile
             except ImportError:
                 return (
-                    f"Could not read RAR archive '{filename}'. The 'rarfile' Python package is not installed. "
-                    f"On Windows, extracting RAR archives requires the 'rarfile' package and the external UnRAR binary (UnRAR.exe in PATH). "
-                    f"Recommended fix: Convert or re-save the archive as a ZIP file (.zip), which is natively supported without external tools.",
+                    f"Could not read RAR archive '{filename}'. The RAR reader isn't part of this copy of LUMIN, "
+                    f"so I can't open RAR archives yet — I haven't read anything inside it.",
                     f"Unsupported RAR Archive ({filename})",
                     "error"
                 )
 
             try:
                 with rarfile.RarFile(file_path, "r") as rf:
+                    # Password-protected RAR (incl. header-encrypted)
+                    # gets called exactly that — never "corrupted".
+                    if getattr(rf, "needs_password", None) and rf.needs_password():
+                        return (
+                            f"Password-Protected Archive: RAR archive '{filename}' is password-protected — "
+                            f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                            f"The archive isn't corrupted; it's locked.",
+                            f"Password-Protected RAR Archive ({filename})",
+                            "error"
+                        )
+
                     bad = rf.testrar()
                     if bad:
                         return (
-                            f"Could not read RAR archive '{filename}'. Corrupted entry '{bad}' detected inside the archive. "
-                            f"Recommended fix: Check archive integrity or convert the files to a ZIP (.zip) archive.",
+                            f"Could not read RAR archive '{filename}'. Corrupted entry '{bad}' detected inside the archive, "
+                            f"so I couldn't read what's inside it.",
                             f"Corrupted RAR Archive ({filename})",
                             "corrupted"
                         )
@@ -1075,6 +1554,8 @@ class UploadPipeline:
                     infolist = rf.infolist()
                     total_size = 0
                     parsed_texts = []
+                    unread_texts = []
+                    skipped_texts = []
                     parsed_count = 0
 
                     for info in infolist:
@@ -1104,23 +1585,47 @@ class UploadPipeline:
                             )
 
                         is_dir = info.isdir() if callable(getattr(info, "isdir", None)) else getattr(info, "is_dir", False)
-                        if not is_dir and child_ext in self.ALLOWED_EXTENSIONS and child_ext not in nested_archive_exts:
-                            try:
-                                with rf.open(info) as subf:
-                                    sub_raw = subf.read(30000)
-                                    sub_txt = sub_raw.decode("utf-8", errors="ignore")
-                                    if sub_txt.strip():
-                                        parsed_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n{sub_txt[:1500]}")
-                                        parsed_count += 1
-                            except Exception:
-                                pass
+                        if is_dir:
+                            continue
+                        if child_ext not in self.ALLOWED_EXTENSIONS:
+                            skipped_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I skipped this one — I don't open '{child_ext or 'files with no extension'}' files from inside archives.)")
+                            continue
+                        if info.file_size > self._ARCHIVE_CHILD_MAX_BYTES:
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I didn't read this one here — it's too large to open inside an archive.)")
+                            continue
+                        try:
+                            with rf.open(info) as subf:
+                                sub_raw = subf.read(self._ARCHIVE_CHILD_MAX_BYTES + 1)
+                            sub_txt = self._parse_archive_child(info.filename, sub_raw)
+                            if sub_txt:
+                                parsed_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n{sub_txt}")
+                                parsed_count += 1
+                            else:
+                                unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I couldn't read this file's contents here.)")
+                        except Exception:
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({info.file_size} bytes) ---\n(I couldn't read this file's contents here.)")
 
-                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts)
+                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts + unread_texts + skipped_texts)
                     summary = f"Archive ({filename}, {len(infolist)} entries)"
                     return content, summary, "parsed"
             except Exception as e:
-                # Check for missing unrar/unrar binary (RarCannotExec or UNRAR tool errors)
+                # Password-protected RAR raises password errors from
+                # open/test — name that failure mode honestly instead
+                # of falling through to the "corrupted" label below.
                 err_str = str(e)
+                err_low = err_str.lower()
+                if (
+                    "password" in err_low or "encrypted" in err_low
+                    or type(e).__name__ in ("RarPasswordRequired", "PasswordRequired", "RarEncryptionError")
+                ):
+                    return (
+                        f"Password-Protected Archive: RAR archive '{filename}' is password-protected — "
+                        f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                        f"The archive isn't corrupted; it's locked.",
+                        f"Password-Protected RAR Archive ({filename})",
+                        "error"
+                    )
+                # Check for missing unrar/unrar binary (RarCannotExec or UNRAR tool errors)
                 unrar_missing = False
                 if getattr(rarfile, "RarCannotExec", None) and isinstance(e, rarfile.RarCannotExec):
                     unrar_missing = True
@@ -1131,16 +1636,14 @@ class UploadPipeline:
 
                 if unrar_missing:
                     return (
-                        f"Could not read RAR archive '{filename}'. The external UnRAR binary is missing or not found in system PATH. "
-                        f"On Windows, RAR extraction requires both the 'rarfile' library and the UnRAR executable (UnRAR.exe). "
-                        f"Recommended fix: Install UnRAR and add it to PATH, or convert the archive to a standard ZIP (.zip) file.",
+                        f"Could not read RAR archive '{filename}'. The tool that opens RAR archives isn't on this machine, "
+                        f"so I can't read what's inside it yet — the archive itself may be perfectly fine.",
                         f"UnRAR Binary Missing ({filename})",
                         "error"
                     )
 
                 return (
-                    f"Could not read RAR archive '{filename}'. The file appears corrupted or uses an unsupported RAR format ({e}). "
-                    f"Recommended fix: Re-download the file or convert it to a standard ZIP (.zip) file.",
+                    f"Could not read RAR archive '{filename}'. The file appears corrupted or uses an unsupported RAR format ({e}).",
                     f"Corrupted RAR Archive ({filename})",
                     "corrupted"
                 )
@@ -1152,6 +1655,8 @@ class UploadPipeline:
                     infolist = sz.list()
                     total_size = 0
                     parsed_texts = []
+                    unread_texts = []
+                    skipped_texts = []
                     parsed_count = 0
 
                     for info in infolist:
@@ -1184,28 +1689,53 @@ class UploadPipeline:
                             )
 
                         is_dir = getattr(info, "is_directory", False) or getattr(info, "is_dir", False)
-                        if not is_dir and child_ext in self.ALLOWED_EXTENSIONS and child_ext not in nested_archive_exts:
-                            try:
-                                sub_dict = sz.read([info.filename])
-                                if sub_dict and info.filename in sub_dict:
-                                    sub_raw = sub_dict[info.filename].read(30000)
-                                    sub_txt = sub_raw.decode("utf-8", errors="ignore")
-                                    if sub_txt.strip():
-                                        parsed_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n{sub_txt[:1500]}")
-                                        parsed_count += 1
-                            except Exception:
-                                pass
+                        if is_dir:
+                            continue
+                        if child_ext not in self.ALLOWED_EXTENSIONS:
+                            skipped_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n(I skipped this one — I don't open '{child_ext or 'files with no extension'}' files from inside archives.)")
+                            continue
+                        if u_size > self._ARCHIVE_CHILD_MAX_BYTES:
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n(I didn't read this one here — it's too large to open inside an archive.)")
+                            continue
+                        try:
+                            sub_dict = sz.read([info.filename])
+                            sub_txt = None
+                            if sub_dict and info.filename in sub_dict:
+                                sub_raw = sub_dict[info.filename].read(self._ARCHIVE_CHILD_MAX_BYTES + 1)
+                                sub_txt = self._parse_archive_child(info.filename, sub_raw)
+                            if sub_txt:
+                                parsed_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n{sub_txt}")
+                                parsed_count += 1
+                            else:
+                                unread_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n(I couldn't read this file's contents here.)")
+                        except Exception:
+                            unread_texts.append(f"--- Archive Entry: {info.filename} ({u_size} bytes) ---\n(I couldn't read this file's contents here.)")
 
-                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts)
+                    content = f"Archive Document: {filename}\nTotal Files: {len(infolist)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts + unread_texts + skipped_texts)
                     summary = f"Archive ({filename}, {len(infolist)} entries)"
                     return content, summary, "parsed"
             except ImportError:
-                raise ValueError(f"Corrupted Archive: 'py7zr' library is not available to parse '{filename}'.")
+                raise ValueError(f"The 7z reader isn't installed in this copy of LUMIN, so '{filename}' can't be opened yet — the file itself isn't corrupted.")
             except Exception as e:
+                # Password-protected 7z (incl. header encryption)
+                # raises password errors — name that failure mode
+                # honestly instead of calling the archive corrupted.
+                err_low = str(e).lower()
+                if (
+                    "password" in err_low or "encrypted" in err_low
+                    or type(e).__name__ in ("PasswordRequired", "RarPasswordRequired")
+                ):
+                    return (
+                        f"Password-Protected Archive: 7z archive '{filename}' is password-protected — "
+                        f"its entries are encrypted, so I couldn't read anything inside it without the password. "
+                        f"The archive isn't corrupted; it's locked.",
+                        f"Password-Protected 7z Archive ({filename})",
+                        "error"
+                    )
                 raise ValueError(f"Corrupted Archive: 7z archive '{filename}' is corrupted or invalid ({e}).")
         else:
+            import tarfile
             try:
-                import tarfile
                 with tarfile.open(file_path, "r:*") as tar:
                     members = tar.getmembers()
                     for m in members:
@@ -1217,15 +1747,94 @@ class UploadPipeline:
                                 "quarantined"
                             )
 
-                    content = f"Archive Document: {filename}\nTotal Entries: {len(members)}"
+                    # Extract children the same way ZIP does — a tar used to
+                    # get its entries listed by name only, contents unread.
+                    parsed_texts = []
+                    unread_texts = []
+                    skipped_texts = []
+                    parsed_count = 0
+                    for m in members:
+                        if not m.isfile():
+                            continue
+                        child_ext = os.path.splitext(m.name)[1].lower()
+                        if child_ext in nested_archive_exts:
+                            continue
+                        if child_ext not in self.ALLOWED_EXTENSIONS:
+                            skipped_texts.append(f"--- Archive Entry: {m.name} ({m.size} bytes) ---\n(I skipped this one — I don't open '{child_ext or 'files with no extension'}' files from inside archives.)")
+                            continue
+                        if m.size > self._ARCHIVE_CHILD_MAX_BYTES:
+                            unread_texts.append(f"--- Archive Entry: {m.name} ({m.size} bytes) ---\n(I didn't read this one here — it's too large to open inside an archive.)")
+                            continue
+                        try:
+                            subf = tar.extractfile(m)
+                            sub_raw = subf.read(self._ARCHIVE_CHILD_MAX_BYTES + 1) if subf else b""
+                            sub_txt = self._parse_archive_child(m.name, sub_raw)
+                            if sub_txt:
+                                parsed_texts.append(f"--- Archive Entry: {m.name} ({m.size} bytes) ---\n{sub_txt}")
+                                parsed_count += 1
+                            else:
+                                unread_texts.append(f"--- Archive Entry: {m.name} ({m.size} bytes) ---\n(I couldn't read this file's contents here.)")
+                        except Exception:
+                            unread_texts.append(f"--- Archive Entry: {m.name} ({m.size} bytes) ---\n(I couldn't read this file's contents here.)")
+
+                    content = f"Archive Document: {filename}\nTotal Entries: {len(members)}\nParsed Text Files: {parsed_count}\n\n" + "\n\n".join(parsed_texts + unread_texts + skipped_texts)
                     summary = f"Archive ({filename}, {len(members)} entries)"
                     return content, summary, "parsed"
+            except ValueError:
+                raise
             except Exception as e:
+                # Not a tar at all — a plain single-file .gz lands here.
+                # Decompress and parse the one inner file instead of
+                # calling it corrupted.
+                sniffed = self._sniff_file_kind(file_path)
+                if sniffed and sniffed[0] == "gzip":
+                    return self._parse_gzip_single_file(file_path, filename, nested_archive_exts, MAX_UNCOMPRESSED)
                 raise ValueError(f"Corrupted Archive: Archive '{filename}' could not be extracted ({e}).")
+
+    @staticmethod
+    def _looks_like_tool_failure(text: str) -> bool:
+        """True when a describe_image result is a tool FAILURE string
+        (access refusal, not-found, execution exception) rather than a
+        description or one of the vision admissions. Such strings used
+        to be stored as the image's 'description' under a '(Visual
+        Content Analyzed)' summary — a failure dressed as a reading."""
+        low = str(text or "").strip().lower()
+        if low.startswith((
+            "error", "security exception", "security guard",
+            "image file not found", "exception during tool execution",
+            "tool '", "access denied", "permission denied",
+        )):
+            return True
+        # Prefix brittleness (Dec 27, 2026 re-audit Low): the check
+        # used to be startswith-only, so a failure whose first words
+        # weren't in the list — "Security Guard: Access denied…"
+        # arriving with a leading label, say — slipped through as a
+        # description. The refusal phrases count anywhere in the
+        # FIRST line; a real description's first line doesn't carry
+        # them.
+        first_line = low.split("\n", 1)[0]
+        return (
+            "security guard" in first_line
+            or "access denied" in first_line
+            or "exception during tool execution" in first_line
+        )
 
     def parse_image(self, file_path: str) -> Tuple[str, str]:
         """Parses image file and generates rich vision analysis context."""
         filename = os.path.basename(file_path)
+
+        # Zero-byte check FIRST (Dec 27 deep audit): an empty image
+        # used to be misdiagnosed as "no vision model available" — a
+        # false claim about the user's machine when the file itself
+        # is simply empty.
+        try:
+            if os.path.getsize(file_path) == 0:
+                return (
+                    vision_empty_file_text(filename) + "\n",
+                    f"Image Asset: {filename} (Empty file — 0 bytes, nothing to analyze)",
+                )
+        except Exception:
+            pass
 
         vis_res = ""
         if self.tool_registry and hasattr(self.tool_registry, "execute_tool"):
@@ -1235,10 +1844,39 @@ class UploadPipeline:
             except Exception:
                 pass
 
+        # Honesty floor (Dec 27, 2026): when no vision-capable model
+        # actually saw the picture, the stored content is the plain
+        # no-vision admission and the summary says so. The old code
+        # stored the pixel-sampler's invented "Visual Overview" and
+        # labeled it "(Visual Content Analyzed)" either way, so the
+        # agent later quoted a fabricated description as extracted fact.
         if not vis_res:
-            vis_res = f"Image file {filename} ready for visual analysis."
+            vis_res = vision_unavailable_text(filename)
+
+        if is_vision_unavailable(vis_res):
+            description = f"{vis_res.strip()}\n"
+            if is_vision_model_failed(vis_res):
+                meta_summary = f"Image Asset: {filename} (Not visually analyzed — the vision model didn't answer)"
+            elif is_vision_unreadable(vis_res):
+                meta_summary = f"Image Asset: {filename} (Not visually analyzed — the vision model couldn't read this file)"
+            else:
+                meta_summary = f"Image Asset: {filename} (Not visually analyzed — no vision model available)"
+            return description, meta_summary
+
+        # A failure string is stored AS a failure — never relabeled
+        # as a description of the picture.
+        if self._looks_like_tool_failure(vis_res):
+            return (
+                f"{vis_res.strip()}\n",
+                f"Image Asset: {filename} (Not visually analyzed — the image description step failed)",
+            )
 
         description = f"{vis_res.strip()}\n"
+        # Animated images are described from their first frame only —
+        # disclose that instead of presenting frame 1 as the whole.
+        anim_note = animated_first_frame_note(file_path)
+        if anim_note and "first frame" not in description:
+            description += anim_note.strip() + "\n"
         meta_summary = f"Image Asset: {filename} (Visual Content Analyzed)"
 
         return description, meta_summary
@@ -1349,6 +1987,25 @@ class UploadPipeline:
 
         return ffmpeg_path, ffprobe_path
 
+    def _attempt_ffmpeg_bootstrap(self) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Last-resort self-provisioning for ffmpeg: runs the portable
+        bootstrap (utils.ffmpeg_bootstrap) directly and caches the result.
+        Failure branches call this instead of telling the user to go
+        download ffmpeg and edit their PATH by hand — setting up the
+        tools is the app's job, not the user's.
+        Returns (ffmpeg_path, ffprobe_path) or (None, None).
+        """
+        try:
+            from utils.ffmpeg_bootstrap import ensure_portable_ffmpeg
+            b_ffmpeg, b_ffprobe = ensure_portable_ffmpeg()
+            if b_ffmpeg and os.path.isfile(b_ffmpeg):
+                self._cached_ffmpeg_paths = (b_ffmpeg, b_ffprobe)
+                return b_ffmpeg, b_ffprobe
+        except Exception as be:
+            logger.debug(f"Portable ffmpeg bootstrap attempt failed: {be}")
+        return None, None
+
     def extract_audio_track(self, video_path: str, timeout_sec: float = 300.0) -> Optional[str]:
         """
         Extracts the audio stream from a video file to a temporary 16kHz mono WAV file
@@ -1403,7 +2060,8 @@ class UploadPipeline:
         Extracts representative keyframes adaptively from video files (.mp4, .webm, .mkv, .avi, etc.)
         using ffmpeg (primary) or OpenCV (fallback), performs visual analysis via the local vision model,
         and constructs a detailed chronological visual summary with duration-aware sampling and resource bounding.
-        When requested or when query_hint contains speech/lyrics intent, also extracts and transcribes the audio track.
+        The audio track is always extracted and transcribed when the file has one — no special
+        request wording is needed. (include_audio / query_hint are accepted for caller compatibility.)
         """
         filename = os.path.basename(file_path)
         ext = os.path.splitext(filename)[1].lower()
@@ -1419,23 +2077,28 @@ class UploadPipeline:
             has_cv2 = False
 
         if not ffmpeg_path and not has_cv2:
-            msg = (
-                f"Video Media: {filename}\n\n"
-                f"Video keyframe analysis requires ffmpeg (recommended) or OpenCV.\n\n"
-                f"Easiest fix on Windows:\n"
-                f"1. Download the essentials build from https://www.gyan.dev/ffmpeg/builds/\n"
-                f"2. Unzip and add the bin folder to your system PATH\n"
-                f"3. Restart the LUMIN agent\n\n"
-                f"Then upload the video again and I will describe it."
-            )
-            summary = f"Video Media ({filename}, {file_size / (1024*1024):.1f} MB - ffmpeg/OpenCV not installed)"
-            return msg, summary
+            # Don't hand the user a chore: try to provision the portable
+            # ffmpeg build ourselves first, and only admit defeat plainly
+            # if that doesn't work either.
+            b_ffmpeg, b_ffprobe = self._attempt_ffmpeg_bootstrap()
+            if b_ffmpeg:
+                ffmpeg_path, ffprobe_path = b_ffmpeg, b_ffprobe or ffprobe_path
+            else:
+                msg = (
+                    f"Video Media: {filename}\n\n"
+                    f"I couldn't get the video tools set up on this machine, so I can't look inside this video yet. "
+                    f"Nothing about the file itself is the problem — it's the tooling on my side."
+                )
+                summary = f"Video Media ({filename}, {file_size / (1024*1024):.1f} MB - video tools unavailable)"
+                return msg, summary
 
         duration_sec = 0.0
         width = None
         height = None
         fps = None
         codec = None
+        # None = unknown (no probe data); True/False once ffprobe has spoken.
+        has_audio_stream: Optional[bool] = None
 
         # 1. Extract Video Stream Metadata
         if ffprobe_path:
@@ -1463,7 +2126,10 @@ class UploadPipeline:
                             duration_sec = float(fmt["duration"])
                         except ValueError:
                             pass
-                    for s in meta_json.get("streams", []):
+                    streams = meta_json.get("streams", [])
+                    if streams:
+                        has_audio_stream = any(s.get("codec_type") == "audio" for s in streams)
+                    for s in streams:
                         if s.get("codec_type") == "video":
                             width = s.get("width")
                             height = s.get("height")
@@ -1558,7 +2224,7 @@ class UploadPipeline:
         if duration_sec > 7200.0:
             degradation_note = (
                 f"\n\n> **Note on Long Video Duration**: This video spans {duration_formatted} (over 2 hours). "
-                f"A representative sample of {len(timestamps)} chronological keyframes was analyzed across the full timeline. "
+                f"A representative sample of {len(timestamps)} chronological keyframes was sampled across the full timeline. "
                 "For fine-grained scene analysis of specific sections, consider uploading a shorter clip or specifying chapter timestamps."
             )
 
@@ -1616,16 +2282,15 @@ class UploadPipeline:
                 except Exception as cve:
                     logger.warning(f"OpenCV frame extraction fallback failed: {cve}")
 
-            # 4. Extract and Transcribe Video Audio Track if requested or speech/lyrics intent detected
-            audio_keywords = (
-                "transcribe", "transcript", "transcription", "lyrics",
-                "what was said", "what are they saying", "what were they saying", "what did they say",
-                "words to this song", "words to the song", "words", "spoken", "speech", "dialogue", "saying",
-                "singing", "audio track", "audio in this video", "voice", "vocal", "vocals", "hear"
-            )
-            should_extract_audio = include_audio or (bool(query_hint) and any(kw in query_hint.lower() for kw in audio_keywords))
+            # 4. Extract and Transcribe the Video Audio Track.
+            # Always transcribe when the file has an audio track — the user
+            # shouldn't have to know the magic words ("transcribe", "lyrics",
+            # "what was said") to get the spoken content of their own video.
+            # The only skip: ffprobe definitively reported no audio stream.
+            should_extract_audio = has_audio_stream is not False
 
             audio_transcript_section = ""
+            audio_transcribed = False
             if should_extract_audio:
                 temp_audio_wav = self.extract_audio_track(file_path)
                 if temp_audio_wav:
@@ -1637,18 +2302,24 @@ class UploadPipeline:
                         else:
                             t_text = audio_full.strip()
                         audio_transcript_section = t_text
+                        # "Audio Transcribed" may only be claimed when
+                        # transcription actually produced text (Dec 27
+                        # deep audit). parse_audio returns its honest
+                        # failure text in the same shape — a failed or
+                        # empty transcription is not a transcription.
+                        audio_transcribed = self._transcription_succeeded(audio_full)
                     finally:
                         if os.path.exists(temp_audio_wav):
                             try:
                                 os.remove(temp_audio_wav)
                             except Exception:
                                 pass
-                else:
-                    audio_transcript_section = "Could not extract an audio track from this video file (no audio stream found or ffmpeg unavailable)."
+                elif has_audio_stream:
+                    audio_transcript_section = "I found an audio track in this video, but I couldn't pull it out to transcribe it."
 
             # 5. Describe Extracted Keyframes with Vision Model
             if not extracted_frames:
-                if should_extract_audio and audio_transcript_section:
+                if audio_transcribed and audio_transcript_section:
                     res_str = f"{width}x{height}" if width and height else "Unknown"
                     output = [
                         f"Video Media Analysis: {filename}",
@@ -1667,13 +2338,8 @@ class UploadPipeline:
                 msg = (
                     f"Video Media: {filename}\n\n"
                     f"Notice: Video stream recognized ({ext.upper()[1:] if ext else 'Video'}), but no keyframes could be extracted.\n"
-                    f"Visual content cannot be described without extracted keyframe images.\n\n"
-                    f"Video keyframe analysis requires ffmpeg (recommended) or OpenCV.\n\n"
-                    f"Easiest fix on Windows:\n"
-                    f"1. Download the essentials build from https://www.gyan.dev/ffmpeg/builds/\n"
-                    f"2. Unzip and add the bin folder to your system PATH\n"
-                    f"3. Restart the LUMIN agent\n\n"
-                    f"Then upload the video again and I will describe it."
+                    f"Visual content cannot be described without extracted keyframe images, and I couldn't pull any "
+                    f"frames out of this file with the tools on this machine — so I haven't seen what's in it."
                 )
                 summary = f"Video Media ({filename}, {file_size / (1024*1024):.1f} MB - No keyframes extracted)"
                 return msg, summary
@@ -1719,14 +2385,28 @@ class UploadPipeline:
                         logger.debug(f"Vision tool failed for frame {frame_num}: {te}")
 
                 if not desc:
-                    desc = f"Keyframe captured at {time_fmt}{pct_str}."
+                    desc = f"Keyframe captured at {time_fmt}{pct_str} — not seen by a vision model."
+
+                # Seen/unseen truth (Dec 27 deep audit): a frame only
+                # counts as analyzed when a vision model actually
+                # produced a description of it. The no-vision admission
+                # and the bare capture placeholder are NOT sightings,
+                # and the labels/summary below must not claim they are.
+                # A tool FAILURE string is not a sighting either
+                # (Dec 27, 2026 re-audit F5): a "Security Guard:
+                # Access denied" frame used to count as seen because
+                # this check skipped _looks_like_tool_failure.
+                seen = bool(desc) and not is_vision_unavailable(desc) \
+                    and not self._looks_like_tool_failure(desc) \
+                    and not desc.startswith("Keyframe captured at")
 
                 frame_descriptions.append({
                     "frame_num": frame_num,
                     "timestamp_str": time_fmt,
                     "timestamp_sec": ts,
                     "pct_str": pct_str,
-                    "description": desc
+                    "description": desc,
+                    "seen": seen
                 })
 
             if timed_out_early and frame_descriptions:
@@ -1734,19 +2414,20 @@ class UploadPipeline:
                 last_ts = frame_descriptions[-1]['timestamp_str']
                 degradation_note += (
                     f"\n\n> **Note on Processing Scope**: Keyframe analysis reached the operational processing budget. "
-                    f"{len(frame_descriptions)} representative keyframes were analyzed spanning {first_ts} to {last_ts}. "
+                    f"{len(frame_descriptions)} representative keyframes were processed spanning {first_ts} to {last_ts}. "
                     "For full inspection of subsequent footage, consider uploading shorter clips or focusing on specific timestamps."
                 )
 
             # 6. Construct comprehensive output
             res_str = f"{width}x{height}" if width and height else "Unknown"
+            seen_count = sum(1 for fd in frame_descriptions if fd.get("seen"))
 
             output = [
                 f"Video Media Analysis: {filename}",
                 f"- **Format**: {ext.upper()[1:] if ext else 'Video'}" + (f" ({codec})" if codec else ""),
                 f"- **Duration**: {duration_formatted} ({duration_sec:.2f} seconds)" if duration_sec > 0 else "- **Duration**: Unknown",
                 f"- **Resolution**: {res_str}" + (f" @ {fps} fps" if fps else ""),
-                f"- **Keyframes Analyzed**: {len(frame_descriptions)} representative frames extracted via {'ffmpeg' if ffmpeg_path else 'OpenCV'}",
+                f"- **Keyframes Analyzed**: {seen_count} of {len(frame_descriptions)} representative frames extracted via {'ffmpeg' if ffmpeg_path else 'OpenCV'} were actually seen by a vision model",
                 "",
                 "### Chronological Keyframe Breakdown:"
             ]
@@ -1756,19 +2437,24 @@ class UploadPipeline:
                 output.append(f"Visual Content: {fd['description']}")
                 output.append("")
 
-            output.append("### Video Content Overview:")
-            output.append(f"This video spans {duration_formatted} and was analyzed across {len(frame_descriptions)} keyframes. "
-                          f"The scenes progress from the opening sequence ({frame_descriptions[0]['timestamp_str']}) "
-                          f"through the concluding frames ({frame_descriptions[-1]['timestamp_str']})."
-                          f"{degradation_note}")
+            # No boilerplate "overview" paragraph: a summary may only say
+            # what the frames/transcript actually contain, and the per-frame
+            # breakdown above already does that. The old canned text
+            # ("scenes progress from the opening sequence…") described
+            # videos it knew nothing about.
+            if degradation_note:
+                output.append(degradation_note.strip())
 
             if audio_transcript_section:
                 output.append("")
-                output.append("### Video Audio Transcription:")
+                # The "Transcription" heading is a success claim too:
+                # a failed transcription gets the plain "Audio" label
+                # with its honest reason underneath.
+                output.append("### Video Audio Transcription:" if audio_transcribed else "### Video Audio:")
                 output.append(audio_transcript_section)
 
             full_content = "\n".join(output)
-            summary = f"Video Media ({filename}, {len(frame_descriptions)} keyframes analyzed, {duration_formatted})"
+            summary = f"Video Media ({filename}, {seen_count} of {len(frame_descriptions)} keyframes seen by a vision model, {duration_formatted})"
             return full_content, summary
 
         finally:
@@ -1777,7 +2463,30 @@ class UploadPipeline:
             except Exception:
                 pass
 
-    def parse_audio(self, file_path: str, max_duration_sec: float = 10800.0, query_hint: Optional[str] = None) -> Tuple[str, str]:
+    # Markers of a FAILED or EMPTY transcription inside parse_audio's
+    # output. The success label ("Audio Transcribed") is earned only
+    # when none of these is what the transcription section holds.
+    _TRANSCRIPT_FAILURE_MARKERS = (
+        "could not transcribe", "couldn't transcribe",
+        "no reliable speech", "whisper stt unavailable",
+        "speech-to-text could not", "transcription timed out",
+        "no reliable speech or lyrics could be transcribed",
+    )
+
+    @classmethod
+    def _transcription_succeeded(cls, audio_full: str) -> bool:
+        """True only when parse_audio output holds real transcribed
+        text — not its honest failure/empty messages."""
+        if not audio_full or "### Audio Transcription:" not in audio_full:
+            return False
+        section = audio_full.split("### Audio Transcription:", 1)[1]
+        section = section.split("### Audio Summary:", 1)[0].strip()
+        if not section:
+            return False
+        low = section.lower()
+        return not any(m in low for m in cls._TRANSCRIPT_FAILURE_MARKERS)
+
+    def parse_audio(self, file_path: str, max_duration_sec: float = 10800.0, query_hint: Optional[str] = None, stt_timeout_sec: Optional[float] = None) -> Tuple[str, str]:
         """
         Parses audio media files (.mp3, .wav, .ogg, .flac, .m4a, .aac, .wma, .aiff, .aif, .opus, .amr, .mp2, .ac3)
         and generates a local speech-to-text transcription using faster-whisper
@@ -1884,17 +2593,21 @@ class UploadPipeline:
                 has_fw = False
 
             if not has_fw and ext != ".wav":
-                msg = (
-                    f"Audio Media: {filename}\n\n"
-                    f"Audio format '{ext.upper()[1:] if ext else 'Audio'}' requires ffmpeg for decoding and normalization to 16kHz PCM.\n\n"
-                    f"Easiest fix on Windows:\n"
-                    f"1. Download the essentials build from https://www.gyan.dev/ffmpeg/builds/\n"
-                    f"2. Unzip and add the bin folder to your system PATH\n"
-                    f"3. Restart the LUMIN agent\n\n"
-                    f"Then upload the audio file again and I will transcribe it."
-                )
-                summary = f"Audio Media ({filename}, {file_size / (1024*1024):.1f} MB - ffmpeg required for {ext})"
-                return msg, summary
+                # ffmpeg is needed to decode this format and Whisper can't
+                # take it raw either. Provision the portable build ourselves
+                # instead of sending the user off to install things by hand.
+                b_ffmpeg, b_ffprobe = self._attempt_ffmpeg_bootstrap()
+                if b_ffmpeg:
+                    ffmpeg_path = b_ffmpeg
+                    ffprobe_path = ffprobe_path or b_ffprobe
+                else:
+                    msg = (
+                        f"Audio Media: {filename}\n\n"
+                        f"I couldn't get the audio tools set up on this machine, so I can't transcribe this "
+                        f"{ext.upper()[1:] if ext else 'audio'} file yet. The file itself is fine — it's the tooling on my side."
+                    )
+                    summary = f"Audio Media ({filename}, {file_size / (1024*1024):.1f} MB - audio tools unavailable)"
+                    return msg, summary
 
         temp_normalized_wav = None
         target_audio_path = file_path
@@ -1961,9 +2674,14 @@ class UploadPipeline:
             else:
                 candidate_models = ("small", "medium") if not is_high_quality_requested else ("medium", "small")
 
-        load_timeout_sec = 180.0
-        # Transcribe timeout ≈ max(30s, 2–3× audio duration), hard cap reasonable (e.g. 10–15 min for long files)
-        if duration_sec > 0:
+        # Transcribe timeout ≈ max(30s, 2–3× audio duration), hard cap reasonable (e.g. 10–15 min for long files).
+        # This budget used to be computed and then never enforced — a
+        # hung Whisper call hung the upload forever. It is now the real
+        # deadline for the transcription attempt (see the executor
+        # below), and a timeout is reported as a timeout.
+        if stt_timeout_sec is not None:
+            transcribe_timeout_sec = float(stt_timeout_sec)
+        elif duration_sec > 0:
             transcribe_timeout_sec = max(30.0, min(900.0, duration_sec * 2.5))
         else:
             transcribe_timeout_sec = 60.0
@@ -2016,15 +2734,14 @@ class UploadPipeline:
                                 "condition_on_previous_text": False,
                                 "no_speech_threshold": 0.6,
                             }
-                            is_english = False
-                            if query_hint and any(kw in query_hint.lower() for kw in ("english", "en", "lyrics", "words to this song", "transcribe")):
-                                if "english" in query_hint.lower() or " en" in query_hint.lower() or query_hint.lower().startswith("en "):
-                                    is_english = True
-                            if any(kw in filename.lower() for kw in ("english", "en_", "_en", "test_audio", "lumin_test")):
-                                is_english = True
-
-                            if is_english or (query_hint and "english" in query_hint.lower()):
-                                transcribe_kwargs["language"] = "en"
+                            # Language is NEVER forced (Dec 27 deep
+                            # audit): a filename containing "en" or a
+                            # hint mentioning English used to pin
+                            # language="en", which garbles any other
+                            # language's speech. Whisper auto-detects
+                            # the language from the audio itself; a
+                            # filename hint may inform a human reader,
+                            # but it must not force the decoder.
 
                             segments, _ = fw_model.transcribe(target_audio_path, **transcribe_kwargs)
                             lines = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
@@ -2052,7 +2769,22 @@ class UploadPipeline:
             # Single STT engine: faster-whisper (the maintained Whisper
             # implementation). openai-whisper was removed: it is effectively
             # unmaintained and duplicated this engine.
-            _try_faster_whisper()
+            # Run it under the real timeout budget: the worker thread
+            # is abandoned (never joined) when the deadline passes, so
+            # a hung model load or decode can't hang the upload.
+            stt_timed_out = False
+            _stt_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                _stt_future = _stt_executor.submit(_try_faster_whisper)
+                _stt_future.result(timeout=transcribe_timeout_sec)
+            except concurrent.futures.TimeoutError:
+                stt_timed_out = True
+                attempted_stt = True
+                last_whisper_error = (
+                    f"transcription timed out after {transcribe_timeout_sec:.0f}s"
+                )
+            finally:
+                _stt_executor.shutdown(wait=False)
 
             # Honest empty / failed transcription handling (no invented lyrics)
             NO_RELIABLE_SPEECH_MSG = (
@@ -2061,8 +2793,17 @@ class UploadPipeline:
                 "Local STT is strongest on clear spoken language; song lyrics are best-effort."
             )
 
+            transcription_failed = not transcript_text
             if not transcript_text:
-                if attempted_stt and not last_whisper_error:
+                if stt_timed_out:
+                    engine_name = "None (transcription timed out)"
+                    transcript_text = (
+                        f"Audio file '{filename}' was uploaded and registered.\n\n"
+                        f"Notice: Transcription timed out after {transcribe_timeout_sec:.0f} seconds, "
+                        f"so I couldn't finish listening to this file — and I haven't guessed at "
+                        f"anything that was said in it."
+                    )
+                elif attempted_stt and not last_whisper_error:
                     engine_name = f"{engine_name or 'Local Whisper STT'} – no reliable speech detected"
                     transcript_text = NO_RELIABLE_SPEECH_MSG
                 else:
@@ -2071,24 +2812,41 @@ class UploadPipeline:
                     transcript_text = (
                         f"Audio file '{filename}' was uploaded and registered.\n\n"
                         f"Notice: Whisper Speech-to-Text could not transcribe this file{diag}.\n\n"
-                        f"To verify or install offline speech transcription:\n"
-                        f"1. Run: `pip install faster-whisper`\n"
-                        f"2. Ensure ffmpeg is available on your system PATH for audio stream decoding.\n\n"
-                        f"Once Whisper is active, LUMIN will automatically transcribe spoken audio accurately."
+                        f"The speech-to-text engine isn't available in this copy of LUMIN right now, so I couldn't "
+                        f"make out what was said — and I haven't guessed at any of it."
                     )
 
             print(f"[STT] Completed speech-to-text transcription for '{filename}' ({engine_name}).")
             flush_stdout()
+
+            # Audio specs are stated ONLY when they were actually read
+            # from the file (ffprobe stream data or the WAV header).
+            # The old fallback printed "Standard" — an invented spec —
+            # and a half-known pair printed as " Hz,  ch".
+            spec_bits = []
+            if sample_rate:
+                spec_bits.append(f"{sample_rate} Hz")
+            if channels:
+                spec_bits.append(f"{channels} ch")
+            specs_line = (
+                f"- **Audio Specs**: {', '.join(spec_bits)}" if spec_bits
+                else "- **Audio Specs**: Not read from this file"
+            )
 
             output = [
                 f"Audio Media Analysis: {filename}",
                 f"- **Format**: {ext.upper()[1:] if ext else 'Audio'}" + (f" ({codec})" if codec else ""),
                 f"- **Duration**: {duration_formatted}" + (f" ({duration_sec:.2f} seconds)" if duration_sec > 0 else ""),
                 f"- **File Size**: {file_size / (1024*1024):.2f} MB" if file_size >= 1024*1024 else f"- **File Size**: {file_size / 1024:.1f} KB",
-                f"- **Audio Specs**: {sample_rate} Hz, {channels} ch" if (sample_rate or channels) else "- **Audio Specs**: Standard",
+                specs_line,
                 f"- **Transcription Engine**: {engine_name}",
                 "",
-                "### Audio Transcription:",
+                # The "Transcription" heading is a success claim
+                # (Dec 27, 2026 re-audit F-N1): a failed or empty
+                # transcription gets a status heading with its honest
+                # reason underneath, never the success label.
+                "### Audio Transcription Status:" if transcription_failed
+                else "### Audio Transcription:",
                 transcript_text,
                 "",
                 "### Audio Summary:",
@@ -2233,32 +2991,51 @@ class UploadPipeline:
                 except Exception as xml_err:
                     logger.warning(f"Native XML Excel extraction failed for {filename}: {xml_err}")
 
-        # Method 3: Try xlrd for legacy .xls
-        elif ext == ".xls":
+        # Method 3: Try xlrd for legacy .xls (including a real .xls that was
+        # renamed to .xlsx — the OLE magic bytes give it away)
+        xlrd_missing = False
+        sniffed = self._sniff_file_kind(file_path)
+        is_legacy_xls = ext == ".xls" or (ext == ".xlsx" and sniffed is not None and sniffed[0] == "ole")
+        if is_legacy_xls:
             try:
                 import xlrd
-                book = xlrd.open_workbook(file_path)
-                for sheetname in book.sheet_names():
-                    sh = book.sheet_by_name(sheetname)
-                    rows_sample = []
-                    for rx in range(min(sh.nrows, max_sample_rows + 1)):
-                        row_vals = [str(sh.cell_value(rx, cx)).strip() for cx in range(sh.ncols)]
-                        while row_vals and row_vals[-1] == "":
-                            row_vals.pop()
-                        rows_sample.append(row_vals)
-                    sheets_data.append({
-                        "name": sheetname,
-                        "total_rows": sh.nrows,
-                        "total_cols": sh.ncols,
-                        "rows": rows_sample
-                    })
-            except Exception:
-                pass
+            except ImportError:
+                xlrd = None
+                xlrd_missing = True
+            if xlrd is not None:
+                try:
+                    book = xlrd.open_workbook(file_path)
+                    for sheetname in book.sheet_names():
+                        sh = book.sheet_by_name(sheetname)
+                        rows_sample = []
+                        for rx in range(min(sh.nrows, max_sample_rows + 1)):
+                            row_vals = [str(sh.cell_value(rx, cx)).strip() for cx in range(sh.ncols)]
+                            while row_vals and row_vals[-1] == "":
+                                row_vals.pop()
+                            rows_sample.append(row_vals)
+                        sheets_data.append({
+                            "name": sheetname,
+                            "total_rows": sh.nrows,
+                            "total_cols": sh.ncols,
+                            "rows": rows_sample
+                        })
+                except Exception:
+                    pass
 
         if not sheets_data:
+            if is_legacy_xls and xlrd_missing:
+                # No conversion homework for the user: the .xls reader is a
+                # LUMIN dependency (it's in requirements.txt) — if it's absent,
+                # that's on this install, not on the person uploading.
+                return (
+                    f"Excel Spreadsheet: {filename}\nNotice: This is an old-format Excel file (.xls), and the reader "
+                    f"for old Excel files isn't installed in this copy of LUMIN yet, so I couldn't open it. "
+                    f"I haven't read anything inside it.",
+                    f"Excel Spreadsheet ({filename})"
+                )
             return (
-                f"Excel Spreadsheet: {filename}\nNotice: Spreadsheet contents could not be extracted. "
-                f"For full Excel analysis, ensure 'openpyxl' is installed or convert file to .csv / standard .xlsx format.",
+                f"Excel Spreadsheet: {filename}\nNotice: Spreadsheet contents could not be extracted from this file, "
+                f"so I haven't read anything inside it.",
                 f"Excel Spreadsheet ({filename})"
             )
 
@@ -2315,6 +3092,18 @@ class UploadPipeline:
         ext = os.path.splitext(filename)[1].lower()
         slides_data = []
         total_slides = 0
+
+        # Legacy .ppt honesty: a real pre-2007 PowerPoint file is an OLE
+        # compound document. python-pptx can never read it (it only reads
+        # .pptx), so don't suggest installing it — give the plain admission.
+        sniffed = self._sniff_file_kind(file_path)
+        if sniffed and sniffed[0] == "ole":
+            return (
+                f"PowerPoint Presentation: {filename}\n"
+                f"This file is in the old pre-2007 PowerPoint format (.ppt). I can't read that format yet, "
+                f"so I haven't read anything inside it — the file itself isn't corrupted, it's just the older format.",
+                f"PowerPoint Presentation ({filename}, legacy .ppt format)"
+            )
 
         # Method 1: Try python-pptx if installed
         if ext == ".pptx":
@@ -2429,8 +3218,8 @@ class UploadPipeline:
 
         if not slides_data:
             return (
-                f"PowerPoint Presentation: {filename}\nNotice: Presentation slides could not be extracted. "
-                f"For full PowerPoint analysis, ensure 'python-pptx' is installed or convert to standard .pptx format.",
+                f"PowerPoint Presentation: {filename}\nNotice: Presentation slides could not be extracted from this file, "
+                f"so I haven't read anything inside it.",
                 f"PowerPoint Presentation ({filename})"
             )
 
@@ -2476,7 +3265,190 @@ class UploadPipeline:
             return self.parse_txt(file_path)
         
         size = os.path.getsize(file_path)
-        return f"File: {os.path.basename(file_path)} ({ext.upper()[1:] if ext else 'Data'}, {size} bytes)\n(Binary/Structured file registered in upload pipeline)."
+        # Honesty floor (Dec 27, 2026): a file type with no real parser
+        # gets a plain admission, never a placeholder that downstream
+        # code (or the model) can mistake for read content. This is the
+        # generic rule for every type the pipeline cannot actually read.
+        return (
+            f"File: {os.path.basename(file_path)} ({ext.upper()[1:] if ext else 'Data'}, {size} bytes)\n"
+            f"I can't read this kind of file yet — it's saved with your uploads, "
+            f"but I haven't read anything inside it, so I can't tell you what's in it."
+        )
+
+    # ── Content Sniffing (magic bytes) ─────────────────────────────────────
+    # The extension is only a claim; the bytes are the truth. process_file
+    # sniffs every upload and, when the content disagrees with the name,
+    # routes by CONTENT and says so plainly in the result.
+
+    _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+    # ISO-BMFF (ftyp) brand families. The bare presence of "ftyp" only
+    # says "MP4-family container" — the BRANDS say what kind of media
+    # it actually is. Routing every ftyp file to the video parser is
+    # how .m4a/.m4b audiobooks and HEIC/AVIF photos got misread as
+    # videos (Critical 12).
+    _FTYP_AUDIO_BRANDS = {b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "}
+    _FTYP_IMAGE_BRANDS = {b"heic", b"heix", b"hevc", b"mif1", b"msf1", b"avif", b"avis"}
+    _FTYP_VIDEO_BRANDS = {
+        b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6",
+        b"mp41", b"mp42", b"mp4v", b"avc1", b"M4V ", b"qt  ", b"dash",
+        b"F4V ", b"F4P ", b"3gp4", b"3gp5", b"3gp6", b"3g2a", b"mjp2",
+    }
+
+    @staticmethod
+    def _ftyp_family(brand: bytes) -> Optional[str]:
+        if brand in UploadPipeline._FTYP_AUDIO_BRANDS:
+            return "audio"
+        if brand in UploadPipeline._FTYP_IMAGE_BRANDS:
+            return "image"
+        if brand in UploadPipeline._FTYP_VIDEO_BRANDS:
+            return "video"
+        return None
+
+    @staticmethod
+    def _sniff_ftyp(head: bytes) -> Tuple[str, str]:
+        """Routes an ISO-BMFF file by its FULL ftyp box: the major
+        brand first, then the compatible-brands list. Audio brands
+        (M4A /M4B ) → audio; HEIC/HEIF and AVIF brands → image;
+        MP4/MOV brands → video. An unknown brand set keeps the
+        historical video default."""
+        brands = []
+        if len(head) >= 12:
+            brands.append(head[8:12])
+        # Compatible brands follow the major brand + minor version,
+        # bounded by the declared box size when it is sane.
+        box_size = struct.unpack(">I", head[0:4])[0] if len(head) >= 4 else 0
+        end = box_size if 16 <= box_size <= len(head) else min(len(head), 64)
+        for off in range(16, max(16, end) - 3, 4):
+            brands.append(head[off:off + 4])
+
+        def _result(family: str, brand: bytes) -> Tuple[str, str]:
+            if family == "audio":
+                return "audio", "M4A/M4B audio file"
+            if family == "image":
+                if brand in (b"avif", b"avis"):
+                    return "image", "AVIF image"
+                return "image", "HEIC/HEIF image"
+            return "video", "MP4 video"
+
+        if brands:
+            major_family = UploadPipeline._ftyp_family(brands[0])
+            if major_family:
+                return _result(major_family, brands[0])
+            compat_families = {
+                UploadPipeline._ftyp_family(b) for b in brands[1:]
+            } - {None}
+            if len(compat_families) == 1:
+                family = compat_families.pop()
+                brand = next(
+                    b for b in brands[1:]
+                    if UploadPipeline._ftyp_family(b) == family
+                )
+                return _result(family, brand)
+        return "video", "MP4 video"
+
+    @staticmethod
+    def _sniff_bytes(head: bytes) -> Optional[Tuple[str, str]]:
+        """Identifies a file kind from its leading bytes.
+
+        Returns (kind, plain_label) or None when nothing is recognized.
+        kind is one of: image, pdf, zip, gzip, video, audio, ole, 7z, rar.
+        """
+        if not head:
+            return None
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image", "PNG image"
+        if head.startswith(b"\xff\xd8\xff"):
+            return "image", "JPEG image"
+        if head[:6] in (b"GIF87a", b"GIF89a"):
+            return "image", "GIF image"
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return "image", "WebP image"
+        if head.startswith(b"BM"):
+            return "image", "BMP image"
+        if head[:4] in (b"II*\x00", b"MM\x00*"):
+            return "image", "TIFF image"
+        if head.startswith(b"%PDF"):
+            return "pdf", "PDF document"
+        if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+            return "zip", "ZIP file"
+        if head[:2] == b"\x1f\x8b":
+            return "gzip", "gzip file"
+        if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+            return "7z", "7-Zip archive"
+        if head.startswith(b"Rar!\x1a\x07"):
+            return "rar", "RAR archive"
+        if len(head) >= 8 and head[4:8] == b"ftyp":
+            return UploadPipeline._sniff_ftyp(head)
+        if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+            return "audio", "WAV audio file"
+        if head.startswith(b"ID3") or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+            return "audio", "MP3 audio file"
+        if head.startswith(b"fLaC"):
+            return "audio", "FLAC audio file"
+        if head.startswith(b"OggS"):
+            return "audio", "OGG audio file"
+        if head.startswith(UploadPipeline._OLE_MAGIC):
+            return "ole", "old pre-2007 Office document"
+        return None
+
+    def _sniff_file_kind(self, file_path: str) -> Optional[Tuple[str, str]]:
+        """Sniffs the on-disk file at file_path; see _sniff_bytes."""
+        try:
+            with open(file_path, "rb") as f:
+                head = f.read(512)
+        except Exception:
+            return None
+        return self._sniff_bytes(head)
+
+    @staticmethod
+    def _ooxml_kind_for_zip(file_path: str) -> Optional[Tuple[str, str, str]]:
+        """If a ZIP container is really an OOXML Office document, returns
+        (route_kind, plain_label, kind_phrase) for it; otherwise None.
+        A .docx renamed to .doc (or .pdf, or anything else) is still a
+        Word document — its parts give it away."""
+        try:
+            with zipfile.ZipFile(file_path) as z:
+                names = set(z.namelist())
+        except Exception:
+            return None
+        if "word/document.xml" in names:
+            return "docx", "Word document (.docx)", "a Word document"
+        if "xl/workbook.xml" in names:
+            return "excel", "Excel spreadsheet (.xlsx)", "a spreadsheet"
+        if "ppt/presentation.xml" in names:
+            return "pptx", "PowerPoint presentation (.pptx)", "a presentation"
+        return None
+
+    @staticmethod
+    def _extension_kind(ext: str) -> Optional[str]:
+        """The content kind an extension CLAIMS to be (for mismatch checks).
+
+        OOXML formats (.docx/.xlsx/.pptx) are ZIP containers, so they map
+        to "zip"; legacy Office formats map to "ole". Returns None for
+        extensions with no sniffable claim (plain text, .tar, .rar, ...).
+        """
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".heic", ".heif", ".avif"):
+            return "image"
+        if ext in (".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv"):
+            return "video"
+        if ext in UploadPipeline.AUDIO_EXTENSIONS:
+            return "audio"
+        if ext == ".pdf":
+            return "pdf"
+        if ext in (".docx", ".xlsx", ".pptx"):
+            return "zip"
+        if ext in (".doc", ".xls", ".ppt"):
+            return "ole"
+        if ext == ".zip":
+            return "zip"
+        if ext == ".gz":
+            return "gzip"
+        if ext == ".7z":
+            return "7z"
+        if ext == ".rar":
+            return "rar"
+        return None
 
     # ── Master Upload Pipeline Operations ───────────────────────────────────
 
@@ -2537,7 +3509,7 @@ class UploadPipeline:
 
         # Auto-detect file type
         if not file_type or file_type in ("file", "unknown", "data", "binary", "application/octet-stream"):
-            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".heic", ".heif", ".avif", ".svg"):
                 file_type = "image"
             elif ext in (".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv"):
                 file_type = "video"
@@ -2551,12 +3523,36 @@ class UploadPipeline:
                 file_type = "excel"
             elif ext in (".pptx", ".ppt"):
                 file_type = "presentation"
-            elif ext in (".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css", ".sql"):
+            elif ext in (".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css", ".sql", ".log", ".yaml", ".yml"):
                 file_type = "text"
             else:
                 file_type = "file"
         elif ext in self.AUDIO_EXTENSIONS:
             file_type = "audio"
+
+        # 0. A directory is never a readable upload (deep audit,
+        # Dec 27, 2026): the pipeline once registered its own
+        # pdf_renders cache folder as an "upload", and the agent's
+        # summarize path then treated it as a document. Refuse
+        # folders plainly, and never register them.
+        if os.path.isdir(resolved_path):
+            dir_err = f"'{file_name}' is a folder, not a file — I can't read a folder as a document."
+            return UploadMetadata(
+                upload_id=upload_id,
+                original_name=file_name,
+                safe_name=safe_name,
+                file_path=resolved_path,
+                file_size=file_size,
+                mime_type=mime_type or "application/octet-stream",
+                file_type=file_type,
+                upload_time=datetime.datetime.now().isoformat(),
+                file_hash=file_hash,
+                permission_valid=False,
+                status="error",
+                error=dir_err,
+                parsed_content=f"Upload Error (ERROR): {dir_err}",
+                parsed_summary=f"File Error: {dir_err}"
+            )
 
         # 1. Validation Phase
         is_valid, perm_err = self.validate_permissions(resolved_path, file_name, file_size)
@@ -2589,14 +3585,95 @@ class UploadPipeline:
         error_msg = None
         PARSED_CONTENT_MAX_CHARS = 25000
 
+        # Content sniffing: if the magic bytes disagree with the extension,
+        # route by CONTENT and say so plainly in the result. The extension
+        # is only a claim — a PNG named ".pdf" is a picture, not a document.
+        route_kind: Optional[str] = None
+        mismatch_note = ""
+        sniffed = self._sniff_file_kind(resolved_path) if os.path.exists(resolved_path) else None
+        if sniffed:
+            sniffed_kind, sniffed_label = sniffed
+            claimed_kind = self._extension_kind(ext)
+            if claimed_kind and sniffed_kind != claimed_kind:
+                route_kind = sniffed_kind
+                display_label = sniffed_label
+                kind_phrase = {
+                    "image": "an image",
+                    "pdf": "a PDF document",
+                    "zip": "an archive",
+                    "gzip": "an archive",
+                    "7z": "an archive",
+                    "rar": "an archive",
+                    "video": "a video file",
+                    "audio": "an audio file",
+                    "ole": "an old Office document",
+                }.get(sniffed_kind, "a different kind of file")
+                if sniffed_kind == "zip":
+                    # The container might be an Office document in disguise
+                    # (e.g. a real .docx renamed to .doc) — read it as the
+                    # document it is, not as an archive of XML parts.
+                    ooxml = self._ooxml_kind_for_zip(resolved_path)
+                    if ooxml:
+                        route_kind, display_label, kind_phrase = ooxml
+                mismatch_note = (
+                    f"[File Type Note]: This is actually a {display_label}, "
+                    f"even though it's named '{ext}' — I read it as {kind_phrase}."
+                )
+
         try:
-            if file_type == "image":
+            # A verified content/extension mismatch routes FIRST, purely by
+            # the sniffed kind — the extension-derived file_type must not
+            # outrank the actual bytes.
+            if route_kind == "image":
+                parsed_text, parsed_summary = self.parse_image(resolved_path)
+            elif route_kind == "video":
+                parsed_text, parsed_summary = self.parse_video(resolved_path, query_hint=query_context)
+            elif route_kind == "audio":
+                parsed_text, parsed_summary = self.parse_audio(resolved_path)
+            elif route_kind in ("zip", "gzip"):
+                parsed_text, parsed_summary, status = self.parse_archive(
+                    resolved_path, force_archive_ext=".zip" if route_kind == "zip" else ".gz")
+            elif route_kind == "7z":
+                parsed_text, parsed_summary, status = self.parse_archive(
+                    resolved_path, force_archive_ext=".7z")
+            elif route_kind == "rar":
+                parsed_text, parsed_summary, status = self.parse_archive(
+                    resolved_path, force_archive_ext=".rar")
+            elif route_kind == "pdf":
+                parsed_text = self.parse_pdf(resolved_path)
+                parsed_summary = f"PDF Document ({file_size / (1024*1024):.1f} MB)"
+            elif route_kind == "docx":
+                parsed_text = self.parse_docx(resolved_path)
+                parsed_summary = f"Word Document ({file_size / 1024:.1f} KB)"
+            elif route_kind == "excel":
+                parsed_text, parsed_summary = self.parse_excel(resolved_path)
+            elif route_kind == "pptx":
+                parsed_text, parsed_summary = self.parse_pptx(resolved_path)
+            elif route_kind == "ole":
+                # Content is a legacy OLE Office file wearing an OOXML name:
+                # hand it to the family parser the NAME claims, which gives
+                # the plain legacy-format admission (or, for spreadsheets,
+                # the legacy reader) instead of a "corrupted" mislabel.
+                if ext == ".pptx":
+                    parsed_text, parsed_summary = self.parse_pptx(resolved_path)
+                elif ext == ".xlsx":
+                    parsed_text, parsed_summary = self.parse_excel(resolved_path)
+                else:
+                    parsed_text = self.parse_docx(resolved_path)
+                    parsed_summary = f"Word Document ({file_size / 1024:.1f} KB)"
+            elif ext == ".svg":
+                # SVG is XML text wearing an image name: read it as the
+                # text it is (honest) rather than handing markup bytes
+                # to a vision model that takes raster images.
+                parsed_text = self.parse_txt(resolved_path)
+                parsed_summary = f"SVG Image ({len(parsed_text)} chars of XML text, {file_size / 1024:.1f} KB)"
+            elif file_type == "image":
                 parsed_text, parsed_summary = self.parse_image(resolved_path)
             elif ext in (".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".wmv") or file_type == "video":
                 parsed_text, parsed_summary = self.parse_video(resolved_path, query_hint=query_context)
             elif ext in self.AUDIO_EXTENSIONS or file_type == "audio":
                 parsed_text, parsed_summary = self.parse_audio(resolved_path)
-            elif ext in (".zip", ".tar", ".gz", ".rar", ".7z"):
+            elif ext in (".zip", ".tar", ".gz", ".tgz", ".rar", ".7z"):
                 parsed_text, parsed_summary, status = self.parse_archive(resolved_path)
             elif ext == ".pdf" or file_type == "pdf":
                 parsed_text = self.parse_pdf(resolved_path)
@@ -2608,12 +3685,15 @@ class UploadPipeline:
                 parsed_text, parsed_summary = self.parse_excel(resolved_path)
             elif ext in (".pptx", ".ppt") or file_type in ("pptx", "presentation"):
                 parsed_text, parsed_summary = self.parse_pptx(resolved_path)
-            elif file_type == "text" or ext in (".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css", ".sql", ".sh"):
+            elif file_type == "text" or ext in (".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css", ".sql", ".sh", ".log", ".yaml", ".yml"):
                 parsed_text = self.parse_txt(resolved_path)
                 parsed_summary = f"Text File ({len(parsed_text)} chars, {file_size / 1024:.1f} KB)"
             else:
                 parsed_text = self.parse_generic_file(resolved_path, mime_type or "")
                 parsed_summary = f"File ({ext.upper()[1:] if ext else 'Data'}, {file_size / 1024:.1f} KB)"
+
+            if mismatch_note and parsed_text:
+                parsed_text = mismatch_note + "\n\n" + parsed_text
 
             # Memory & Size-Aware Chunking / Progressive Summarization
             is_media = file_type in ("audio", "video") or ext in self.MEDIA_EXTENSIONS or ext in self.AUDIO_EXTENSIONS
@@ -2764,6 +3844,34 @@ class UploadPipeline:
         file_chunks = [c for c in self.session_chunks if c.get("file_path") == file_path or c.get("file_name") == os.path.basename(file_path)]
         if not file_chunks:
             if os.path.exists(file_path) and os.path.isfile(file_path):
+                # Binary guard (Dec 27, 2026 re-audit F8): the raw
+                # fallback used to read ANY file as text with
+                # errors="replace", so a binary file (image, audio,
+                # executable, archive…) became replacement-character
+                # garbage indexed as if it were document text. Sniff
+                # first: a binary kind — or NUL bytes in the head —
+                # means there is no readable text here; say so
+                # honestly instead of indexing noise.
+                sniffed = None
+                try:
+                    sniffed = self._sniff_file_kind(file_path)
+                except Exception:
+                    sniffed = None
+                is_binary = bool(sniffed and sniffed[0] not in ("text",))
+                if not is_binary:
+                    try:
+                        with open(file_path, "rb") as bf:
+                            is_binary = b"\x00" in bf.read(8192)
+                    except Exception:
+                        is_binary = False
+                if is_binary:
+                    return (
+                        f"'{os.path.basename(file_path)}' is a binary "
+                        f"file, not readable text, so there are no text "
+                        f"excerpts to pull from it. Upload it through "
+                        f"the normal file flow so it gets parsed "
+                        f"properly first."
+                    )
                 try:
                     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                         raw_cnt = f.read()

@@ -6,12 +6,79 @@ Guarantees production-quality, non-repetitive long-form prose across all topics.
 Completely eliminates paragraph templates, fixed slot formulas, and structural repetition.
 """
 
+import json
+import os
 import re
+import urllib.request
 from typing import Dict, Any, List, Optional, Set, Tuple
 from tools.registry import _tool_result_to_display
 from core.diagnostics import get_logger
 
 logger = get_logger("writing")
+
+# Router preference order for the writing lane, used only when the user
+# has NOT locked a model (no force_model in config, no model on the
+# intent): the first of these that is actually installed wins. Mirrors
+# core/prompts.py MODEL_PREFERENCES["writing"].
+WRITING_MODEL_PREFERENCES = (
+    "dolphin3", "llama3.1:8b", "gemma3:4b", "phi4-mini",
+    "llama3.2:3b", "mistral:7b",
+)
+
+# Disclosure lines (Dec 27, 2026 deep audit C1/C9): a fallback or a
+# skipped research pass must be visible in the delivered text itself,
+# not just in a log. Each is a single line joined to the first
+# paragraph with one newline so paragraph structure is unchanged.
+OFFLINE_RESEARCH_NOTE = (
+    "*(Offline Mode is on, so web research was skipped — this was "
+    "written from the prompt and local context only.)*"
+)
+LOCAL_SYNTHESIS_NOTE = (
+    "*(Heads-up: no language model was available, so this text was "
+    "assembled by Lumin's built-in local writing templates — it is "
+    "not model-written prose.)*"
+)
+BACKFILL_NOTE = (
+    "*(Heads-up: the selected model produced only part of this text; "
+    "the remaining sections were filled in by Lumin's built-in local "
+    "writing templates.)*"
+)
+
+
+def _default_config_path() -> str:
+    """agent_config.json at the repo root (this file lives in core/)."""
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "agent_config.json",
+    )
+
+
+def read_agent_config(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Re-read agent_config.json from disk ({} when unreadable).
+
+    The agent re-reads keys like offline_mode / force_model from the
+    file at call time so UI toggles apply without a restart; the
+    writing path does the same instead of trusting a stale snapshot.
+    """
+    candidates = []
+    if config_path:
+        candidates.append(config_path)
+    candidates.append(_default_config_path())
+    candidates.append(os.path.join(os.getcwd(), "agent_config.json"))
+    seen = set()
+    for path in candidates:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            continue
+    return {}
 
 MAX_WORD_LIMIT = 15000  # Safe cap limit for a single generation run
 WORDS_PER_PARAGRAPH = 150
@@ -78,10 +145,161 @@ class SemanticTopicValidator:
 class WritingGenerator:
     """Handles classification of document length/topic intent and dynamic content generation."""
 
-    def __init__(self, ollama_client=None, tool_registry=None, web_automation=None):
+    def __init__(self, ollama_client=None, tool_registry=None, web_automation=None,
+                 config: Optional[Dict[str, Any]] = None, model: Optional[str] = None,
+                 model_resolver=None, config_path: Optional[str] = None):
         self.ollama_client = ollama_client
         self.tool_registry = tool_registry
         self.web_automation = web_automation
+        # Model resolution inputs (Dec 27, 2026 deep audit C1): the
+        # writing path must write with the model the user actually
+        # selected/locked — never the provider's built-in default just
+        # because no model argument was passed. Resolution order lives
+        # in resolve_model().
+        self.config = config or {}
+        self.selected_model = model
+        self.model_resolver = model_resolver
+        self.config_path = config_path
+        self._last_generation_error: Optional[str] = None
+        self._last_backfill_used = False
+
+    # -- configuration / model resolution --------------------------------
+
+    def _read_config(self) -> Dict[str, Any]:
+        """Fresh agent_config.json contents (re-read at call time)."""
+        return read_agent_config(self.config_path)
+
+    def offline_mode_enabled(self) -> bool:
+        """True when Offline Mode is on — checked at call time from the
+        constructor config AND a fresh re-read of agent_config.json,
+        the way the agent itself resolves it."""
+        if isinstance(self.config, dict) and self.config.get("offline_mode"):
+            return True
+        if getattr(self, "offline_mode", False):
+            return True
+        return bool(self._read_config().get("offline_mode", False))
+
+    @staticmethod
+    def _clean_model_candidate(value: Any) -> Optional[str]:
+        """A usable local model name, or None. Cloud Brain locks
+        (``cloud_brain:<provider>``) are not Ollama models and must
+        never be handed to the local writing path."""
+        if not isinstance(value, str):
+            return None
+        v = value.strip()
+        if not v or v.lower().startswith("cloud_brain"):
+            return None
+        return v
+
+    def resolve_model(self, intent: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Resolve the model the writing path must use.
+
+        Order: the intent's resolved/locked model → an explicit
+        resolver callable → the constructor-selected model → the
+        agent object the client may belong to → ``force_model`` from
+        the constructor config → ``force_model`` re-read from
+        agent_config.json at call time → the router's writing-lane
+        preference among the models Ollama actually has installed.
+        Returns None only when nothing resolves, in which case the
+        provider default applies and the caller records that fact.
+        """
+        intent = intent or {}
+        for key in ("model", "resolved_model", "force_model", "locked_model"):
+            cand = self._clean_model_candidate(intent.get(key))
+            if cand:
+                return cand
+        if callable(self.model_resolver):
+            try:
+                cand = self._clean_model_candidate(self.model_resolver())
+                if cand:
+                    return cand
+            except Exception as e:
+                logger.debug(f"Writing model_resolver failed: {e}")
+        cand = self._clean_model_candidate(
+            getattr(self, "selected_model", None) or getattr(self, "model", None)
+        )
+        if cand:
+            return cand
+        agent = getattr(self, "agent", None)
+        if agent is not None:
+            for attr in ("force_model", "active_model", "current_model"):
+                cand = self._clean_model_candidate(getattr(agent, attr, None))
+                if cand:
+                    return cand
+        if isinstance(self.config, dict):
+            cand = self._clean_model_candidate(self.config.get("force_model"))
+            if cand:
+                return cand
+        cand = self._clean_model_candidate(self._read_config().get("force_model"))
+        if cand:
+            return cand
+        client = self.ollama_client
+        if client is not None:
+            for attr in ("active_model", "current_model"):
+                cand = self._clean_model_candidate(getattr(client, attr, None))
+                if cand:
+                    return cand
+            # Router's pick for writing: first preference that is
+            # actually installed.
+            installed: List[str] = []
+            list_fn = getattr(client, "list_models", None)
+            if callable(list_fn):
+                try:
+                    installed = [str(m) for m in (list_fn() or [])]
+                except Exception:
+                    installed = []
+            available = intent.get("available_models") or installed
+            if available:
+                for pref in WRITING_MODEL_PREFERENCES:
+                    for name in available:
+                        if name == pref or name.startswith(pref + ":") or pref.startswith(name + ":"):
+                            return name
+        return None
+
+    def _call_generate(self, prompt: str, system_instruction: Optional[str],
+                       model: Optional[str]) -> str:
+        """One generate_content call on the resolved model.
+
+        The model is passed explicitly — omitting it is exactly how
+        the provider default (llama3.2:3b) silently took over before.
+        Narrow test doubles that accept no model kwarg are retried
+        without it (their signature is the limitation, not a swap).
+
+        The retry is fenced (Dec 27, 2026 re-audit Low): it used to
+        catch ANY TypeError — including one raised inside a real
+        provider call — and silently re-ran on the provider default
+        (3B), an undisclosed model swap. Now the retry fires only
+        when the TypeError is the signature mismatch itself (an
+        unexpected 'model' keyword), the drop is recorded on
+        self._last_dropped_model and logged loudly, and any other
+        TypeError propagates as the real error it is.
+        """
+        client = self.ollama_client
+        if model:
+            try:
+                return client.generate_content(
+                    prompt=prompt, system_instruction=system_instruction, model=model
+                )
+            except TypeError as e:
+                msg = str(e).lower()
+                if "model" not in msg or (
+                    "unexpected keyword" not in msg
+                    and "got an unexpected" not in msg
+                    and "multiple values" not in msg
+                ):
+                    raise
+                self._last_dropped_model = model
+                logger.warning(
+                    "Writing generate: the client rejected the model "
+                    f"kwarg ({e}); retrying without it — the provider "
+                    f"default will write instead of '{model}'."
+                )
+                return client.generate_content(
+                    prompt=prompt, system_instruction=system_instruction
+                )
+        return client.generate_content(
+            prompt=prompt, system_instruction=system_instruction
+        )
 
     def classify_task_nature(self, topic: str, query: str) -> str:
         """
@@ -123,6 +341,15 @@ class WritingGenerator:
         to gather verified facts, universe lore, character details, and reference materials.
         Supports both factual topics and creative universe/lore references (e.g. Harry Potter, Star Wars, crossovers).
         """
+        # Offline Mode gate (Dec 27, 2026 deep audit C9): ALL web
+        # research — tool registry, web automation, and the direct
+        # DuckDuckGo fallback below — is egress. Offline means no
+        # research at all; the caller discloses the skip in the
+        # delivered text.
+        if self.offline_mode_enabled():
+            logger.info("[RESEARCH PIPELINE] Offline Mode is on — web research skipped.")
+            return ""
+
         low_comb = f"{(topic or '')} {(query or '')}".lower()
 
         # Never trigger web research for local conversation summary / note requests or pure local workspace queries
@@ -197,13 +424,11 @@ class WritingGenerator:
             combined_research = "\n\n".join(research_snippets)
             print(f">>> [RESEARCH PIPELINE]: Reference material gathered ({len(combined_research)} chars). Grounding context attached.")
             return combined_research
-        else:
-            if task_nature == "CREATIVE":
-                fallback_context = f"Reference universe lore for '{topic}': High-fidelity world building rules, character archetypes, canonical setting traits, and thematic motifs."
-            else:
-                fallback_context = f"Verified domain context for '{topic}': Comprehensive factual overview, historical trajectory, key principles, and major developments."
-            print(f">>> [RESEARCH PIPELINE]: Direct search completed. Reference context initialized for '{topic}'.")
-            return fallback_context
+        # No research was actually gathered: return nothing rather
+        # than a fabricated "verified context" paragraph — invented
+        # grounding is worse than no grounding.
+        print(f">>> [RESEARCH PIPELINE]: No reference material found for '{topic}'. Writing without research context.")
+        return ""
 
     def classify_intent(self, query: str) -> Dict[str, Any]:
         """Classifies request into LITERAL (exact copy) vs GENERATIVE with requested paragraph & word count targets."""
@@ -391,25 +616,82 @@ class WritingGenerator:
             else:
                 return "# Session Summary\n\nSummary of recent discussion:\n\n- Local workspace initialization\n- Query processing and intent routing\n- Automated note creation\n"
 
-        # Intelligently gather research / universe lore context for ALL tasks (factual, creative, or mixed)
-        research_context = self.gather_web_research_context(topic, raw_query, task_nature=task_nature)
+        # Research (Dec 27, 2026 deep audit C9): gated on Offline Mode,
+        # re-read at call time. Offline → write from the prompt + local
+        # context only, and disclose the skip in the delivered text.
+        offline = self.offline_mode_enabled()
+        intent["offline_mode"] = offline
+        if offline:
+            research_context = ""
+            intent["research_skipped_offline"] = True
+        else:
+            research_context = self.gather_web_research_context(topic, raw_query, task_nature=task_nature)
+            intent["research_skipped_offline"] = False
         intent["research_context"] = research_context
+
+        # Model resolution (deep audit C1): write with the model the
+        # user selected/locked (or the router's writing pick) — never
+        # silently with the provider default.
+        resolved_model = self.resolve_model(intent)
+        intent["requested_model"] = resolved_model
+        self._last_generation_error = None
+        self._last_backfill_used = False
 
         used_sentences: Set[str] = set()
         raw_output = ""
+        used_local_synthesis = False
 
-        # 1. ALWAYS attempt Ollama LLM generation first if Ollama is online/available
-        if self._is_ollama_available():
+        if self.ollama_client is not None and self._is_ollama_available():
+            # 1. Attempt generation on the resolved model.
+            llm_output = ""
             try:
-                llm_output = self._generate_via_ollama(topic, paragraph_count, target_word_count, used_sentences, research_context=research_context)
+                llm_output = self._generate_via_ollama(
+                    topic, paragraph_count, target_word_count, used_sentences,
+                    research_context=research_context, model=resolved_model,
+                ) or ""
                 if llm_output and len(llm_output.strip().split()) >= min(80, target_word_count // 3):
                     raw_output = llm_output
             except Exception as e:
-                logger.debug(f"LLM writing generation skipped or failed: {e}")
+                self._last_generation_error = str(e)
+                logger.debug(f"LLM writing generation failed: {e}")
 
-        # 2. Local dynamic domain synthesis engine if Ollama is unavailable or returned incomplete output
-        if not raw_output:
+            if not raw_output:
+                # Honest failure (deep audit C1): a configured model
+                # that errors or produces nothing usable must NOT be
+                # covered up with canned template text dressed as the
+                # writing.
+                intent["generation_failed"] = True
+                intent["model_used"] = None
+                model_label = resolved_model or "the default model"
+                detail = f" ({self._last_generation_error})" if self._last_generation_error else ""
+                produced = "produced only a short fragment" if llm_output.strip() else "did not produce any text"
+                return (
+                    f"Writing generation failed: {model_label} {produced}{detail}. "
+                    "No document was generated and no substitute text was written. "
+                    "Check that Ollama is running and the model is installed, then try again."
+                )
+            intent["model_used"] = resolved_model or "provider-default"
+            intent["backfill_used"] = bool(self._last_backfill_used)
+        elif self.ollama_client is not None:
+            # A client is configured but Ollama is unreachable: honest
+            # failure, same rule — no template text dressed as output.
+            intent["generation_failed"] = True
+            intent["model_used"] = None
+            model_label = resolved_model or "the selected model"
+            return (
+                f"Writing generation failed: Ollama is not reachable, so {model_label} "
+                "could not write this. No document was generated and no substitute "
+                "text was written. Start Ollama, then try again."
+            )
+        else:
+            # No model client at all: the built-in local synthesis is
+            # the only writer available. It still runs (it is the
+            # documented no-model path), but it is DISCLOSED in the
+            # delivered text — never dressed up as model writing.
             raw_output = self._generate_local_domain_content(topic, paragraph_count, target_word_count, used_sentences, research_context=research_context)
+            used_local_synthesis = True
+            intent["model_used"] = None
+            intent["generation_source"] = "local_synthesis"
 
         # 3. Post-processing Quality Assurance & Sanitization pass
         sanitized = self._verify_and_sanitize_output(raw_output, topic, paragraph_count, used_sentences)
@@ -422,15 +704,33 @@ class WritingGenerator:
             used_sentences.clear()
             raw_output = self._generate_local_domain_content(topic, paragraph_count, target_word_count, used_sentences, research_context=research_context)
             sanitized = self._verify_and_sanitize_output(raw_output, topic, paragraph_count, used_sentences)
+            if not used_local_synthesis:
+                # Remediation replaced model text with local template
+                # text — that swap is disclosed like any other fallback.
+                used_local_synthesis = True
+                intent["generation_source"] = "local_synthesis_remediation"
             valid2, reason2 = SemanticTopicValidator.validate(sanitized, topic, domain)
             if not valid2:
                 logger.warning(f"[Validation Layer Alert Attempt 2]: {reason2}. Purging spurious terms.")
                 for st in SemanticTopicValidator.SPURIOUS_TECH_TERMS:
                     sanitized = re.sub(re.escape(st), topic, sanitized, flags=re.IGNORECASE)
 
+        # Disclosure notes ride in the delivered text (first line of
+        # the first block, so paragraph counts are unchanged).
+        notes = []
+        if offline:
+            notes.append(OFFLINE_RESEARCH_NOTE)
+        if used_local_synthesis:
+            notes.append(LOCAL_SYNTHESIS_NOTE)
+        elif self._last_backfill_used:
+            notes.append(BACKFILL_NOTE)
+        if notes:
+            intent["disclosure_notes"] = notes
+            sanitized = "\n".join(notes) + "\n" + sanitized
+
         return sanitized
 
-    def _generate_via_ollama(self, topic: str, paragraph_count: int, target_word_count: int, used_sentences: Set[str], research_context: Optional[str] = None) -> str:
+    def _generate_via_ollama(self, topic: str, paragraph_count: int, target_word_count: int, used_sentences: Set[str], research_context: Optional[str] = None, model: Optional[str] = None) -> str:
         """Generates content via Ollama in structured sections with anti-repetition prompts, grounded on research_context if provided."""
         words_per_para = max(80, target_word_count // paragraph_count)
         domain = self._detect_domain(topic)
@@ -494,8 +794,9 @@ class WritingGenerator:
                 prompt += f"7. Continue naturally without repeating previously covered points or structures: {prev_summary}\n"
 
             try:
-                out = self.ollama_client.generate_content(prompt=prompt, system_instruction=system_instruction)
+                out = self._call_generate(prompt, system_instruction, model)
             except Exception as e:
+                self._last_generation_error = str(e)
                 logger.warning(f"Ollama chunk {chunk_idx+1} generation failed: {e}")
                 break
 
@@ -520,10 +821,20 @@ class WritingGenerator:
                         if len(all_paragraphs) >= paragraph_count:
                             break
 
+        if not all_paragraphs:
+            # The model produced nothing usable (error or empty):
+            # no template backfill dressed as the writing — the
+            # caller turns this into an honest failure (deep audit C1).
+            return ""
         if len(all_paragraphs) < paragraph_count:
             remaining_paras = paragraph_count - len(all_paragraphs)
             backfill_text = self._generate_local_domain_content(topic, remaining_paras, remaining_paras * words_per_para, used_sentences)
             if backfill_text:
+                # Template backfill is a fallback, and fallbacks are
+                # disclosed (deep audit C1): generate_content prepends
+                # BACKFILL_NOTE to the delivered text when this flag
+                # is set.
+                self._last_backfill_used = True
                 backfill_paras = [p.strip() for p in backfill_text.split("\n\n") if p.strip()]
                 all_paragraphs.extend(backfill_paras)
 

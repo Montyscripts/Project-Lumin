@@ -393,8 +393,12 @@ TASK_MODELS = {
 # real intellectual conversation. The router's deep branch uses this
 # order, and skips the resident-model shortcut, so a resident 3B can
 # never steal a deep question from an installed 8B.
+# Order aligned with the documented split (Dec 27, 2026 audit M2):
+# deep conversation = llama3.1:8b, the 8B thinking partner, FIRST;
+# dolphin3 stays first for writing/persona turns (TASK_MODELS above)
+# and is the deep fallback when llama3.1:8b is not installed.
 DEEP_CHAT_MODELS = [
-    "dolphin3", "dolphin3:latest", "llama3.1:8b", "llama3.1",
+    "llama3.1:8b", "llama3.1", "dolphin3", "dolphin3:latest",
     "dolphin-llama3:8b", "mistral:7b", "qwen2.5:7b", "phi4-mini",
     "gemma3:4b", "llama3.2:3b",
 ]

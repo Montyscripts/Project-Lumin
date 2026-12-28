@@ -311,6 +311,224 @@ class TestWeatherRouting(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# Dec 27, 2026 live failure: "what is todays weather like in tulsa"
+# --------------------------------------------------------------------------
+def _tulsa_urlopen(request, timeout=10):
+    """Fake Open-Meteo endpoints that geocode Tulsa, Oklahoma."""
+    url = request.full_url if hasattr(request, "full_url") else str(request)
+    if "geocoding-api.open-meteo.com" in url:
+        if "tulsa" not in url.lower():
+            return _FakeResponse({"results": []})
+        return _FakeResponse({"results": [{
+            "name": "Tulsa", "admin1": "Oklahoma",
+            "country": "United States",
+            "latitude": 36.15, "longitude": -95.99,
+        }]})
+    if "api.open-meteo.com" in url:
+        return _FakeResponse({"current": {
+            "temperature_2m": 61.5, "apparent_temperature": 57.3,
+            "relative_humidity_2m": 55, "wind_speed_10m": 11.0,
+            "weather_code": 2,
+        }})
+    raise AssertionError(f"unexpected URL in test: {url}")
+
+
+class TestWeatherRoutingDec27Tulsa(unittest.TestCase):
+    """The owner asked "what is todays weather like in tulsa" on the
+    v1.2.0 build and got "Which place do you mean?" — about a city he
+    had just named. Detection actually fired, but extraction missed:
+    "like" sits between "weather" and "in", breaking the
+    "weather in/for/at" pattern, and the capitalized-name fallback
+    cannot see an all-lowercase city. The bare form "weather in
+    tulsa" failed the other way — extraction worked, but detection
+    required question framing, so the turn fell to web_search."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _assert_no_web_search(self):
+        return patch.object(
+            self.agent.tool_registry, "execute_tool",
+            side_effect=AssertionError("web_search must not be called for weather"))
+
+    def _assert_tulsa_weather(self, query):
+        with patch("urllib.request.urlopen", side_effect=_tulsa_urlopen):
+            with self._assert_no_web_search():
+                out = self.agent.process_query(query)
+        self.assertIn("61.5", out)
+        self.assertIn("57.3", out)  # feels-like
+        self.assertIn("Tulsa", out)
+        # The handler must never ask "which place" when a place was
+        # named in the question — that WAS the live failure.
+        self.assertNotIn("Which place", out)
+
+    def test_exact_live_phrasing_uses_connector(self):
+        self._assert_tulsa_weather("what is todays weather like in tulsa")
+
+    def test_weather_like_in_variants_use_connector(self):
+        self._assert_tulsa_weather("what's the weather like in tulsa")
+        self._assert_tulsa_weather("how's the weather in tulsa today")
+        self._assert_tulsa_weather("what is the weather like in tulsa today")
+
+    def test_bare_form_uses_connector_not_web_search(self):
+        self._assert_tulsa_weather("weather in tulsa")
+
+    def test_detection_pins(self):
+        for q in (
+            "what is todays weather like in tulsa",
+            "what's the weather like in tulsa",
+            "how's the weather in tulsa today",
+            "weather in tulsa",
+            "weather in tulsa today",
+            "weather in tulsa?",
+            "what is the weather like in tulsa today",
+        ):
+            self.assertTrue(self.agent._is_weather_query(q), q)
+        # Metaphors and statements are NOT weather questions.
+        for q in (
+            "what's the weather like in the markets today",
+            "we need to weather the storm",
+            "weather the storm",
+            "the weather in tulsa is nice today",
+        ):
+            self.assertFalse(self.agent._is_weather_query(q), q)
+        # A real place that merely contains the guard's noun survives.
+        self.assertTrue(self.agent._is_weather_query(
+            "what's the weather like in the market square today"))
+
+    def test_place_extraction_pins(self):
+        for q in (
+            "what is todays weather like in tulsa",
+            "what's the weather like in tulsa",
+            "what is the weather like in tulsa today",
+            "weather in tulsa",
+        ):
+            self.assertEqual(self.agent._extract_weather_place(q), "tulsa", q)
+        # The pre-existing capitalized forms still extract identically.
+        self.assertEqual(
+            self.agent._extract_weather_place(
+                "What's the weather like in Denver, CO right now?"),
+            "Denver, CO")
+
+
+# --------------------------------------------------------------------------
+# Dec 27, 2026 live failure #2: "what is the weather like In Cairo, Egypt"
+# --------------------------------------------------------------------------
+def _cairo_urlopen(request, timeout=10):
+    """Fake Open-Meteo endpoints mirroring the real geocoder's shapes:
+    Cairo resolves with a distinct admin1; a bare "Egypt" resolves to
+    the country-level point whose name IS its country."""
+    url = request.full_url if hasattr(request, "full_url") else str(request)
+    if "geocoding-api.open-meteo.com" in url:
+        low = url.lower()
+        if "cairo" in low:
+            return _FakeResponse({"results": [{
+                "name": "Cairo", "admin1": "Cairo Governorate",
+                "country": "Egypt",
+                "latitude": 30.06, "longitude": 31.25,
+            }]})
+        if "egypt" in low:
+            return _FakeResponse({"results": [{
+                "name": "Egypt", "country": "Egypt",
+                "latitude": 27.0, "longitude": 30.0,
+            }]})
+        return _FakeResponse({"results": []})
+    if "api.open-meteo.com" in url:
+        return _FakeResponse({"current": {
+            "temperature_2m": 80.6, "apparent_temperature": 79.0,
+            "relative_humidity_2m": 35, "wind_speed_10m": 7.5,
+            "weather_code": 0,
+        }})
+    raise AssertionError(f"unexpected URL in test: {url}")
+
+
+class TestWeatherPlaceCaseMatrixDec27(unittest.TestCase):
+    """The owner asked "what is the weather like In Cairo, Egypt" on
+    the shipped build and got "Which place do you mean?" — about a
+    city he had just named. Two cracks in _extract_weather_place:
+    (1) the comma-capable fallback pattern required a lowercase
+    preposition, so autocorrect's capital "In" defeated it, and the
+    main pattern's capture class excluded the comma; (2) an
+    all-lowercase "cairo, egypt" matched neither pattern — the main
+    one choked on the comma, the fallback demanded a Capitalized
+    name. Extraction now accepts "City", "City, State" and "City,
+    Country" in any case mix."""
+
+    # (query, expected extraction) — the full live matrix.
+    MATRIX = (
+        ("what is the weather like In Cairo, Egypt", "Cairo, Egypt"),
+        ("what is the weather like in Cairo, Egypt", "Cairo, Egypt"),
+        ("what is the weather like in cairo, egypt", "cairo, egypt"),
+        ("what is todays weather like in tulsa", "tulsa"),
+        ("what is the weather like in Tulsa, Oklahoma", "Tulsa, Oklahoma"),
+        ("what is the weather like in Paris, France", "Paris, France"),
+        ("weather in Cairo", "Cairo"),
+        ("what is the weather like in Egypt", "Egypt"),
+    )
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.agent = Agent(memory_file=os.path.join(self.temp_dir, "agent_memory.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_detection_matrix(self):
+        for q, _place in self.MATRIX:
+            self.assertTrue(self.agent._is_weather_query(q), q)
+
+    def test_extraction_matrix(self):
+        for q, place in self.MATRIX:
+            self.assertEqual(self.agent._extract_weather_place(q), place, q)
+
+    def test_exact_live_phrasing_returns_cairo_weather(self):
+        with patch("urllib.request.urlopen", side_effect=_cairo_urlopen):
+            with patch.object(
+                    self.agent.tool_registry, "execute_tool",
+                    side_effect=AssertionError(
+                        "web_search must not be called for weather")):
+                out = self.agent.process_query(
+                    "what is the weather like In Cairo, Egypt")
+        self.assertIn("80.6", out)
+        self.assertIn("Cairo", out)
+        # The live failure: never ask "which place" about a named city.
+        self.assertNotIn("Which place", out)
+
+    def test_country_query_never_doubles_the_name(self):
+        # The geocoder's country-level result repeats the place as its
+        # own country; the answer must read "in Egypt", never
+        # "in Egypt, Egypt".
+        with patch("urllib.request.urlopen", side_effect=_cairo_urlopen):
+            with patch.object(
+                    self.agent.tool_registry, "execute_tool",
+                    side_effect=AssertionError(
+                        "web_search must not be called for weather")):
+                out = self.agent.process_query(
+                    "what is the weather like in Egypt")
+        self.assertIn("Right now in Egypt it's", out)
+        self.assertNotIn("Egypt, Egypt", out)
+        self.assertIn("80.6", out)
+
+    def test_geocode_display_dedupes_repeated_parts(self):
+        # A result whose region repeats the city name must display
+        # each distinct part once.
+        def _dupe_urlopen(request, timeout=10):
+            return _FakeResponse({"results": [{
+                "name": "Cairo", "admin1": "Cairo", "country": "Egypt",
+                "latitude": 30.06, "longitude": 31.25,
+            }]})
+        connector = WeatherConnector(self.temp_dir)
+        with patch("urllib.request.urlopen", side_effect=_dupe_urlopen):
+            res = connector.call_tool("geocode_place", {"place": "Cairo"})
+        self.assertTrue(res.get("success"))
+        self.assertEqual(res["data"]["place"], "Cairo, Egypt")
+
+
+# --------------------------------------------------------------------------
 # Regression: the request itself must be valid (Dec 16, 2026 live 400)
 # --------------------------------------------------------------------------
 class TestWeatherRequestIsValid(unittest.TestCase):

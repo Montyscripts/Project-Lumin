@@ -487,12 +487,12 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
     : (THEMES[host.activeTheme as keyof typeof THEMES]?.['--glow-color'] || '#00aaff');
 
   const filterTabs = [
-    { id: 'ALL', label: 'All Controls', icon: '✨' },
-    { id: 'THEMES', label: 'Themes & Colors', icon: '🎨' },
-    { id: 'GEOMETRY', label: '3D Geometry', icon: '🪐' },
-    { id: 'POST_PROCESSING', label: 'Glow & Shaders', icon: '💫' },
-    { id: 'CAMERA', label: 'Camera & Lighting', icon: '🎥' },
-    { id: 'WORKSPACE', label: 'Workspace & Fonts', icon: '💻' },
+    { id: 'ALL', label: 'Everything', icon: '✨' },
+    { id: 'THEMES', label: 'Colors', icon: '🎨' },
+    { id: 'GEOMETRY', label: 'Shape', icon: '🪐' },
+    { id: 'POST_PROCESSING', label: 'Glow & Effects', icon: '💫' },
+    { id: 'CAMERA', label: 'Camera & Light', icon: '🎥' },
+    { id: 'WORKSPACE', label: 'Text & Screen', icon: '💻' },
   ];
 
   // Calculate active shader count for HUD badge
@@ -518,10 +518,10 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
         <div class="settings-tab-banner" id="interface-settings-banner" style="padding-bottom: 0; margin-bottom: 0; border-bottom: none; gap: 6px;">
           <div class="settings-tab-banner-info" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
             <h3 style="font-size: 1.05rem; margin: 0; display: flex; align-items: center; gap: 6px;">
-              <span class="section-icon">🎨</span> Interface & 3D Visualizer
+              <span class="section-icon">🎨</span> Look & Sound
             </h3>
             <span style="font-size: 0.72rem; color: var(--text-secondary, #94a3b8);">
-              Sims-style live 3D customizer: changes to shaders, geometry, materials, and themes update immediately.
+              Make Lumin look the way you want — every change shows up right away in the preview.
             </span>
           </div>
           <div style="display: flex; align-items: center; gap: 6px;">
@@ -533,7 +533,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
               @click=${() => randomizeVisualizerSettings(host)}
             >
               <span style="font-size: 0.85rem;">🎲</span>
-              <span>Randomize Style</span>
+              <span>Surprise me</span>
             </button>
             <div class="settings-header-badge" style="font-size: 0.7rem; padding: 2px 7px;">
               Theme: ${THEMES[host.activeTheme as keyof typeof THEMES]?.name || 'Custom'}
@@ -575,7 +575,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                 @click=${() => randomizeVisualizerSettings(host)}
               >
                 <span style="font-size: 0.78rem;">🎲</span>
-                <span>Randomize</span>
+                <span>Surprise me</span>
               </button>
 
               <!-- Audio Reactivity Simulation Toggle -->
@@ -670,7 +670,16 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             </div>
           </div>
 
-          <!-- Interactive 3D Canvas Stage -->
+          <!-- Interactive 3D Canvas Stage. The preview element gets
+               .qualityMode from host.visualizerQuality — the SAME
+               persisted setting the main visualizer uses (Dec 27,
+               2026, owner item 5). It used to get no qualityMode at
+               all, so it silently rendered on the element's built-in
+               'low' default no matter what the user picked, and the
+               user tuned against a preview that did not match the
+               real thing. Because host.visualizerQuality is host
+               state, changing the quality select re-renders this
+               binding and the element applies the new tier live. -->
           <div
             class="studio-canvas-stage"
             style="height: ${currentPreviewHeight}px; min-height: 75px; max-height: 550px; width: 100%; position: relative; background: radial-gradient(circle at center, rgba(15, 23, 42, 0.4) 0%, rgba(3, 7, 18, 0.95) 100%); overflow: hidden; transition: ${host.isDraggingStudioPreviewResizer ? 'none' : 'height 0.15s cubic-bezier(0.16, 1, 0.3, 1)'};"
@@ -678,6 +687,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             <gdm-live-audio-visuals-3d
               .isActive=${true}
               .isSpeaking=${host.previewSimulateAudio !== false}
+              .qualityMode=${host.visualizerQuality}
               .inputNode=${host.inputNode}
               .outputNode=${host.outputNode}
               .particleSize=${host.particleSize}
@@ -988,7 +998,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
       <div class="form-section" id="themes-palette-section">
         <div class="form-section-header">
           <h4 class="form-section-title">
-            <span class="section-icon">🎨</span> Themes & Color Schemes
+            <span class="section-icon">🎨</span> Colors
           </h4>
           <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Live Dynamic Swatches</span>
         </div>
@@ -1045,7 +1055,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             
             <div class="form-field-toggle" style="margin-bottom: 14px; background: rgba(0, 0, 0, 0.25); padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.06);">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="sep-colors-toggle" style="font-weight: 600; font-size: 0.85rem;">Separate Dual Channels (Mesh vs Particles)</label>
+                <label for="sep-colors-toggle" style="font-weight: 600; font-size: 0.85rem;">Different colors for the shape and the specks</label>
                 <span class="setting-desc" style="font-size: 0.72rem; margin-bottom: 0;">Assign dedicated independent static colors to the 3D center geometry and outer particle field.</span>
               </div>
               <input
@@ -1065,7 +1075,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
               <div class="form-grid-2">
                 <div class="form-field" style="background: rgba(0, 0, 0, 0.2); padding: 12px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.06);">
                   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                    <label for="custom-main-color" style="font-weight: 600;">Center Mesh Neon Glow</label>
+                    <label for="custom-main-color" style="font-weight: 600;">Shape color</label>
                     <span style="font-family: monospace; font-size: 0.75rem; color: #38bdf8; background: rgba(56, 189, 248, 0.1); padding: 1px 6px; border-radius: 4px;">${host.customMainColor || '#00aaff'}</span>
                   </div>
                   <span class="setting-desc" style="font-size: 0.72rem; margin-bottom: 8px;">Main color tone for the central 3D visualizer polygon geometry.</span>
@@ -1095,7 +1105,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
                 <div class="form-field" style="background: rgba(0, 0, 0, 0.2); padding: 12px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.06);">
                   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                    <label for="custom-particle-color" style="font-weight: 600;">Particle Starfield Color</label>
+                    <label for="custom-particle-color" style="font-weight: 600;">Specks color</label>
                     <span style="font-family: monospace; font-size: 0.75rem; color: #f43f5e; background: rgba(244, 63, 94, 0.1); padding: 1px 6px; border-radius: 4px;">${host.customParticleColor || '#ff00aa'}</span>
                   </div>
                   <span class="setting-desc" style="font-size: 0.72rem; margin-bottom: 8px;">Accent hue for orbital particle stars and audio point clouds.</span>
@@ -1310,7 +1320,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
       <div class="form-section" id="geometry-particles-section">
         <div class="form-section-header">
           <h4 class="form-section-title">
-            <span class="section-icon">🪐</span> 3D Geometry & Particle Field Engine
+            <span class="section-icon">🪐</span> The 3D shape & its specks
           </h4>
           <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">WebGL 3D Mesh</span>
         </div>
@@ -1405,10 +1415,12 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                   </div>
                 ` : ''}
 
+                <details class="fine-tuning-expander">
+                  <summary style="cursor: pointer; font-size: 0.78rem; font-weight: 600; color: var(--glow-color, #00aaff); padding: 4px 0;">🎛️ Fine-tuning — move & turn it exactly</summary>
                 <!-- Transform Controls for Custom Model -->
                 <div style="background: rgba(0,0,0,0.3); border-radius: 6px; padding: 10px; margin-top: 4px;">
                   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-                    <span style="font-size: 0.75rem; font-weight: 700; color: #c084fc;">Model Transform Offsets</span>
+                    <span style="font-size: 0.75rem; font-weight: 700; color: #c084fc;">Move & turn your model</span>
                     <button
                       type="button"
                       id="reset-model-transforms-btn"
@@ -1417,13 +1429,13 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                         host.resetCustomModelTransforms();
                         soundFX.playToggle();
                       }}>
-                      Reset Transforms
+                      Put it back
                     </button>
                   </div>
 
                   <div class="form-field" style="margin-bottom: 8px;">
                     <label for="custom-model-scale-slider" style="font-size: 0.75rem;">
-                      Scale Factor
+                      Size
                       <span class="slider-val-badge">${(host.customModelScale || 1.0).toFixed(2)}x</span>
                     </label>
                     <div class="slider-container">
@@ -1531,6 +1543,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                     </div>
                   </div>
                 </div>
+                </details>
               </div>
             </div>
           ` : ''}
@@ -1540,7 +1553,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           ${host.geometrySource === 'builtin' ? html`
             <div class="form-field">
               <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px;">
-                <label for="vis-shape-select">Main Visualizer Mesh Geometry</label>
+                <label for="vis-shape-select">Shape</label>
               </div>
               <span class="setting-desc">
                 3D polygon mesh centered in the audio stage.
@@ -1571,7 +1584,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           `}
 
           <div class="form-field">
-            <label for="vis-quality-select">Visualizer Rendering Quality</label>
+            <label for="vis-quality-select">Picture quality</label>
             <span class="setting-desc">Starts on Low so the visualizer stays smooth on any computer. Raise it if your machine has power to spare — it only ever changes when you change it.</span>
             <select
               id="vis-quality-select"
@@ -1586,7 +1599,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           </div>
 
           <div class="form-field">
-            <label for="particle-shape-select">Particle Cloud Formation</label>
+            <label for="particle-shape-select">Specks pattern</label>
             <span class="setting-desc">Outer particle field mathematical manifold.</span>
             <select
               id="particle-shape-select"
@@ -1597,14 +1610,14 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
               }}>
               <option value="saturn">Saturn (Astrodynamic Accretion Belt)</option>
               <option value="sphere">Sphere (Dual Concentric Orbital Shells)</option>
-              <option value="cube">Cube (3D Voxel Lattice Matrix)</option>
-              <option value="cylinder">Cylinder (Vertical Harmonic Sound Column)</option>
-              <option value="torus">Torus (Ring Manifold)</option>
+              <option value="cube">Cube</option>
+              <option value="cylinder">Cylinder</option>
+              <option value="torus">Torus (Ring)</option>
               <option value="trefoil">Trefoil Knot</option>
               <option value="lissajous">Lissajous</option>
               <option value="flowerOfLife">Flower of Life</option>
               <option value="vesicaPiscis">Vesica Piscis</option>
-              <option value="triangle">Triangle (Triangular Orbital Circuit)</option>
+              <option value="triangle">Triangle</option>
             </select>
           </div>
         </div>
@@ -1612,8 +1625,8 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
         <div class="form-grid-2" style="margin-top: 4px;">
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="show-main-vis-toggle">Show Main Center Visualizer</label>
-              <span class="setting-desc">Render central 3D audio-reactive geometric mesh.</span>
+              <label for="show-main-vis-toggle">Show the 3D shape</label>
+              <span class="setting-desc">The big shape in the middle that moves with sound.</span>
             </div>
             <input
               id="show-main-vis-toggle"
@@ -1629,8 +1642,8 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="show-particles-toggle">Visualizer particles</label>
-              <span class="setting-desc">Off by default. Turn on to render the orbital particle cloud around the orb, responding to audio dynamics.</span>
+              <label for="show-particles-toggle">Floating specks</label>
+              <span class="setting-desc">Off to start. Turn on for a cloud of specks floating around the shape, moving with the sound.</span>
             </div>
             <input
               id="show-particles-toggle"
@@ -1645,10 +1658,12 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           </div>
         </div>
 
-        <div class="form-grid-2" style="margin-top: 6px;">
+                <details class="fine-tuning-expander" style="margin: 10px 0;">
+          <summary style="cursor: pointer; font-size: 0.84rem; font-weight: 600; color: var(--glow-color, #00aaff); padding: 6px 2px;">🎛️ Fine-tuning — sizes & speeds</summary>
+<div class="form-grid-2" style="margin-top: 6px;">
           <div class="form-field">
             <label for="vis-size-slider">
-              Visualizer Scale
+              Shape size
               <span class="slider-val-badge">${(host.visualizerSize || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1668,7 +1683,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="particle-formation-scale-slider">
-              Particle Formation Scale
+              Specks spread
               <span class="slider-val-badge">${(host.particleFormationScale || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1688,7 +1703,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="vis-speed-slider">
-              Visualizer Reaction Speed
+              How fast it reacts
               <span class="slider-val-badge">${(host.visualizerSpeed || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1708,7 +1723,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="particle-size-slider">
-              Particle Point Size
+              Speck size
               <span class="slider-val-badge">${(host.particleSize || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1728,7 +1743,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="particle-speed-slider">
-              Particle Orbit Speed
+              Specks speed
               <span class="slider-val-badge">${(host.particleSpeed || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1748,7 +1763,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field" style="grid-column: 1 / -1;">
             <label for="global-scale-slider">
-              Global 3D Canvas Zoom Scale
+              Zoom
               <span class="slider-val-badge">${(host.globalScale || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1766,6 +1781,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             </div>
           </div>
         </div>
+        </details>
       </div>
     ` : ''}
 
@@ -1774,15 +1790,17 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
       <div class="form-section" id="glow-shaders-section">
         <div class="form-section-header">
           <h4 class="form-section-title">
-            <span class="section-icon">💫</span> WebGL Glow Shaders & Post-Processing
+            <span class="section-icon">💫</span> Glow & effects
           </h4>
-          <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Bloom & Cinematic FX</span>
+          <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Make it glow, make it movie-like</span>
         </div>
 
-        <div class="form-grid-2">
+                <details class="fine-tuning-expander" style="margin: 10px 0;">
+          <summary style="cursor: pointer; font-size: 0.84rem; font-weight: 600; color: var(--glow-color, #00aaff); padding: 6px 2px;">🎛️ Fine-tuning — the glow sliders</summary>
+<div class="form-grid-2">
           <div class="form-field">
             <label for="bloom-intensity-slider">
-              Bloom Glow Intensity
+              Glow strength
               <span class="slider-val-badge">${(host.bloomIntensity || 1.5).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -1802,7 +1820,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="bloom-radius-slider">
-              Bloom Blur Radius
+              Glow softness
               <span class="slider-val-badge">${(host.bloomRadius || 0.4).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -1822,7 +1840,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="bloom-threshold-slider">
-              Bloom Cutoff Threshold
+              Glow starts at this brightness
               <span class="slider-val-badge">${(host.bloomThreshold || 0.85).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -1842,7 +1860,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="glow-pulse-slider">
-              Audio Pulse Reactivity
+              Pulse with the sound
               <span class="slider-val-badge">${(host.glowPulseStrength || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -1860,14 +1878,15 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             </div>
           </div>
         </div>
+        </details>
 
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 12px;">
           <!-- Morphing -->
           <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 16px; border-radius: 12px;">
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="morphing-toggle" style="font-weight: 700;">Audio Shape Morphing</label>
-                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Dynamic vertex distortion reacting to sound</span>
+                <label for="morphing-toggle" style="font-weight: 700;">Shape dances to the sound</label>
+                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">The shape wobbles and bends with the music</span>
               </div>
               <input
                 id="morphing-toggle"
@@ -1907,7 +1926,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 16px; border-radius: 12px;">
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="mercury-metal-toggle" style="font-weight: 700;">Liquid Mercury Metal</label>
+                <label for="mercury-metal-toggle" style="font-weight: 700;">Liquid metal look</label>
                 <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Reflective liquid-metal morphing with fluid surface dynamics</span>
               </div>
               <input
@@ -1967,7 +1986,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 16px; border-radius: 12px;">
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="afterimage-toggle" style="font-weight: 700;">Motion Blur / Afterimage</label>
+                <label for="afterimage-toggle" style="font-weight: 700;">Motion trails</label>
                 <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Optical persistent phosphor glow trail</span>
               </div>
               <input
@@ -2008,7 +2027,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 16px; border-radius: 12px;">
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="chroma-toggle" style="font-weight: 700;">Chromatic Aberration</label>
+                <label for="chroma-toggle" style="font-weight: 700;">Color fringing</label>
                 <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Lens prism RGB color shift</span>
               </div>
               <input
@@ -2049,7 +2068,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 16px; border-radius: 12px;">
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
-                <label for="grain-toggle" style="font-weight: 700;">Cinematic Film Grain</label>
+                <label for="grain-toggle" style="font-weight: 700;">Film grain</label>
                 <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Analog noise grain overlay</span>
               </div>
               <input
@@ -2091,9 +2110,9 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             <div class="form-field-toggle" style="padding: 0; background: transparent; border: none; min-height: auto;">
               <div style="display: flex; flex-direction: column; gap: 2px; flex: 1;">
                 <label for="scanlines-toggle" style="font-weight: 700; display: flex; align-items: center; gap: 6px;">
-                  <span>CRT Raster Scanlines</span>
+                  <span>Old-TV lines</span>
                 </label>
-                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Cathode-ray tube horizontal phosphor raster scanlines</span>
+                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Thin lines like an old tube TV</span>
               </div>
               <input
                 id="scanlines-toggle"
@@ -2322,7 +2341,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                 <label for="color-grading-toggle" style="font-weight: 700; display: flex; align-items: center; gap: 6px;">
                   <span>Color Grading Matrix</span>
                 </label>
-                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Studio film tone mapping, LUT curves, and spectral grade</span>
+                <span class="setting-desc" style="font-size: 0.75rem; margin-bottom: 0;">Movie-style color looks</span>
               </div>
               <input
                 id="color-grading-toggle"
@@ -2337,7 +2356,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             </div>
             ${host.colorGradingEnabled ? html`
               <div class="form-field" style="margin-top: 12px;">
-                <label for="color-grading-mode-select">Grading LUT Profile</label>
+                <label for="color-grading-mode-select">Color style</label>
                 <select
                   id="color-grading-mode-select"
                   .value=${host.colorGradingMode || 'cyberpunk'}
@@ -2382,7 +2401,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
       <div class="form-section" id="camera-lighting-section">
         <div class="form-section-header">
           <h4 class="form-section-title">
-            <span class="section-icon">🎥</span> Camera Orbit & Material Lighting
+            <span class="section-icon">🎥</span> Camera & light
           </h4>
           <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Stage Viewport</span>
         </div>
@@ -2390,7 +2409,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
         <div class="form-grid-2">
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="rot-lock-toggle">Lock 3D Auto-Rotation</label>
+              <label for="rot-lock-toggle">Stop the shape spinning on its own</label>
               <span class="setting-desc">Pause stage spin to lock the camera angle.</span>
             </div>
             <input
@@ -2407,7 +2426,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="autopan-toggle">Cinematic Camera Auto-Pan</label>
+              <label for="autopan-toggle">Slow camera drift</label>
               <span class="setting-desc">Gentle drifting camera rotation across axes.</span>
             </div>
             <input
@@ -2435,7 +2454,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           <div class="form-grid-2">
             <div class="form-field">
               <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                <label for="dir-light-color" style="font-weight: 600;">Directional Key Light Color</label>
+                <label for="dir-light-color" style="font-weight: 600;">Main light color</label>
                 <span style="font-family: monospace; font-size: 0.75rem; color: #38bdf8; background: rgba(56, 189, 248, 0.1); padding: 1px 6px; border-radius: 4px;">${host.lightColor || '#ffffff'}</span>
               </div>
               <span class="setting-desc" style="font-size: 0.72rem; margin-bottom: 8px;">Color of the primary orbital spotlight hitting mesh highlights.</span>
@@ -2465,7 +2484,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
             <div class="form-field">
               <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-                <label for="ambient-light-color" style="font-weight: 600;">Ambient Fill Light Color</label>
+                <label for="ambient-light-color" style="font-weight: 600;">Fill light color</label>
                 <span style="font-family: monospace; font-size: 0.75rem; color: #a78bfa; background: rgba(167, 139, 250, 0.1); padding: 1px 6px; border-radius: 4px;">${host.ambientLightColor || '#ffffff'}</span>
               </div>
               <span class="setting-desc" style="font-size: 0.72rem; margin-bottom: 8px;">Base environmental omnidirectional ambient fill illumination.</span>
@@ -2565,10 +2584,12 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
           </div>
         </div>
 
-        <div class="form-grid-2" style="margin-top: 8px;">
+                <details class="fine-tuning-expander" style="margin: 10px 0;">
+          <summary style="cursor: pointer; font-size: 0.84rem; font-weight: 600; color: var(--glow-color, #00aaff); padding: 6px 2px;">🎛️ Fine-tuning — spin, shine & light sliders</summary>
+<div class="form-grid-2" style="margin-top: 8px;">
           <div class="form-field">
             <label for="rot-speed-slider">
-              Rotation Speed
+              Spin speed
               <span class="slider-val-badge">${(host.rotationSpeed || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -2588,7 +2609,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="autopan-speed-slider">
-              Auto-Pan Drift Speed
+              Drift speed
               <span class="slider-val-badge">${(host.autoPanSpeed || 1.0).toFixed(2)}x</span>
             </label>
             <div class="slider-container">
@@ -2608,7 +2629,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="metalness-slider">
-              Surface Metalness
+              How metallic it looks
               <span class="slider-val-badge">${(host.metalness || 0.2).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -2628,7 +2649,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="roughness-slider">
-              Surface Roughness
+              How rough it looks
               <span class="slider-val-badge">${(host.roughness || 0.3).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -2648,7 +2669,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="dir-light-slider">
-              Directional Key Light
+              Main light brightness
               <span class="slider-val-badge">${(host.directionalLightIntensity || 1.5).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -2668,7 +2689,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field">
             <label for="ambient-light-slider">
-              Ambient Fill Light
+              Fill light brightness
               <span class="slider-val-badge">${(host.ambientLightIntensity || 0.5).toFixed(2)}</span>
             </label>
             <div class="slider-container">
@@ -2686,13 +2707,14 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
             </div>
           </div>
         </div>
+        </details>
 
         <!-- Custom Environment Reflection Map (IBL) Panel -->
         <div style="background: rgba(0, 0, 0, 0.25); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 14px; margin-top: 10px;">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
             <div style="display: flex; align-items: center; gap: 8px;">
               <span style="font-size: 1rem;">🌆</span>
-              <span style="font-size: 0.85rem; font-weight: 700; color: #fff;">Environment Reflections & Image-Based Lighting (IBL)</span>
+              <span style="font-size: 0.85rem; font-weight: 700; color: #fff;">Reflections from a picture</span>
             </div>
             <div style="display: flex; background: rgba(0, 0, 0, 0.4); padding: 3px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.1);">
               <button
@@ -2704,7 +2726,7 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
                   soundFX.playToggle();
                   host.requestUpdate();
                 }}>
-                Default Lighting
+                Built-in lighting
               </button>
               <button
                 type="button"
@@ -2850,51 +2872,16 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
       <div class="form-section" id="workspace-typography-section">
         <div class="form-section-header">
           <h4 class="form-section-title">
-            <span class="section-icon">💻</span> Workspace Layout & Typography
+            <span class="section-icon">💻</span> Text & screen
           </h4>
-          <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Layout Customization</span>
-        </div>
-
-        <div class="form-grid-2">
-          <div class="form-field-toggle">
-            <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="enable-term-toggle">Show Terminal Workspace Pane</label>
-              <span class="setting-desc">Live agent execution logs and interactive command shell.</span>
-            </div>
-            <input
-              id="enable-term-toggle"
-              type="checkbox"
-              role="switch"
-              .checked=${host.isTerminalEnabled}
-              @change=${(e: Event) => {
-                host.toggleTerminal((e.target as HTMLInputElement).checked);
-                soundFX.playToggle();
-                host.requestUpdate();
-              }} />
-          </div>
-
-          <div class="form-field">
-            <label for="term-pos-select">Terminal Dock Position</label>
-            <span class="setting-desc">Choose where the terminal pane anchors in the viewport.</span>
-            <select
-              id="term-pos-select"
-              .value=${host.terminalPosition || 'bottom'}
-              @change=${(e: Event) => {
-                host.handleTerminalDockChange((e.target as HTMLSelectElement).value);
-                host.requestUpdate();
-              }}>
-              <option value="right">Right Sidebar Dock</option>
-              <option value="left">Left Sidebar Dock</option>
-              <option value="bottom">Bottom Dock (Standard)</option>
-            </select>
-          </div>
+          <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Reading comfort</span>
         </div>
 
         <div class="form-grid-2" style="margin-top: 8px;">
           <div class="form-field">
             <label for="chat-font-size-slider">
-              Chat Transcript Font Size
-              <span class="slider-val-badge">${host.chatFontSize === 'smaller' ? 'Smaller (13px)' : host.chatFontSize === 'larger' ? 'Larger (18px)' : 'Default (15px)'}</span>
+              Chat text size
+              <span class="slider-val-badge">${host.chatFontSize === 'smaller' ? 'Small' : host.chatFontSize === 'larger' ? 'Big' : 'Normal'}</span>
             </label>
             <div class="slider-container">
               <input
@@ -2915,8 +2902,8 @@ export function renderInterfaceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle">
             <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-              <label for="chat-bold-toggle">Bold Chat Typography</label>
-              <span class="setting-desc">Higher weight for chat bubbles</span>
+              <label for="chat-bold-toggle">Bold chat text</label>
+              <span class="setting-desc">Makes chat text thicker and easier to read</span>
             </div>
             <input
               id="chat-bold-toggle"

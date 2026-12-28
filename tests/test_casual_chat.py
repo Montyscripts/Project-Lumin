@@ -146,11 +146,11 @@ class TestCasualChatReplies(unittest.TestCase):
         # (echoed the prompt rules verbatim, "I don't know" to "hey",
         # identity recitation for "tell me something new"), so casual
         # chat leads with the 8B instruction follower.
-        picked = self.router.select_model_with_signals(self._casual_signals(), self.installed)
+        picked, _reason = self.router.select_model_with_reason(self._casual_signals(), self.installed)
         self.assertEqual(picked, "llama3.1:8b")
 
     def test_casual_chat_falls_back_to_3b_when_8b_missing(self):
-        picked = self.router.select_model_with_signals(self._casual_signals(), self.installed_no_8b)
+        picked, _reason = self.router.select_model_with_reason(self._casual_signals(), self.installed_no_8b)
         self.assertEqual(picked, "llama3.2:3b")
 
     def test_casual_chat_never_picks_dolphin_even_when_resident(self):
@@ -160,7 +160,7 @@ class TestCasualChatReplies(unittest.TestCase):
         signals = self._casual_signals()
         signals["loaded_models"] = ["dolphin3:latest"]
         signals["prefer_resident"] = True
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "llama3.1:8b")
         picked_reason, _ = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked_reason, "llama3.1:8b")
@@ -177,7 +177,7 @@ class TestCasualChatReplies(unittest.TestCase):
         signals = self._casual_signals()
         signals["loaded_models"] = ["llama3.2:3b"]
         signals["prefer_resident"] = True
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "llama3.1:8b")
         picked_reason, _ = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked_reason, "llama3.1:8b")
@@ -189,7 +189,7 @@ class TestCasualChatReplies(unittest.TestCase):
             "loaded_models": [],
             "prefer_resident": False,
         }
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "llama3.1:8b")
 
     def test_trivial_chat_reason_path_agrees(self):
@@ -211,7 +211,7 @@ class TestCasualChatReplies(unittest.TestCase):
             "loaded_models": ["llama3.2:3b"],
             "prefer_resident": True,
         }
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "llama3.1:8b")
         picked_reason, _ = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked_reason, "llama3.1:8b")
@@ -227,7 +227,7 @@ class TestCasualChatReplies(unittest.TestCase):
             "loaded_models": [],
             "prefer_resident": False,
         }
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "dolphin3:latest")
         picked_reason, _ = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked_reason, "dolphin3:latest")
@@ -239,7 +239,7 @@ class TestCasualChatReplies(unittest.TestCase):
             "loaded_models": [],
             "prefer_resident": False,
         }
-        picked = self.router.select_model_with_signals(signals, self.installed_no_dolphin)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed_no_dolphin)
         self.assertEqual(picked, "llama3.2:3b")
 
     # --- TASK_MODELS ----------------------------------------------------------
@@ -860,7 +860,7 @@ class TestCasualChatPromptEcho(unittest.TestCase):
         signals = self.router.classify_signals("tell me a fact about dogs")
         self.assertEqual(signals["complexity"], TaskComplexity.TRIVIAL)
         self.assertFalse(signals["casual"])
-        picked = self.router.select_model_with_signals(signals, self.installed)
+        picked, _reason = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked, "llama3.1:8b")
         picked_reason, _ = self.router.select_model_with_reason(signals, self.installed)
         self.assertEqual(picked_reason, "llama3.1:8b")
@@ -967,7 +967,9 @@ class TestCasualChatPromptEcho(unittest.TestCase):
         system = kwargs.get("system_instruction", "")
         self.assertNotEqual(system, CASUAL_SYSTEM_PROMPT)
         self.assertIn("DEEP CONVERSATION", system)
-        self.assertEqual(kwargs["model"], "dolphin3:latest")
+        # Dec 27, 2026 (audit M2): deep turns run on llama3.1:8b, the
+        # documented thinking partner — dolphin3 leads writing/persona.
+        self.assertEqual(kwargs["model"], "llama3.1:8b")
 
 
 if __name__ == "__main__":

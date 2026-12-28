@@ -27,6 +27,9 @@ jobs:
       - name: Run Type Check & Linter
         run: npm run lint
 
+      - name: Run Node.js Test Suites
+        run: npm test
+
       - name: Verify Production Build
         run: npm run build
 

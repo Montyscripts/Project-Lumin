@@ -155,7 +155,7 @@ set "LUMIN_DESKTOP=1"
 set "NODE_ENV=production"
 
 REM 7. Cleanly terminate any prior LUMIN server instances
-powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*server.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$proj = '%PROJ_DIR%'; $portPids = @(Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*server.js*' -and (($portPids -contains $_.ProcessId) -or ($_.CommandLine -like \"*$proj*\")) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent.py*' -and (($_.CommandLine -like \"*$proj*\") -or ($_.ExecutablePath -like \"*$proj*\")) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
 REM 8. Start Node completely hidden in background
 powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$env:NODE_ENV='production'; $env:LUMIN_DESKTOP='1'; $env:PATH='%PROJ_DIR%\venv\Scripts;' + $env:PATH; Start-Process -FilePath '%NODE_EXE%' -ArgumentList 'server.js' -WorkingDirectory '%PROJ_DIR%' -WindowStyle Hidden -PassThru | Out-Null" >nul 2>&1
@@ -174,5 +174,22 @@ timeout /t 1 /nobreak >nul
 goto :wait
 
 :ready
+REM 10. Verify the responder on port 3000 is really LUMIN before
+REM opening the browser - another app can be squatting on the port,
+REM and its TCP listener alone proves nothing.
+set /a IDCOUNT=0
+:verify
+powershell -NoProfile -WindowStyle Hidden -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://localhost:3000/' -TimeoutSec 3; if ($r.Content -match '<title>LUMIN</title>') { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+if not errorlevel 1 goto :openbrowser
+set /a IDCOUNT+=1
+if %IDCOUNT% geq 10 goto :notlumin
+timeout /t 1 /nobreak >nul
+goto :verify
+
+:notlumin
+mshta "javascript:alert('Something is using port 3000, but it is not LUMIN - LUMIN did not open your browser at it.\n\nClose the other program using port 3000, then run start_app.bat again. Run stop_app.bat first if you are not sure.');close()"
+exit /b 1
+
+:openbrowser
 start "" "http://localhost:3000"
 exit /b 0

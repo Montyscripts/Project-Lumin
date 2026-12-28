@@ -4,6 +4,7 @@ Enforces strict single-engine speech playback lock, cancellation, queue manageme
 duplicate speech prevention, engine availability checks, and offline fallback.
 """
 
+import json
 import os
 import sys
 import logging
@@ -114,7 +115,14 @@ class LocalTTSEngine:
         self.tts_cache = tts_cache
         self.engine_type = self.config.get("tts_engine", "auto") or "auto"
         self.voice = self.config.get("tts_voice", "en_US-lessac-medium")
-        self.allow_cloud = self.config.get("tts_allow_cloud_fallback", True)
+        # Local-first by default (Dec 27, 2026 re-audit V2): cloud
+        # speech is an OPT-IN fallback. The code default used to be
+        # True — cloud allowed unless the user found the setting —
+        # and the example config was flipped to match the code
+        # instead of the other way around. Default is now False
+        # everywhere: config example, this engine, the agent's
+        # refresh, and the web server's /api/tts default.
+        self.allow_cloud = self.config.get("tts_allow_cloud_fallback", False)
         self.auto_fallback = self.config.get("tts_auto_fallback", True)
         self.piper_path = self.config.get("piper_path", "piper")
 
@@ -129,8 +137,81 @@ class LocalTTSEngine:
         self._last_spoken_hash = None
         self._last_spoken_time = 0.0
 
+        # Caller-visible speech status (Dec 27, 2026 deep audit): a
+        # failed speak_text used to be debug-log only, so the shipped
+        # config could make terminal speech silently dead. Every
+        # speak_text call now records WHY here — see
+        # get_last_speech_status() — in a form the caller can show
+        # the user.
+        self.last_failure_reason: Optional[str] = None
+        self._last_speech_status: Dict[str, Any] = {
+            "spoken": False,
+            "engine": None,
+            "reason": "No speech attempted yet.",
+        }
+        self._last_engine_error: Optional[str] = None
+
+    # -- offline mode -----------------------------------------------------
+
+    def _offline_mode_enabled(self) -> bool:
+        """True when Offline Mode is on, re-read from agent_config.json
+        at call time (the way the agent resolves it) in addition to
+        the constructor config snapshot. Offline means NO network
+        egress from the TTS path at all: no Edge-TTS synthesis and no
+        connectivity probe."""
+        if isinstance(self.config, dict) and self.config.get("offline_mode"):
+            return True
+        if getattr(self, "offline_mode", False):
+            return True
+        candidates = []
+        cfg_path = self.config.get("config_path") if isinstance(self.config, dict) else None
+        if cfg_path:
+            candidates.append(cfg_path)
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "agent_config.json",
+        ))
+        candidates.append(os.path.join(os.getcwd(), "agent_config.json"))
+        seen = set()
+        for path in candidates:
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        return bool(data.get("offline_mode", False))
+            except Exception:
+                continue
+        return False
+
+    def _set_speech_status(self, spoken: bool, engine: Optional[str], reason: str):
+        """Records the outcome of the latest speak_text call where the
+        caller can read it (attribute + get_last_speech_status())."""
+        self._last_speech_status = {
+            "spoken": bool(spoken),
+            "engine": engine,
+            "reason": reason,
+        }
+        self.last_failure_reason = None if spoken else reason
+
+    def get_last_speech_status(self) -> Dict[str, Any]:
+        """The last speak_text outcome: {"spoken", "engine", "reason"}.
+
+        On failure, ``reason`` is a plain user-showable sentence
+        naming why Lumin could not speak — never log-only."""
+        return dict(self._last_speech_status)
+
     def check_internet_connection(self) -> bool:
-        """Fast connectivity check to verify if cloud APIs (Edge-TTS) are reachable."""
+        """Fast connectivity check to verify if cloud APIs (Edge-TTS) are reachable.
+
+        Gated on Offline Mode (Dec 27, 2026 deep audit C8): the probe
+        itself is network egress, so offline it answers False without
+        touching the network."""
+        if self._offline_mode_enabled():
+            return False
         # Method 1: Fast socket connect to primary DNS servers (1.1.1.1, 8.8.8.8)
         for host in ("1.1.1.1", "8.8.8.8"):
             try:
@@ -157,6 +238,10 @@ class LocalTTSEngine:
         """Verifies binary, library, or network availability for a given engine."""
         eng = engine.lower().strip()
         if eng in ("edge_tts", "cloud", "edge"):
+            if self._offline_mode_enabled():
+                # Edge-TTS is Microsoft's cloud — never available
+                # under Offline Mode (deep audit C8).
+                return False
             try:
                 import edge_tts  # type: ignore # noqa: F401
                 has_pkg = True
@@ -186,9 +271,11 @@ class LocalTTSEngine:
         NEVER be the silent fallback — speaking in a voice the user never
         picked is exactly what happened to the user before, and it must never
         happen for chat replies):
-        1. Default resolution order when tts_engine is "auto" or unset:
-           - edge_tts (if internet available AND edge_tts installed)
+        1. Default resolution order when tts_engine is "auto" or unset
+           (local-first, Dec 27, 2026 re-audit V2):
            - local_piper (if piper binary/model available)
+           - edge_tts ONLY when cloud fallback was explicitly opted
+             into (tts_allow_cloud_fallback) AND internet is available
            - os_native is NOT in the chain anymore.
         2. If the user explicitly set tts_engine to local_piper -> Edge TTS
            is NEVER included in candidates.
@@ -200,6 +287,17 @@ class LocalTTSEngine:
            clearly, instead of speaking in a voice the user never picked.
         """
         norm = str(self.engine_type or "auto").lower().strip()
+
+        # Offline Mode (Dec 27, 2026 deep audit C8): Edge-TTS is a
+        # Microsoft cloud service — under Offline Mode it is NEVER a
+        # candidate, not even when it was explicitly picked or "auto"
+        # would prefer it. Offline speech is Piper/local or silence.
+        if self._offline_mode_enabled():
+            if norm in ("os_native", "native", "windows native", "os native"):
+                return ["os_native"]
+            if norm in ("edge_tts", "cloud", "edge", "microsoft edge tts") and not self.auto_fallback:
+                return []
+            return ["local_piper"]
 
         # Local mode 1: Piper explicitly requested
         if norm in ("local_piper", "piper", "piper local"):
@@ -217,12 +315,13 @@ class LocalTTSEngine:
                 candidates.append("local_piper")
             return candidates
 
-        # Auto mode / Unset / Default:
-        # 1. edge_tts (if internet available)
-        # 2. local_piper
+        # Auto mode / Unset / Default — LOCAL FIRST (V2):
+        # 1. local_piper
+        # 2. edge_tts, only as the explicitly opted-in cloud
+        #    fallback, tried AFTER local.
         # (os_native is deliberately NOT a fallback here.)
         if self.allow_cloud and self.check_internet_connection():
-            return ["edge_tts", "local_piper"]
+            return ["local_piper", "edge_tts"]
         else:
             return ["local_piper"]
 
@@ -262,15 +361,18 @@ class LocalTTSEngine:
         ``use_cache`` False skips the audio cache — skipped when a cached file must not be reused.
         """
         if not text or not text.strip():
+            self._set_speech_status(False, None, "Nothing to speak: the text was empty.")
             return False
 
         clean_text = sanitize_text_for_tts(text)
         if not clean_text:
+            self._set_speech_status(False, None, "Nothing to speak: the text was only formatting or symbols.")
             return False
 
         # Prevent duplicate speech repetition
         if self._is_duplicate(clean_text):
             logger.info("Duplicate speech request within threshold ignored.")
+            self._set_speech_status(True, None, "Duplicate speech request suppressed (already spoken).")
             return True
 
         # Stop any active playback prior to new speech
@@ -293,24 +395,47 @@ class LocalTTSEngine:
                     if cached_file and os.path.exists(cached_file):
                         logger.info(f"TTS Cache HIT: '{clean_text[:30]}...' -> {cached_file}")
                         if self._play_audio_file(cached_file):
+                            self._set_speech_status(True, "cache", "Spoke from the audio cache.")
                             return True
 
                 # Step 2: Resolve candidate engine order
                 candidates = self.get_candidate_engines()
                 logger.info(f"TTS Candidate Engine Queue: {candidates}")
+                offline = self._offline_mode_enabled()
+                failure_reasons: List[str] = []
+                if offline:
+                    failure_reasons.append(
+                        "Offline Mode is on, so the Edge-TTS cloud voice was not used"
+                    )
+                if not candidates:
+                    failure_reasons.append(
+                        "no speech engine is available under the current settings"
+                    )
 
                 # Step 3: Execute candidate engines sequentially until ONE succeeds
                 for engine in candidates:
                     if self._cancelled:
                         logger.info("Speech playback cancelled prior to engine execution.")
+                        self._set_speech_status(False, None, "Speech was cancelled before it could play.")
                         return False
 
                     if not self.is_engine_available(engine):
                         logger.debug(f"TTS Engine '{engine}' unavailable or offline. Skipping...")
+                        if engine == "edge_tts":
+                            failure_reasons.append(
+                                "Edge-TTS was unavailable (not installed or no internet connection)"
+                            )
+                        elif engine == "local_piper":
+                            failure_reasons.append(
+                                "the Piper local voice is unavailable (Piper binary or voice model not found)"
+                            )
+                        else:
+                            failure_reasons.append(f"the {engine} voice is unavailable")
                         continue
 
                     logger.info(f"Executing TTS Engine: '{engine}'")
                     success = False
+                    self._last_engine_error = None
 
                     if engine == "edge_tts":
                         success = self._speak_with_edge_tts(clean_text, voice=effective_voice, cache_mgr=cache_mgr, volume=volume)
@@ -322,16 +447,23 @@ class LocalTTSEngine:
                     if success:
                         # EXACTLY ONE engine executes and succeeds per response!
                         logger.info(f"TTS Speech completed successfully using engine: '{engine}'")
+                        self._set_speech_status(True, engine, f"Spoke with the {engine} voice.")
                         return True
+                    if self._last_engine_error:
+                        failure_reasons.append(self._last_engine_error)
+                    else:
+                        failure_reasons.append(f"the {engine} voice failed to produce speech")
 
-                logger.warning(
-                    "All candidate TTS engines failed or were unavailable "
-                    f"(configured engine: {self.engine_type}, voice: {effective_voice}). "
+                reason = (
+                    "Lumin couldn't speak: " + "; ".join(failure_reasons) + ". "
+                    f"(Configured engine: {self.engine_type}, voice: {effective_voice}.) "
                     "No speech was played — the system-default robot voice is "
                     "never used as a silent fallback. Check Voice & Audio "
                     "settings: pick Edge-TTS (needs internet) or install a "
                     "Piper voice model for local speech."
                 )
+                logger.warning(reason)
+                self._set_speech_status(False, None, reason)
                 return False
             finally:
                 self._is_playing = False
@@ -422,6 +554,7 @@ class LocalTTSEngine:
                     pass
                 return played
         except Exception as e:
+            self._last_engine_error = f"Edge-TTS synthesis failed ({e})"
             logger.error(f"Edge-TTS synthesis failed: {e}")
         return False
 
@@ -466,6 +599,11 @@ class LocalTTSEngine:
         try:
             model_path = self.resolve_piper_model(voice)
             if model_path is None:
+                self._last_engine_error = (
+                    f"no Piper voice model file was found for '{voice}' — Piper needs "
+                    "a .onnx voice file (e.g. piper_voices/en_US-lessac-medium.onnx), and "
+                    "Edge-TTS voice names like en-US-JennyNeural are not Piper models"
+                )
                 logger.warning(
                     f"Piper voice model not found for '{voice}' — Piper needs "
                     "a .onnx voice file (e.g. piper_voices/en_US-lessac-medium.onnx). "
@@ -515,6 +653,7 @@ class LocalTTSEngine:
                     pass
                 return played
         except Exception as e:
+            self._last_engine_error = f"Piper local synthesis failed ({e})"
             logger.debug(f"Piper local synthesis failed: {e}")
         return False
 

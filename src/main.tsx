@@ -38,19 +38,20 @@ import './visual-3d';
 import { THEMES, SettingsManager } from './services/settings-manager';
 import { AgentWebSocketBridge } from './services/agent-websocket';
 import { parseStructuredStatus } from './types/status-schema';
-import './components/chat-message-list';
+
 import './components/terminal-panel';
-import './components/visualizer-controls';
+
 import './components/model-selector';
 import './components/status-bar';
 import { TaskProgressInfo } from './components/status-bar';
 import { renderVoiceSettingsSection } from './components/settings/voice-settings-section';
-import { renderModelSettingsSection } from './components/settings/model-settings-section';
+import { renderModelSettingsSection, renderUserProfileBlock, renderAssistantPersonaBlock } from './components/settings/model-settings-section';
 import { renderInterfaceSettingsSection } from './components/settings/interface-settings-section';
-import { renderAdvancedSettingsSection } from './components/settings/advanced-settings-section';
+import { renderAdvancedSettingsSection, renderPrivacySafetySection } from './components/settings/advanced-settings-section';
 import { renderContextSkillsSettingsSection } from './components/settings/context-skills-settings-section';
-import { renderCloudBrainSettingsSection } from './components/settings/cloud-brain-settings-section';
-import { VoiceCallMachine, CALL_SILENCE_MS, CALL_UNMUTE_SETTLE_MS } from './services/voice-call-machine';
+import { renderCloudBrainSettingsSection, renderAssistantNameBlock } from './components/settings/cloud-brain-settings-section';
+import { VoiceCallMachine, CALL_SILENCE_MS, CALL_UNMUTE_SETTLE_MS, CALL_TURN_TIMEOUT_MS, CALL_MAX_SEGMENT_MS } from './services/voice-call-machine';
+import { containsPhrase, findPhraseIndex, containsSleepCommand, shortenForSpeech } from './services/speech-utils';
 import {
   formatDictationElapsed,
   dictationElapsedSeconds,
@@ -69,6 +70,8 @@ import {
   deleteThread,
   deleteThreadMessage,
   pinThreadMessage,
+  setLastAssistantMessageModel,
+  clearThreadMessages,
 } from './services/threads-manager';
 import { contextManager } from './services/context-manager';
 import { skillsManager, LuminSkill } from './services/skills-manager';
@@ -80,6 +83,7 @@ function cloudLockDisplay(model: string): { name: string; platform: string } | n
   const m = (model || '').toLowerCase().trim();
   if (m === 'cloud_brain:openai') return { name: 'Cloud Brain (ChatGPT)', platform: 'Cloud · OpenAI' };
   if (m === 'cloud_brain:anthropic') return { name: 'Cloud Brain (Claude)', platform: 'Cloud · Anthropic' };
+  if (m === 'cloud_brain:deepseek') return { name: 'Cloud Brain (DeepSeek)', platform: 'Cloud · DeepSeek' };
   if (m === 'cloud_brain:gemini') return { name: 'Cloud Brain (Gemini)', platform: 'Cloud · Google' };
   if (m === 'cloud_brain') return { name: 'Cloud Brain (Gemini)', platform: 'Cloud · Google' };
   return null;
@@ -118,6 +122,11 @@ type TranscriptionEntry = {
   fileName?: string;
   isLoading?: boolean;
   responseTime?: number;
+  // Which model/provider actually answered this message (Dec 27,
+  // 2026) — captured live from the agent's status stream during the
+  // turn, so fallback and cloud answers are attributed to the real
+  // answerer, and persisted on the thread for restored history.
+  model?: string;
   ttsAudioBuffer?: AudioBuffer;
   voiceName?: string;
   citations?: {
@@ -212,6 +221,10 @@ export class GdmLiveAudio extends LitElement {
   // separate path from chat dictation above, which is untouched.
   @state() private voiceCallState: 'off' | 'listening' | 'thinking' | 'speaking' = 'off';
   @state() private voiceCallStatus = '';
+  // Plain-language notice left in the Voice view when a call cannot
+  // start (mic blocked / no mic) — the call bar only exists while a
+  // call is live, so a failed start needs its own visible home.
+  @state() private voiceCallNotice = '';
   @state() private voiceCallHeard = '';
   @state() private voiceCallTapToTalk = false;
   @state() private callSegmentActive = false;
@@ -239,6 +252,31 @@ export class GdmLiveAudio extends LitElement {
   private callStatusTimer: any = null;
   private callDiscardRecording = false;
   /**
+   * Re-entry guard for call starts (Dec 27, 2026): a double-tap on
+   * Call while the first start is still asking for the mic used to
+   * run two starts at once and leak the first mic stream. A start
+   * already in flight makes later taps no-ops until it settles.
+   */
+  private callStartInFlight = false;
+  /**
+   * Last real error from the server-STT path (Dec 27, 2026): an
+   * install/service failure must reach the user as itself, not be
+   * swallowed into a generic "Didn't catch that".
+   */
+  private callSttLastError = '';
+  /**
+   * "Just the short version" speech (Dec 27, 2026): true once the
+   * current turn's short spoken form has been queued, so streamed
+   * sentences after the first are not spoken in short mode.
+   */
+  private shortSpeechSpokenThisTurn = false;
+  /**
+   * Full Access can only change on this computer (Critical 10): the
+   * note the Privacy & Safety section shows after a click on the
+   * toggle — the exact local steps, never a fake flip.
+   */
+  @state() private unrestrictedModeNotice = '';
+  /**
    * True while the agent is speaking (and during the stop/settle
    * window that follows): the call's microphone is fully closed —
    * recognition stopped, recorder stream torn down — so the agent's
@@ -260,6 +298,17 @@ export class GdmLiveAudio extends LitElement {
   })();
   @state() private isTerminalAutoOpenOnHover = localStorage.getItem('project_lumin_terminal_auto_open_hover') === 'true';
   @state() private isRuntimeDrawerOpen = false;
+  // Muse-style chat chrome (Dec 27, 2026): the composer's '+' menu
+  // (attach + quick commands + chat display prefs), the top bar's
+  // overflow menu, and the mobile off-canvas sidebar.
+  @state() private isPlusMenuOpen = false;
+  @state() private isNavMenuOpen = false;
+  @state() private isSidebarOpen = false;
+  // Desktop sidebar collapse (Dec 27, 2026): persisted like the other
+  // UI prefs. Deliberately separate from isSidebarOpen (the mobile
+  // off-canvas overlay state) — the collapsed styles are scoped to
+  // >900px and the overlay styles to <=900px, so the two never fight.
+  @state() private isSidebarCollapsed = localStorage.getItem('project_lumin_sidebar_collapsed') === 'true';
   @state() private runtimeDrawerPos = { top: 52, left: 16, maxHeight: 460, width: 330, flipUp: false };
   @state() private isDraggingTab = false;
   private tabDragStartX = 0;
@@ -272,6 +321,9 @@ export class GdmLiveAudio extends LitElement {
   @state() private isStartingAgent = false;
   @state() private isStoppingAgent = false;
   @state() private dryRunEnabled = false;
+  /** Plain note shown by the agent-owned Advanced toggles when a
+   *  flip was refused because the agent is not connected. */
+  @state() private agentToggleNotice = '';
   @state() private terminalLogs = '';
   @state() private terminalInput = '';
   @state() private isTerminalVoiceCaptureActive = false;
@@ -361,10 +413,38 @@ export class GdmLiveAudio extends LitElement {
   private terminalScreenRef: Ref<HTMLDivElement> = createRef();
   @state() status = '';
   @state() error = '';
-  @state() isSettingsOpen = false;
   @state() private activePlatform = 'Ollama';
-  @state() private activeModelName = 'llama3.2:3b';
+  // No model name is asserted before the first /api/models sync
+  // (Dec 27, 2026): this used to hardcode 'llama3.2:3b', so the pill
+  // claimed that model before the server had said anything. Empty
+  // renders as a neutral placeholder; the constructor's localStorage
+  // restore and syncActiveModelFromBackend fill in the real value.
+  @state() private activeModelName = '';
   @state() private activeModelReason = '';
+  // The model the agent's status stream named for the turn currently
+  // in flight (agent_thinking / LLM ROUTER lines) — stamped onto the
+  // completed message so attribution survives a refresh (Dec 27).
+  private turnModel: string | null = null;
+  // Settings → Models "Model Manager" data (Dec 27, 2026): the
+  // section self-loads through loadModelManagerData on first open.
+  @state() private models: any[] = [];
+  @state() private runningModels: string[] = [];
+  private modelManagerLoaded = false;
+  private modelManagerLoading = false;
+  @state() private modelSwitchNotice: string | null = null;
+  // Settings → Models "Where Your Models Live" (Dec 27, 2026): the
+  // folder Ollama keeps its models in, loaded from
+  // GET /api/models/location when the section first opens. The move
+  // job state is polled while a folder move runs.
+  @state() private modelLocation: any = null;
+  private modelLocationLoaded = false;
+  private modelLocationLoading = false;
+  @state() private modelLocationDirInput = '';
+  @state() private modelLocationBusy = false;
+  @state() private modelLocationNotice: string | null = null;
+  @state() private modelMoveJob: any = null;
+  private modelMovePollTimer: any = null;
+  @state() private mcpConnectNotice = '';
   @state() private ollamaModel = 'llama3';
   @state() private unrestrictedMode = localStorage.getItem('project_lumin_unrestricted_mode') === 'true';
   @state() private piperVoice = (() => {
@@ -393,7 +473,9 @@ export class GdmLiveAudio extends LitElement {
     | 'GEOMETRY'
     | 'ENVIRONMENT'
     | 'THEMES'
-    | 'VOICE_COMMANDS' = 'VOICE';
+    | 'VOICE_COMMANDS'
+    | 'ABOUT'
+    | 'PRIVACY' = 'ABOUT';
   // Cloud Brain (Dec 16, 2026): frontier cloud model for the hard
   // questions when online. Config from GET /api/config (cloud_brain
   // object), key status from GET /api/connectors (configured flag).
@@ -478,7 +560,6 @@ export class GdmLiveAudio extends LitElement {
   }
   @state() private visualizerSize = 2.0;
   @state() private visualizerSpeed = 1.0;
-  private initialParticleFormationScale = 1.0;
   @state() private bloomIntensity = 0.5;
   @state() private bloomRadius = 0.35;
   @state() private bloomThreshold = 0.25;
@@ -522,7 +603,7 @@ export class GdmLiveAudio extends LitElement {
   @state() private activateWord = 'computer';
   @state() private sleepCommandWord = 'standby';
   private lastSleepTimestamp = 0;
-  @state() private offlineMode = false;
+  @state() private offlineMode = localStorage.getItem('project_lumin_offline_mode') === 'true';
   @state() afterimageEnabled = true;
   @state() afterimageStrength = 0.85;
   @state() chromaticAberrationEnabled = false;
@@ -575,42 +656,6 @@ export class GdmLiveAudio extends LitElement {
   @state() glowPulseStrength = 0.0;
   @state() themeTransitionSpeed = 1.0;
 
-  private initialMercuryMetalEnabled = true;
-  private initialMercuryFluidity = 1.0;
-  private initialMercurySheen = 1.5;
-  private initialGradientBevelEnabled = false;
-  private initialBevelRingWidth = 1.0;
-  private initialBevelSheen = 1.6;
-  private initialBevelShadowEnabled = true;
-  private initialScanlinesEnabled = false;
-  private initialScanlinesIntensity = 0.35;
-  private initialScanlinesDensity = 600.0;
-  private initialVignetteEnabled = false;
-  private initialVignetteDarkness = 1.4;
-  private initialVignetteOffset = 1.1;
-  private initialGlitchEnabled = false;
-  private initialGlitchIntensity = 0.35;
-  private initialAnamorphicFlareEnabled = false;
-  private initialFlareIntensity = 0.8;
-  private initialFlareThreshold = 0.75;
-  private initialColorGradingEnabled = false;
-  private initialColorGradingMode = 'cyberpunk';
-  private initialColorGradingIntensity = 0.85;
-  private initialGodRaysEnabled = false;
-  private initialGodRaysIntensity = 0.6;
-  private initialEdgeGlowEnabled = false;
-  private initialEdgeGlowIntensity = 0.8;
-  private initialEdgeGlowThreshold = 0.15;
-  private initialHexGridEnabled = false;
-  private initialHexGridScale = 24.0;
-  private initialBarrelDistortionEnabled = false;
-  private initialBarrelCurvature = 0.15;
-  private initialPixelationEnabled = false;
-  private initialPixelSize = 6.0;
-  private initialVhsDistortionEnabled = false;
-  private initialVhsTapeNoise = 0.4;
-  private initialPrismaticDispersionEnabled = false;
-  private initialPrismaticSpread = 0.015;
   
   @state() cameraRotX = 0;
   @state() cameraRotY = 0;
@@ -622,43 +667,7 @@ export class GdmLiveAudio extends LitElement {
   @state() private showCinemaToast = false;
   private hasShownCinemaToastThisSession = false;
   
-  @state() private initialMasterEffectsEnabled = true;
 
-  @state() private initialReverbState = false;
-  @state() private initialDelayState = false;
-  @state() private initialFlangerState = false;
-  @state() private initialParticleSize = 0.05;
-  @state() private initialParticleSpeed = 1.0;
-  @state() private initialParticleShape = 'saturn';
-  @state() private initialVisualizerShape = 'sphere';
-  @state() private initialVisualizerSize = 2.0;
-  @state() private initialVisualizerSpeed = 1.0;
-  @state() private initialBloomIntensity = 0.5;
-  @state() private initialBloomRadius = 0.35;
-  @state() private initialBloomThreshold = 0.25;
-  @state() private initialTheme: keyof typeof THEMES | 'custom' = 'cyberware';
-  @state() private initialCustomThemeColors = ['#00aaff', '#ff2a2a', '#00ff7f', '#ffae00', '#cc55ff', '#ffd700', '#00fca1', '#ff00c8'];
-  @state() private initialSeparateCustomColors = false;
-  @state() private initialCustomMainColor = '#00aaff';
-  @state() private initialCustomParticleColor = '#ff2a2a';
-  @state() private initialShowParticles = true;
-  @state() private initialShowMainVisualizer = true;
-  @state() private initialGlobalScale = 1.0;
-  @state() private initialEnableMicrophone = false;
-  @state() private initialEnableDesktopAudio = false;
-  @state() private initialActivateWord = 'computer';
-  @state() private initialSleepCommandWord = 'standby';
-  @state() private initialOfflineMode = false;
-  @state() private initialAfterimageEnabled = false;
-  @state() private initialAfterimageStrength = 0.85;
-  @state() private initialChromaticAberrationEnabled = false;
-  @state() private initialChromaticAberrationIntensity = 0.005;
-  @state() private initialMorphingEnabled = false;
-  @state() private initialMorphingIntensity = 1.0;
-  @state() private initialFilmGrainEnabled = false;
-  @state() private initialFilmGrainIntensity = 0.35;
-  @state() private initialGlowPulseStrength = 0.0;
-  @state() private initialThemeTransitionSpeed = 1.0;
   @state() metalness = 0.1;
   @state() roughness = 0.7;
   @state() rotationSpeed = 1.0;
@@ -695,16 +704,6 @@ export class GdmLiveAudio extends LitElement {
   @state() customModelStatus: string | null = null;
   @state() customModelError: string | null = null;
 
-  @state() private initialMetalness = 0.1;
-  @state() private initialRoughness = 0.7;
-  @state() private initialRotationSpeed = 1.0;
-  @state() private initialRotationLocked = true;
-  @state() private initialAutoPanEnabled = true;
-  @state() private initialAutoPanSpeed = 1.0;
-  @state() private initialDirectionalLightIntensity = 1.2;
-  @state() private initialAmbientLightIntensity = 0.15;
-  @state() private initialWakeWord = 'Activate command protocol';
-  @state() private initialSleepWord = 'Goodbye';
 
   // Fix: The title property from grounding chunks can be optional. Update type.
   @state() private searchCitations: {web: {uri: string; title?: string}}[] = [];
@@ -963,8 +962,6 @@ export class GdmLiveAudio extends LitElement {
   @state() private audioDevices: MediaDeviceInfo[] = [];
   @state() private selectedMicAudioDeviceId = '';
   @state() private selectedDesktopAudioDeviceId = '';
-  private initialSelectedMicAudioDeviceId = '';
-  private initialSelectedDesktopAudioDeviceId = '';
   @state() private micPermissionState: 'prompt' | 'granted' | 'denied' | 'unknown' = 'unknown';
   @state() private isRequestingMicPermission = false;
   @state() private micPermissionError = '';
@@ -980,6 +977,21 @@ export class GdmLiveAudio extends LitElement {
   private restartMicTimer: any = null;
   private messageQueuePromise: Promise<void> = Promise.resolve();
   private keepAliveInterval: any = null;
+  // A typed message sent during a voice call while a turn was
+  // generating (Dec 27, 2026): its user entry is already in the
+  // chat; this holds the payload until the running turn finishes
+  // and drainQueuedChatSend dispatches it through the same
+  // pipeline. One held message at a time.
+  private queuedChatSend: {
+    text: string;
+    attachments: Array<{
+      data?: string;
+      fileUri?: string;
+      mimeType: string;
+      name: string;
+      type: 'image' | 'video' | 'audio' | 'file';
+    }>;
+  } | null = null;
 
   // Noise gate parameters to prevent Live API VAD from lingering
   @state() micSensitivity = 85; 
@@ -1000,40 +1012,32 @@ export class GdmLiveAudio extends LitElement {
   private flangerWetGain: GainNode;
 
   static styles = css`
-    :host {
+:host {
       font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
       color: var(--text-primary, #f1f5f9);
       -webkit-tap-highlight-color: transparent;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
-
-    /* Unified Sleek Custom Scrollbars */
-    *::-webkit-scrollbar {
+/* Unified Sleek Custom Scrollbars */
+*::-webkit-scrollbar {
       width: 6px;
       height: 6px;
     }
-    *::-webkit-scrollbar-track {
+*::-webkit-scrollbar-track {
       background: rgba(0, 0, 0, 0.15);
       border-radius: 3px;
     }
-    *::-webkit-scrollbar-thumb {
+*::-webkit-scrollbar-thumb {
       background: rgba(255, 255, 255, 0.15);
       border-radius: 3px;
       border: 1px solid transparent;
       transition: background-color 0.2s;
     }
-    *::-webkit-scrollbar-thumb:hover {
+*::-webkit-scrollbar-thumb:hover {
       background: rgba(0, 170, 255, 0.5);
     }
-
-    .live-audio-container {
-      position: absolute;
-      inset: 0;
-      height: 100%;
-    }
-
-    .hud {
+.hud {
       position: absolute;
       bottom: 0;
       left: 0;
@@ -1051,38 +1055,7 @@ export class GdmLiveAudio extends LitElement {
       transition: opacity 0.5s ease-in-out;
       pointer-events: none;
     }
-
-    .status-display {
-      display: flex;
-      align-items: flex-start;
-      gap: 12px;
-      pointer-events: auto;
-    }
-
-    .status-text-container {
-      display: flex;
-      flex-direction: column;
-      padding-top: 2px; /* Align text better with indicator */
-    }
-
-    .status-text-container span {
-      font-size: 0.9rem;
-      font-weight: 500;
-      color: var(--text-primary);
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-
-    .error-message {
-      color: #ff4141;
-      font-size: 0.8rem;
-      font-weight: 400;
-      text-transform: none;
-      letter-spacing: normal;
-      margin-top: 4px;
-    }
-
-    .status-indicator {
+.status-indicator {
       width: 12px;
       height: 12px;
       border-radius: 50%;
@@ -1091,29 +1064,24 @@ export class GdmLiveAudio extends LitElement {
       transition: background-color 0.3s, box-shadow 0.3s;
       margin-top: 4px; /* Align with first line of text */
     }
-
-    .status-indicator.listening {
+.status-indicator.listening {
       animation: pulse-blue 2s infinite;
     }
-
-    .status-indicator.recording {
+.status-indicator.recording {
       background-color: #ff4141;
       box-shadow: 0 0 12px #ff4141;
     }
-
-    .status-indicator.speaking {
+.status-indicator.speaking {
       background-color: #ffb800;
       box-shadow: 0 0 12px #ffb800;
       animation: pulse-yellow 1.5s infinite;
     }
-
-    .status-indicator.switching {
+.status-indicator.switching {
       background-color: #a855f7;
       box-shadow: 0 0 12px #a855f7;
       animation: pulse-purple 1s infinite;
     }
-
-    @keyframes pulse-blue {
+@keyframes pulse-blue {
       0%,
       100% {
         transform: scale(1);
@@ -1124,8 +1092,7 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0.7;
       }
     }
-
-    @keyframes pulse-purple {
+@keyframes pulse-purple {
       0%,
       100% {
         transform: scale(1);
@@ -1136,8 +1103,7 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0.6;
       }
     }
-
-    @keyframes pulse-yellow {
+@keyframes pulse-yellow {
       0%,
       100% {
         transform: scale(1);
@@ -1148,62 +1114,57 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0.8;
       }
     }
-
-    .hud-actions {
+.hud-actions {
       position: relative;
       display: flex;
       justify-content: flex-end;
       pointer-events: auto;
     }
-
-    .actions-container {
+.actions-container {
       position: relative;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
     }
-
-    .actions-menu {
+.actions-menu {
       display: flex;
       flex-direction: column;
       gap: 12px;
       margin-bottom: 16px;
       align-items: flex-end;
     }
-
-    .actions-menu .hud-button {
+.actions-menu .hud-button {
       opacity: 0;
       transform: translateY(20px) scale(0.8);
       pointer-events: none;
       transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1),
         transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
     }
-    .actions-menu.expanded .hud-button {
+.actions-menu.expanded .hud-button {
       opacity: 1;
       transform: translateY(0) scale(1);
       pointer-events: auto;
     }
-    /* Staggered animation, from bottom to top (in visual order) */
-    .actions-menu.expanded .hud-button:nth-last-child(1) {
+/* Staggered animation, from bottom to top (in visual order) */
+.actions-menu.expanded .hud-button:nth-last-child(1) {
       transition-delay: 0.2s;
     }
-    .actions-menu.expanded .hud-button:nth-last-child(2) {
+.actions-menu.expanded .hud-button:nth-last-child(2) {
       transition-delay: 0.16s;
     }
-    .actions-menu.expanded .hud-button:nth-last-child(3) {
+.actions-menu.expanded .hud-button:nth-last-child(3) {
       transition-delay: 0.12s;
     }
-    .actions-menu.expanded .hud-button:nth-last-child(4) {
+.actions-menu.expanded .hud-button:nth-last-child(4) {
       transition-delay: 0.08s;
     }
-    .actions-menu.expanded .hud-button:nth-last-child(5) {
+.actions-menu.expanded .hud-button:nth-last-child(5) {
       transition-delay: 0.04s;
     }
-    .actions-menu.expanded .hud-button:nth-last-child(6) {
+.actions-menu.expanded .hud-button:nth-last-child(6) {
       transition-delay: 0s;
     }
-
-    .actions-toggle-button {
+.actions-toggle-button {
       width: 48px;
       height: 48px;
       background: transparent;
@@ -1218,21 +1179,20 @@ export class GdmLiveAudio extends LitElement {
         border-color 0.2s;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
     }
-    .actions-toggle-button:hover {
+.actions-toggle-button:hover {
       transform: scale(1.05);
       background-color: var(--glow-color-faded);
       border-color: var(--glow-color);
     }
-    .actions-toggle-button svg {
+.actions-toggle-button svg {
       width: 28px;
       height: 28px;
       transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
     }
-    .actions-toggle-button.expanded svg {
+.actions-toggle-button.expanded svg {
       transform: rotate(45deg);
     }
-
-    .hud-button {
+.hud-button {
       width: 44px;
       height: 44px;
       background: transparent;
@@ -1245,31 +1205,26 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 50%;
       transition: background-color 0.2s, border-color 0.2s, color 0.2s;
     }
-
-    .hud-button:hover:not(:disabled) {
+.hud-button:hover:not(:disabled) {
       background-color: var(--glow-color-faded);
       border-color: var(--glow-color);
     }
-
-    .hud-button:disabled {
+.hud-button:disabled {
       opacity: 0.4;
       cursor: not-allowed;
     }
-
-    .hud-button.active {
+.hud-button.active {
       background-color: var(--glow-color);
       border-color: var(--glow-color);
       color: #000;
     }
-
-    .hud-button.continuous {
+.hud-button.continuous {
       background-color: #34c759;
       border-color: #34c759;
       color: #000;
       animation: hud-mic-pulse-green 1.5s infinite ease-in-out;
     }
-
-    @keyframes hud-mic-pulse-green {
+@keyframes hud-mic-pulse-green {
       0% {
         box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.4);
       }
@@ -1280,33 +1235,11 @@ export class GdmLiveAudio extends LitElement {
         box-shadow: 0 0 0 0 rgba(52, 199, 89, 0);
       }
     }
-
-    .hud-button svg {
+.hud-button svg {
       width: 24px;
       height: 24px;
     }
-
-    .settings-overlay {
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.65);
-      z-index: 150;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      opacity: 0;
-      visibility: hidden;
-      transition: opacity 0.25s ease, visibility 0.25s ease;
-    }
-
-    .settings-overlay.open {
-      opacity: 1;
-      visibility: visible;
-    }
-
-    .avatar-popup-overlay {
+.avatar-popup-overlay {
       position: fixed;
       inset: 0;
       background: rgba(0, 0, 0, 0.65);
@@ -1317,8 +1250,7 @@ export class GdmLiveAudio extends LitElement {
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
     }
-
-    .avatar-popup-card {
+.avatar-popup-card {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -1332,35 +1264,14 @@ export class GdmLiveAudio extends LitElement {
       border: 1px solid var(--border-color-hover, rgba(255, 255, 255, 0.14));
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75), 0 0 32px var(--glow-color-faded, rgba(0, 170, 255, 0.12));
     }
-
-    .avatar-popup-name {
+.avatar-popup-name {
       font-size: 1.35rem;
       font-weight: 700;
       letter-spacing: 0.2px;
       text-align: center;
       word-break: break-word;
     }
-
-    .settings-modal {
-      display: flex;
-      flex-direction: column;
-      background: var(--background-secondary, #0e111a);
-      color: var(--text-primary, #f1f5f9);
-      border-radius: 16px;
-      width: 94%;
-      max-width: 1180px;
-      font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
-      border: 1px solid var(--border-color-hover, rgba(255, 255, 255, 0.14));
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75), 0 0 32px var(--glow-color-faded, rgba(0, 170, 255, 0.12));
-      height: 90vh;
-      min-height: 440px;
-      max-height: 94vh;
-      overflow: hidden;
-      transform: scale(0.97);
-      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s ease;
-    }
-
-    .settings-workspace-surface {
+.settings-workspace-surface {
       width: 100%;
       height: 100%;
       display: flex;
@@ -1368,16 +1279,14 @@ export class GdmLiveAudio extends LitElement {
       background: var(--background-primary, #08090d);
       overflow: hidden;
     }
-
-    .settings-modal-body {
+.settings-modal-body {
       display: flex;
       flex: 1;
       height: 100%;
       min-height: 0;
       overflow: hidden;
     }
-
-    .settings-modal-footer {
+.settings-modal-footer {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -1389,12 +1298,7 @@ export class GdmLiveAudio extends LitElement {
       gap: 12px;
       z-index: 10;
     }
-
-    .settings-overlay.open .settings-modal {
-      transform: none;
-    }
-
-    .settings-nav {
+.settings-nav {
       padding: 18px 14px;
       border-right: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
       background: var(--background-surface, #131722);
@@ -1405,15 +1309,13 @@ export class GdmLiveAudio extends LitElement {
       gap: 14px;
       box-sizing: border-box;
     }
-
-    .config-actions {
+.config-actions {
       display: flex;
       gap: 10px;
       align-items: center;
       flex-wrap: wrap;
     }
-
-    .config-btn {
+.config-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -1430,24 +1332,20 @@ export class GdmLiveAudio extends LitElement {
       letter-spacing: 0.2px;
       user-select: none;
     }
-    
-    .config-btn:hover {
+.config-btn:hover {
       background: rgba(255, 255, 255, 0.09);
       border-color: var(--border-color-hover, rgba(255, 255, 255, 0.22));
       color: #ffffff;
       transform: translateY(-1px);
     }
-
-    .config-btn:active {
+.config-btn:active {
       transform: translateY(0);
     }
-
-    .settings-nav-header {
+.settings-nav-header {
       padding: 0 4px 16px 4px;
       border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
     }
-
-    .settings-nav-header h2 {
+.settings-nav-header h2 {
       margin: 0;
       font-size: 1.05rem;
       letter-spacing: 0.2px;
@@ -1457,15 +1355,13 @@ export class GdmLiveAudio extends LitElement {
       align-items: center;
       gap: 10px;
     }
-
-    .settings-nav-header span {
+.settings-nav-header span {
       font-size: 0.76rem;
       color: var(--text-secondary, #94a3b8);
       margin-top: 4px;
       display: block;
     }
-
-    .settings-nav ul {
+.settings-nav ul {
       list-style: none;
       padding: 0;
       margin: 0;
@@ -1474,8 +1370,7 @@ export class GdmLiveAudio extends LitElement {
       gap: 6px;
       flex: 1;
     }
-
-    .settings-nav-item-btn {
+.settings-nav-item-btn {
       width: 100%;
       padding: 10px 12px;
       background: transparent;
@@ -1492,22 +1387,19 @@ export class GdmLiveAudio extends LitElement {
       position: relative;
       user-select: none;
     }
-
-    .settings-nav-item-btn:hover {
+.settings-nav-item-btn:hover {
       color: #ffffff;
       background-color: rgba(255, 255, 255, 0.05);
       border-color: rgba(255, 255, 255, 0.08);
     }
-
-    .settings-nav-item-btn.active {
+.settings-nav-item-btn.active {
       color: #ffffff;
       font-weight: 600;
       background: var(--glow-color-subtle, rgba(0, 170, 255, 0.12));
       border-color: var(--glow-color-faded, rgba(0, 170, 255, 0.35));
       box-shadow: 0 2px 12px rgba(0, 170, 255, 0.15);
     }
-
-    .settings-nav-item-btn.active::before {
+.settings-nav-item-btn.active::before {
       content: '';
       position: absolute;
       left: -2px;
@@ -1518,13 +1410,11 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 2px;
       box-shadow: 0 0 8px var(--glow-color, #00aaff);
     }
-
-    .settings-nav-item-btn.active .nav-icon {
+.settings-nav-item-btn.active .nav-icon {
       background: var(--glow-color-faded, rgba(0, 170, 255, 0.25));
       color: var(--glow-color, #00aaff);
     }
-
-    .nav-icon {
+.nav-icon {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1537,30 +1427,26 @@ export class GdmLiveAudio extends LitElement {
       font-size: 1.15rem;
       transition: all 0.2s;
     }
-
-    .nav-label-group {
+.nav-label-group {
       display: flex;
       flex-direction: column;
       gap: 2px;
       min-width: 0;
     }
-
-    .nav-label {
+.nav-label {
       font-size: 0.88rem;
       line-height: 1.2;
       color: #ffffff;
       font-weight: 600;
     }
-
-    .nav-desc {
+.nav-desc {
       font-size: 0.72rem;
       color: var(--text-secondary, #94a3b8);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
-    .settings-content {
+.settings-content {
       flex-grow: 1;
       padding: 28px 36px;
       overflow-y: auto;
@@ -1571,8 +1457,7 @@ export class GdmLiveAudio extends LitElement {
       scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
       background: var(--background-primary, #08090d);
     }
-
-    .settings-content.interface-content-layout {
+.settings-content.interface-content-layout {
       padding: 0;
       overflow: hidden;
       display: flex;
@@ -1580,17 +1465,14 @@ export class GdmLiveAudio extends LitElement {
       height: 100%;
       gap: 0;
     }
-
-    .settings-content::-webkit-scrollbar {
+.settings-content::-webkit-scrollbar {
       width: 6px;
     }
-
-    .settings-content::-webkit-scrollbar-thumb {
+.settings-content::-webkit-scrollbar-thumb {
       background: rgba(255, 255, 255, 0.18);
       border-radius: 3px;
     }
-
-    .settings-tab-banner {
+.settings-tab-banner {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -1600,8 +1482,7 @@ export class GdmLiveAudio extends LitElement {
       flex-wrap: wrap;
       gap: 14px;
     }
-
-    .settings-tab-banner-info h3 {
+.settings-tab-banner-info h3 {
       margin: 0 0 6px 0;
       font-size: 1.35rem;
       font-weight: 700;
@@ -1611,16 +1492,14 @@ export class GdmLiveAudio extends LitElement {
       gap: 10px;
       letter-spacing: -0.2px;
     }
-
-    .settings-tab-banner-info p {
+.settings-tab-banner-info p {
       margin: 0;
       font-size: 0.86rem;
       color: var(--text-secondary, #94a3b8);
       line-height: 1.45;
       max-width: 680px;
     }
-
-    .settings-header-badge {
+.settings-header-badge {
       display: inline-flex;
       align-items: center;
       gap: 7px;
@@ -1634,22 +1513,13 @@ export class GdmLiveAudio extends LitElement {
       letter-spacing: 0.3px;
       white-space: nowrap;
     }
-
-    .settings-modal form {
-      display: flex;
-      flex-direction: column;
-      gap: 22px;
-      flex-grow: 1;
-    }
-
-    .settings-filter-pills {
+.settings-filter-pills {
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
       padding-bottom: 2px;
     }
-
-    .settings-filter-pill {
+.settings-filter-pill {
       background: var(--background-surface, #131722);
       border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
       color: var(--text-secondary, #94a3b8);
@@ -1664,21 +1534,18 @@ export class GdmLiveAudio extends LitElement {
       gap: 6px;
       user-select: none;
     }
-
-    .settings-filter-pill:hover {
+.settings-filter-pill:hover {
       background: rgba(255, 255, 255, 0.08);
       color: #ffffff;
       border-color: var(--border-color-hover, rgba(255, 255, 255, 0.2));
     }
-
-    .settings-filter-pill.active {
+.settings-filter-pill.active {
       background: var(--glow-color-faded, rgba(0, 170, 255, 0.2));
       color: var(--glow-color, #00aaff);
       border-color: var(--glow-color, #00aaff);
       box-shadow: 0 0 12px var(--glow-color-faded, rgba(0, 170, 255, 0.25));
     }
-
-    .form-section {
+.form-section {
       display: flex;
       flex-direction: column;
       gap: 16px;
@@ -1690,13 +1557,11 @@ export class GdmLiveAudio extends LitElement {
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
       transition: border-color 0.2s, box-shadow 0.2s;
     }
-
-    .form-section:hover {
+.form-section:hover {
       border-color: var(--border-color-hover, rgba(255, 255, 255, 0.15));
       box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
     }
-
-    .form-section-header {
+.form-section-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -1705,8 +1570,7 @@ export class GdmLiveAudio extends LitElement {
       flex-wrap: wrap;
       gap: 10px;
     }
-
-    .form-section-title {
+.form-section-title {
       font-size: 0.92rem;
       color: #ffffff;
       letter-spacing: 0.2px;
@@ -1716,8 +1580,7 @@ export class GdmLiveAudio extends LitElement {
       align-items: center;
       gap: 9px;
     }
-
-    .form-section-title span.section-icon {
+.form-section-title span.section-icon {
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -1728,41 +1591,45 @@ export class GdmLiveAudio extends LitElement {
       color: var(--glow-color, #00aaff);
       font-size: 0.95rem;
     }
-
-    .form-grid {
+.form-grid {
       display: grid;
       grid-template-columns: 1fr;
       gap: 14px;
     }
-
-    .form-grid-2 {
+.form-grid-2 {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 16px;
-      align-items: start;
+      /* stretch (was: start) so paired fields share the row height —
+         see the paired-field alignment rule below .form-field. */
+      align-items: stretch;
     }
-
-    .form-field {
+.form-field {
       display: flex;
       flex-direction: column;
       justify-content: flex-start;
       align-items: stretch;
       gap: 6px;
     }
-
-    .setting-desc {
+/* Paired-field alignment (Dec 27, 2026): inside a two-column row the
+   fields stretch to a shared height and each field's control — in
+   this pattern always its last element (input / select / textarea /
+   control row) — anchors to the shared bottom line, so uneven label
+   or description wrapping can no longer stagger paired inputs. */
+.form-grid-2 .form-field > :last-child {
+      margin-top: auto;
+    }
+.setting-desc {
       font-size: 0.8rem;
       color: var(--text-secondary, #94a3b8);
       margin-top: 0;
       margin-bottom: 4px;
       line-height: 1.48;
     }
-
-    .setting-desc strong {
+.setting-desc strong {
       color: #f1f5f9;
     }
-
-    .setting-desc code {
+.setting-desc code {
       background: rgba(0, 170, 255, 0.1);
       color: var(--glow-color, #00aaff);
       padding: 1px 5px;
@@ -1771,8 +1638,7 @@ export class GdmLiveAudio extends LitElement {
       font-size: 0.78rem;
       border: 1px solid rgba(0, 170, 255, 0.2);
     }
-
-    .form-field label {
+.form-field label {
       font-weight: 600;
       font-size: 0.88rem;
       color: #f1f5f9;
@@ -1782,8 +1648,7 @@ export class GdmLiveAudio extends LitElement {
       justify-content: space-between;
       letter-spacing: 0.1px;
     }
-    
-    .form-field-toggle {
+.form-field-toggle {
       display: flex;
       flex-direction: row;
       justify-content: space-between;
@@ -1796,14 +1661,12 @@ export class GdmLiveAudio extends LitElement {
       gap: 18px;
       transition: background 0.2s, border-color 0.2s;
     }
-
-    .form-field-toggle:hover {
+.form-field-toggle:hover {
       background: rgba(255, 255, 255, 0.045);
       border-color: var(--border-color-hover, rgba(255, 255, 255, 0.14));
     }
-
-    /* Comprehensive Dark Themed Form Controls in Settings & Workspaces */
-    #activate-word-input,
+/* Comprehensive Dark Themed Form Controls in Settings & Workspaces */
+#activate-word-input,
     #sleep-word-input,
     #new-mcp-name,
     #new-mcp-url,
@@ -1814,15 +1677,6 @@ export class GdmLiveAudio extends LitElement {
     #vis-shape-select,
     #particle-shape-select,
     #term-pos-select,
-    .settings-modal input[type='text'],
-    .settings-modal input[type='search'],
-    .settings-modal input[type='password'],
-    .settings-modal input[type='number'],
-    .settings-modal input[type='email'],
-    .settings-modal input[type='url'],
-    .settings-modal input:not([type]),
-    .settings-modal textarea,
-    .settings-modal select,
     .settings-workspace-surface input[type='text'],
     .settings-workspace-surface input[type='search'],
     .settings-workspace-surface input[type='password'],
@@ -1875,28 +1729,18 @@ export class GdmLiveAudio extends LitElement {
       color-scheme: dark !important;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25) !important;
     }
-
-    .settings-modal textarea,
-    .settings-workspace-surface textarea,
+.settings-workspace-surface textarea,
     .settings-content textarea,
     .form-section textarea,
     .form-field textarea {
       height: auto !important;
       min-height: 80px !important;
     }
-
-    #activate-word-input:hover,
+#activate-word-input:hover,
     #sleep-word-input:hover,
     #new-mcp-name:hover,
     #new-mcp-url:hover,
     #piper-voice-select:hover,
-    .settings-modal input[type='text']:hover,
-    .settings-modal input[type='search']:hover,
-    .settings-modal input[type='password']:hover,
-    .settings-modal input[type='number']:hover,
-    .settings-modal input:not([type]):hover,
-    .settings-modal textarea:hover,
-    .settings-modal select:hover,
     .settings-workspace-surface input:hover,
     .settings-workspace-surface textarea:hover,
     .settings-workspace-surface select:hover,
@@ -1912,21 +1756,11 @@ export class GdmLiveAudio extends LitElement {
       border-color: rgba(255, 255, 255, 0.25) !important;
       background-color: #171d2b !important;
     }
-
-    #activate-word-input:focus,
+#activate-word-input:focus,
     #sleep-word-input:focus,
     #new-mcp-name:focus,
     #new-mcp-url:focus,
     #piper-voice-select:focus,
-    .settings-modal input[type='text']:focus,
-    .settings-modal input[type='search']:focus,
-    .settings-modal input[type='password']:focus,
-    .settings-modal input[type='number']:focus,
-    .settings-modal input[type='email']:focus,
-    .settings-modal input[type='url']:focus,
-    .settings-modal input:not([type]):focus,
-    .settings-modal textarea:focus,
-    .settings-modal select:focus,
     .settings-workspace-surface input:focus,
     .settings-workspace-surface textarea:focus,
     .settings-workspace-surface select:focus,
@@ -1944,10 +1778,7 @@ export class GdmLiveAudio extends LitElement {
       background-color: #0d121f !important;
       box-shadow: 0 0 0 1.5px var(--glow-color, #00aaff), 0 0 14px var(--glow-color-faded, rgba(0, 170, 255, 0.28)) !important;
     }
-
-    .settings-modal input::placeholder,
-    .settings-modal textarea::placeholder,
-    .settings-workspace-surface input::placeholder,
+.settings-workspace-surface input::placeholder,
     .settings-workspace-surface textarea::placeholder,
     .settings-content input::placeholder,
     .settings-content textarea::placeholder,
@@ -1957,18 +1788,13 @@ export class GdmLiveAudio extends LitElement {
     .form-field textarea::placeholder {
       color: rgba(148, 163, 184, 0.55);
     }
-
-    .settings-modal input:-webkit-autofill,
-    .settings-modal textarea:-webkit-autofill,
-    .settings-workspace-surface input:-webkit-autofill,
+.settings-workspace-surface input:-webkit-autofill,
     .settings-content input:-webkit-autofill {
       -webkit-text-fill-color: #ffffff !important;
       -webkit-box-shadow: 0 0 0px 1000px #131722 inset !important;
       transition: background-color 5000s ease-in-out 0s !important;
     }
-
-    .settings-modal select,
-    .settings-workspace-surface select,
+.settings-workspace-surface select,
     .settings-content select,
     .form-section select,
     .form-field select {
@@ -1980,9 +1806,7 @@ export class GdmLiveAudio extends LitElement {
       padding-right: 38px;
       cursor: pointer;
     }
-
-    .settings-modal select option,
-    .settings-workspace-surface select option,
+.settings-workspace-surface select option,
     .settings-content select option,
     .form-section select option,
     .form-field select option,
@@ -1992,9 +1816,7 @@ export class GdmLiveAudio extends LitElement {
       padding: 10px 14px !important;
       font-size: 0.88rem !important;
     }
-
-    .settings-modal select optgroup,
-    .settings-workspace-surface select optgroup,
+.settings-workspace-surface select optgroup,
     .settings-content select optgroup,
     .form-section select optgroup,
     .form-field select optgroup,
@@ -2003,9 +1825,7 @@ export class GdmLiveAudio extends LitElement {
       color: var(--glow-color, #00aaff) !important;
       font-weight: 700 !important;
     }
-
-    .settings-modal input[type='color'],
-    .settings-workspace-surface input[type='color'],
+.settings-workspace-surface input[type='color'],
     .settings-content input[type='color'],
     .form-section input[type='color'],
     .form-field input[type='color'] {
@@ -2022,46 +1842,35 @@ export class GdmLiveAudio extends LitElement {
       box-sizing: border-box;
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
-
-    .settings-modal input[type='color']:hover,
-    .settings-content input[type='color']:hover {
+.settings-content input[type='color']:hover {
       border-color: rgba(255, 255, 255, 0.3) !important;
     }
-
-    .settings-modal input[type='color']:focus,
-    .settings-content input[type='color']:focus {
+.settings-content input[type='color']:focus {
       border-color: var(--glow-color, #00aaff) !important;
       box-shadow: 0 0 0 1.5px var(--glow-color, #00aaff), 0 0 12px var(--glow-color-faded, rgba(0, 170, 255, 0.3)) !important;
     }
-
-    .settings-modal input[type='color']::-webkit-color-swatch-wrapper,
-    .settings-workspace-surface input[type='color']::-webkit-color-swatch-wrapper,
+.settings-workspace-surface input[type='color']::-webkit-color-swatch-wrapper,
     .settings-content input[type='color']::-webkit-color-swatch-wrapper,
     .form-section input[type='color']::-webkit-color-swatch-wrapper,
     .form-field input[type='color']::-webkit-color-swatch-wrapper {
       padding: 0;
       border-radius: 5px;
     }
-
-    .settings-modal input[type='color']::-webkit-color-swatch,
-    .settings-workspace-surface input[type='color']::-webkit-color-swatch,
+.settings-workspace-surface input[type='color']::-webkit-color-swatch,
     .settings-content input[type='color']::-webkit-color-swatch,
     .form-section input[type='color']::-webkit-color-swatch,
     .form-field input[type='color']::-webkit-color-swatch {
       border: 1px solid rgba(255, 255, 255, 0.2);
       border-radius: 5px;
     }
-
-    .settings-modal input[type='color']::-moz-color-swatch,
-    .settings-workspace-surface input[type='color']::-moz-color-swatch,
+.settings-workspace-surface input[type='color']::-moz-color-swatch,
     .settings-content input[type='color']::-moz-color-swatch,
     .form-section input[type='color']::-moz-color-swatch,
     .form-field input[type='color']::-moz-color-swatch {
       border: 1px solid rgba(255, 255, 255, 0.2);
       border-radius: 5px;
     }
-
-    .form-field-toggle label {
+.form-field-toggle label {
       width: auto;
       flex-grow: 1;
       cursor: pointer;
@@ -2069,8 +1878,7 @@ export class GdmLiveAudio extends LitElement {
       color: #ffffff;
       font-size: 0.88rem;
     }
-
-    input[role='switch'] {
+input[role='switch'] {
       appearance: none;
       width: 44px;
       height: 24px;
@@ -2083,8 +1891,7 @@ export class GdmLiveAudio extends LitElement {
       flex-shrink: 0;
       outline: none;
     }
-
-    input[role='switch']::before {
+input[role='switch']::before {
       content: '';
       position: absolute;
       top: 2px;
@@ -2096,19 +1903,16 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.25s cubic-bezier(0.4, 0.0, 0.2, 1);
       box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
     }
-
-    input[role='switch']:checked {
+input[role='switch']:checked {
       background: var(--glow-color-faded, rgba(0, 170, 255, 0.35));
       border-color: var(--glow-color, #00aaff);
     }
-
-    input[role='switch']:checked::before {
+input[role='switch']:checked::before {
       transform: translateX(20px);
       background: var(--glow-color, #00aaff);
       box-shadow: 0 0 10px var(--glow-color, #00aaff);
     }
-
-    .slider-container {
+.slider-container {
       display: flex;
       align-items: center;
       gap: 14px;
@@ -2121,8 +1925,7 @@ export class GdmLiveAudio extends LitElement {
       flex-grow: 1;
       min-width: 0;
     }
-
-    .slider-val-badge {
+.slider-val-badge {
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -2138,8 +1941,7 @@ export class GdmLiveAudio extends LitElement {
       text-align: center;
       flex-shrink: 0;
     }
-    
-    .slider-container input[type='range'] {
+.slider-container input[type='range'] {
       flex-grow: 1;
       height: 24px;
       appearance: none;
@@ -2147,10 +1949,10 @@ export class GdmLiveAudio extends LitElement {
       cursor: pointer;
       margin: 0;
     }
-    .slider-container input[type='range']:focus {
+.slider-container input[type='range']:focus {
       outline: none;
     }
-    .slider-container input[type='range']::-webkit-slider-runnable-track {
+.slider-container input[type='range']::-webkit-slider-runnable-track {
       width: 100%;
       height: 5px;
       cursor: pointer;
@@ -2159,10 +1961,10 @@ export class GdmLiveAudio extends LitElement {
       transition: background 0.2s;
       margin: 9px 0;
     }
-    .slider-container input[type='range']:hover::-webkit-slider-runnable-track {
+.slider-container input[type='range']:hover::-webkit-slider-runnable-track {
       background: rgba(255, 255, 255, 0.25);
     }
-    .slider-container input[type='range']::-webkit-slider-thumb {
+.slider-container input[type='range']::-webkit-slider-thumb {
       appearance: none;
       width: 18px;
       height: 18px;
@@ -2175,7 +1977,7 @@ export class GdmLiveAudio extends LitElement {
       box-sizing: border-box;
       transition: transform 0.15s cubic-bezier(0.4, 0.0, 0.2, 1), box-shadow 0.15s;
     }
-    .slider-container input[type='range']::-moz-range-track {
+.slider-container input[type='range']::-moz-range-track {
       width: 100%;
       height: 5px;
       cursor: pointer;
@@ -2183,7 +1985,7 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 3px;
       transition: background 0.2s;
     }
-    .slider-container input[type='range']::-moz-range-thumb {
+.slider-container input[type='range']::-moz-range-thumb {
       appearance: none;
       width: 16px;
       height: 16px;
@@ -2195,22 +1997,20 @@ export class GdmLiveAudio extends LitElement {
       box-sizing: content-box;
       transition: transform 0.15s cubic-bezier(0.4, 0.0, 0.2, 1), box-shadow 0.15s;
     }
-    .slider-container input[type='range']::-webkit-slider-thumb:hover {
+.slider-container input[type='range']::-webkit-slider-thumb:hover {
       transform: scale(1.25);
       box-shadow: 0 0 16px var(--glow-color, #00aaff);
     }
-    .slider-container input[type='range']::-webkit-slider-thumb:hover {
+.slider-container input[type='range']::-webkit-slider-thumb:hover {
       transform: scale(1.25);
       box-shadow: 0 0 16px var(--glow-color, #00aaff);
     }
-
-    .settings-actions {
+.settings-actions {
       display: flex;
       gap: 12px;
       align-items: center;
     }
-
-    .settings-actions button {
+.settings-actions button {
       padding: 9px 18px;
       border-radius: 8px;
       border: 1px solid transparent;
@@ -2226,38 +2026,34 @@ export class GdmLiveAudio extends LitElement {
       gap: 6px;
       user-select: none;
     }
-
-    .settings-actions .cancel-btn {
+.settings-actions .cancel-btn {
       background: rgba(255, 255, 255, 0.05);
       border-color: var(--border-color, rgba(255, 255, 255, 0.12));
       color: var(--text-secondary, #94a3b8);
     }
-    .settings-actions .cancel-btn:hover {
+.settings-actions .cancel-btn:hover {
       background: rgba(255, 255, 255, 0.1);
       color: var(--text-primary, #ffffff);
       border-color: var(--border-color-hover, rgba(255, 255, 255, 0.2));
     }
-
-    .settings-actions .save-btn {
+.settings-actions .save-btn {
       background: var(--glow-color-faded, rgba(0, 170, 255, 0.2));
       color: var(--glow-color, #00aaff);
       border-color: var(--glow-color, #00aaff);
       box-shadow: 0 0 15px rgba(0, 170, 255, 0.2) inset;
     }
-    .settings-actions .save-btn:hover {
+.settings-actions .save-btn:hover {
       background: var(--glow-color, #00aaff);
       color: #000000;
       box-shadow: 0 0 20px var(--glow-color-faded, rgba(0, 170, 255, 0.4));
       border-color: transparent;
     }
-
-    .theme-selector {
+.theme-selector {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
       gap: 12px;
     }
-
-    .theme-option {
+.theme-option {
       display: flex;
       align-items: center;
       gap: 12px;
@@ -2269,34 +2065,29 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.2s ease;
       text-align: left;
     }
-
-    .theme-option:hover {
+.theme-option:hover {
       border-color: var(--text-secondary, rgba(255, 255, 255, 0.4));
       background-color: rgba(255, 255, 255, 0.05);
       transform: translateY(-1px);
     }
-
-    .theme-option.active {
+.theme-option.active {
       border-color: var(--glow-color, #00aaff);
       background-color: rgba(0, 170, 255, 0.08);
       box-shadow: 0 0 12px var(--glow-color-faded, rgba(0, 170, 255, 0.2));
     }
-
-    .theme-preview {
+.theme-preview {
       width: 26px;
       height: 26px;
       border-radius: 50%;
       flex-shrink: 0;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
     }
-
-    .theme-name {
+.theme-name {
       color: var(--text-primary, #fff);
       font-weight: 600;
       font-size: 0.86rem;
     }
-
-    .custom-theme-picker {
+.custom-theme-picker {
       grid-column: 1 / -1;
       margin-top: 8px;
       background: rgba(255, 255, 255, 0.02);
@@ -2304,8 +2095,7 @@ export class GdmLiveAudio extends LitElement {
       padding: 18px;
       border-radius: 12px;
     }
-
-    .model-spotlight-card {
+.model-spotlight-card {
       background: linear-gradient(135deg, rgba(0, 170, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 100%);
       border: 1px solid rgba(0, 170, 255, 0.3);
       border-radius: 12px;
@@ -2314,14 +2104,12 @@ export class GdmLiveAudio extends LitElement {
       flex-direction: column;
       gap: 12px;
     }
-
-    .model-quick-pills {
+.model-quick-pills {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
     }
-
-    .model-quick-pill {
+.model-quick-pill {
       background: rgba(255, 255, 255, 0.04);
       border: 1px solid rgba(255, 255, 255, 0.1);
       color: var(--text-primary);
@@ -2335,21 +2123,18 @@ export class GdmLiveAudio extends LitElement {
       align-items: center;
       gap: 6px;
     }
-
-    .model-quick-pill:hover {
+.model-quick-pill:hover {
       background: rgba(255, 255, 255, 0.08);
       border-color: rgba(255, 255, 255, 0.25);
     }
-
-    .model-quick-pill.active {
+.model-quick-pill.active {
       background: rgba(0, 170, 255, 0.15);
       border-color: var(--glow-color, #00aaff);
       color: var(--glow-color, #00aaff);
       font-weight: 600;
       box-shadow: 0 0 10px rgba(0, 170, 255, 0.2);
     }
-
-    .citations {
+.citations {
       z-index: 110;
       position: absolute;
       bottom: 20px;
@@ -2363,8 +2148,7 @@ export class GdmLiveAudio extends LitElement {
       font-size: 0.8rem;
       transition: opacity 0.5s ease-in-out;
     }
-
-    .message-citations {
+.message-citations {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
@@ -2374,8 +2158,7 @@ export class GdmLiveAudio extends LitElement {
       color: var(--text-primary);
       font-size: 0.8rem;
     }
-
-    .citations-header, .message-citations-header {
+.citations-header, .message-citations-header {
       font-weight: bold;
       font-size: 0.9rem;
       text-transform: uppercase;
@@ -2383,8 +2166,7 @@ export class GdmLiveAudio extends LitElement {
       color: var(--text-secondary);
       margin-bottom: 4px;
     }
-
-    .citations a, .message-citations a {
+.citations a, .message-citations a {
       color: #b3d9ff;
       text-decoration: none;
       background-color: rgba(0, 170, 255, 0.1);
@@ -2403,33 +2185,30 @@ export class GdmLiveAudio extends LitElement {
         text-decoration: underline;
       }
     }
-
-    .live-audio-container.idle .hud {
+.live-audio-container.idle .hud {
       opacity: 0;
     }
-    .live-audio-container.idle .hud .hud-actions {
+.live-audio-container.idle .hud .hud-actions {
       pointer-events: none;
     }
-    .live-audio-container.idle .citations {
+.live-audio-container.idle .citations {
       opacity: 0;
       pointer-events: none;
     }
-
-    .live-audio-container:not(.idle):hover .hud,
+.live-audio-container:not(.idle):hover .hud,
     .live-audio-container:not(.idle).touch-active .hud {
       opacity: 1;
     }
-    .live-audio-container:not(.idle):hover .hud .hud-actions,
+.live-audio-container:not(.idle):hover .hud .hud-actions,
     .live-audio-container:not(.idle).touch-active .hud .hud-actions {
       pointer-events: auto;
     }
-    .live-audio-container:not(.idle):hover .citations,
+.live-audio-container:not(.idle):hover .citations,
     .live-audio-container:not(.idle).touch-active .citations {
       opacity: 1;
       pointer-events: auto;
     }
-
-    .chat-panel {
+.chat-panel {
       flex: 1 1 0%;
       min-height: 0;
       width: 100%;
@@ -2447,8 +2226,7 @@ export class GdmLiveAudio extends LitElement {
       contain: layout style;
       box-sizing: border-box;
     }
-
-    .chat-history {
+.chat-history {
       flex: 1 1 auto;
       min-height: 0;
       overflow-y: auto;
@@ -2456,37 +2234,32 @@ export class GdmLiveAudio extends LitElement {
       display: flex;
       flex-direction: column;
       gap: 28px;
-      max-width: 920px;
+      max-width: 768px;
       margin: 0 auto;
       width: 100%;
       box-sizing: border-box;
       -webkit-overflow-scrolling: touch; /* Smooth scrolling on iOS */
       scroll-behavior: smooth;
     }
-
-    @media (max-width: 768px) {
-      .chat-history {
+@media (max-width: 768px) {.chat-history {
         padding: 16px 14px 20px 14px;
         gap: 20px;
-      }
-    }
-
-    .chat-history::-webkit-scrollbar {
+      }}
+.chat-history::-webkit-scrollbar {
       width: 6px;
       height: 6px;
     }
-    .chat-history::-webkit-scrollbar-track {
+.chat-history::-webkit-scrollbar-track {
       background: transparent;
     }
-    .chat-history::-webkit-scrollbar-thumb {
+.chat-history::-webkit-scrollbar-thumb {
       background: rgba(255, 255, 255, 0.15);
       border-radius: 4px;
     }
-    .chat-history::-webkit-scrollbar-thumb:hover {
+.chat-history::-webkit-scrollbar-thumb:hover {
       background: rgba(255, 255, 255, 0.28);
     }
-
-    .transcription-entry {
+.transcription-entry {
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -2497,28 +2270,24 @@ export class GdmLiveAudio extends LitElement {
       box-sizing: border-box;
       position: relative;
     }
-
-    .transcription-entry.user {
+.transcription-entry.user {
       align-self: flex-end;
       align-items: flex-end;
       max-width: 82%;
     }
-
-    .transcription-entry.ai {
+.transcription-entry.ai {
       align-self: flex-start;
       align-items: flex-start;
       max-width: 100%;
       width: 100%;
     }
-
-    @keyframes fadeIn {
+@keyframes fadeIn {
       to {
         opacity: 1;
         transform: translateY(0);
       }
     }
-
-    .transcription-speaker {
+.transcription-speaker {
       font-size: 0.76rem;
       font-weight: 600;
       letter-spacing: 0.4px;
@@ -2529,18 +2298,30 @@ export class GdmLiveAudio extends LitElement {
       gap: 8px;
       user-select: none;
     }
-
-    .transcription-entry.user .transcription-speaker {
+.transcription-entry.user .transcription-speaker {
       color: #38bdf8;
       flex-direction: row-reverse;
     }
-
-    .transcription-entry.ai .transcription-speaker {
+.transcription-entry.ai .transcription-speaker {
       color: #cbd5e1;
       width: 100%;
     }
-
-    .response-timer {
+/* Per-message model tag (Dec 27, 2026): quiet attribution of the
+       model/provider that actually answered the message. */
+.msg-model-tag {
+      font-size: 0.66rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+      opacity: 0.75;
+      font-family: 'JetBrains Mono', monospace;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 9999px;
+      padding: 0 6px;
+      line-height: 1.5;
+      white-space: nowrap;
+    }
+.response-timer {
       font-size: 0.72rem;
       color: var(--text-secondary);
       opacity: 0.85;
@@ -2551,8 +2332,7 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 10px;
       border: 1px solid rgba(255, 255, 255, 0.1);
     }
-
-    .tts-replay-btn {
+.tts-replay-btn {
       background: transparent;
       border: none;
       color: var(--text-secondary);
@@ -2564,19 +2344,16 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 50%;
       transition: color 0.2s, background-color 0.2s, transform 0.2s;
     }
-
-    .tts-replay-btn:hover {
+.tts-replay-btn:hover {
       color: var(--text-primary);
       background-color: rgba(255, 255, 255, 0.1);
       transform: scale(1.1);
     }
-
-    .tts-replay-btn.playing {
+.tts-replay-btn.playing {
       color: var(--glow-color);
       animation: pulse-glow 2s infinite;
     }
-
-    .tts-controls {
+.tts-controls {
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -2589,23 +2366,20 @@ export class GdmLiveAudio extends LitElement {
       max-width: 320px;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
     }
-
-    .tts-controls-row {
+.tts-controls-row {
       display: flex;
       gap: 8px;
       align-items: center;
       justify-content: flex-start;
       width: 100%;
     }
-
-    .tts-progress-row {
+.tts-progress-row {
       display: flex;
       gap: 8px;
       align-items: center;
       width: 100%;
     }
-
-    .tts-slider {
+.tts-slider {
       flex: 1;
       height: 4px;
       border-radius: 2px;
@@ -2615,8 +2389,7 @@ export class GdmLiveAudio extends LitElement {
       cursor: pointer;
       transition: background 0.2s;
     }
-
-    .tts-slider::-webkit-slider-thumb {
+.tts-slider::-webkit-slider-thumb {
       -webkit-appearance: none;
       appearance: none;
       width: 12px;
@@ -2627,20 +2400,17 @@ export class GdmLiveAudio extends LitElement {
       cursor: pointer;
       transition: transform 0.1s;
     }
-
-    .tts-slider::-webkit-slider-thumb:hover {
+.tts-slider::-webkit-slider-thumb:hover {
       transform: scale(1.3);
     }
-
-    .tts-time-display {
+.tts-time-display {
       font-size: 10px;
       color: var(--text-secondary);
       font-family: monospace;
       min-width: 65px;
       text-align: right;
     }
-
-    .tts-control-btn {
+.tts-control-btn {
       background: transparent;
       border: none;
       color: var(--text-secondary);
@@ -2652,18 +2422,15 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 50%;
       transition: color 0.2s, background-color 0.2s, transform 0.2s;
     }
-
-    .tts-control-btn:hover {
+.tts-control-btn:hover {
       color: var(--text-primary);
       background-color: rgba(255, 255, 255, 0.1);
       transform: scale(1.1);
     }
-
-    .tts-control-btn.playing {
+.tts-control-btn.playing {
       color: var(--glow-color);
     }
-
-    .message-bubble {
+.message-bubble {
       box-sizing: border-box;
       max-width: 100%;
       word-break: break-word;
@@ -2673,29 +2440,28 @@ export class GdmLiveAudio extends LitElement {
       font-weight: var(--chat-font-weight, normal);
       transition: box-shadow 0.2s ease, border-color 0.2s ease;
     }
-
-    .transcription-entry.user .message-bubble {
+.transcription-entry.user .message-bubble {
       align-self: flex-end;
-      background: linear-gradient(135deg, rgba(2, 132, 199, 0.22) 0%, rgba(14, 116, 144, 0.14) 100%);
-      border: 1px solid rgba(56, 189, 248, 0.42);
-      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35), 0 0 12px rgba(0, 170, 255, 0.08);
-      border-radius: 18px 18px 4px 18px;
+      /* Dec 27, 2026: softened to a plain Muse-style bubble — flat
+         tint, uniform radius, no glow shadow. */
+      background: rgba(2, 132, 199, 0.20);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      box-shadow: none;
+      border-radius: 18px;
       padding: 13px 19px;
       color: #ffffff;
       line-height: var(--chat-line-height, 1.65);
       font-size: var(--chat-font-size, 0.95rem);
       font-weight: var(--chat-font-weight, normal);
     }
-
-    .transcription-entry.ai .message-bubble {
+.transcription-entry.ai .message-bubble {
       align-self: flex-start;
-      background: rgba(13, 17, 26, 0.88);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-left: 3px solid var(--glow-color, #00aaff);
-      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
-      border-radius: 4px 16px 16px 16px;
+      /* Dec 27, 2026: plain surface bubble like Muse's — no accent
+         bar, no heavy glass/shadow. */
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      box-shadow: none;
+      border-radius: 18px;
       padding: 20px 26px;
       width: 100%;
       max-width: 100%;
@@ -2707,8 +2473,7 @@ export class GdmLiveAudio extends LitElement {
       font-size: var(--chat-font-size, 0.95rem);
       font-weight: var(--chat-font-weight, normal);
     }
-
-    .transcription-text {
+.transcription-text {
       font-size: var(--chat-font-size, inherit) !important;
       font-weight: var(--chat-font-weight, inherit);
       color: inherit;
@@ -2717,14 +2482,12 @@ export class GdmLiveAudio extends LitElement {
       overflow-wrap: anywhere;
       white-space: normal;
     }
-
-    .chat-history {
+.chat-history {
       font-size: var(--chat-font-size, 0.98rem) !important;
       font-weight: var(--chat-font-weight, normal);
       line-height: var(--chat-line-height, 1.68);
     }
-
-    .chat-history .transcription-entry,
+.chat-history .transcription-entry,
     .chat-history .transcription-text,
     .chat-history .message-bubble,
     .chat-history .markdown-body,
@@ -2740,8 +2503,7 @@ export class GdmLiveAudio extends LitElement {
       font-weight: var(--chat-font-weight, inherit);
       line-height: var(--chat-line-height, 1.68);
     }
-
-    .markdown-body {
+.markdown-body {
       word-break: break-word;
       overflow-wrap: anywhere;
       width: 100%;
@@ -2750,64 +2512,52 @@ export class GdmLiveAudio extends LitElement {
       line-height: 1.72;
       color: inherit;
     }
-
-    .markdown-body p {
+.markdown-body p {
       margin: 0 0 0.9em 0;
       line-height: 1.72;
       color: #e2e8f0;
     }
-
-    .markdown-body p:first-child {
+.markdown-body p:first-child {
       margin-top: 0;
     }
-
-    .markdown-body p:last-child {
+.markdown-body p:last-child {
       margin-bottom: 0;
     }
-
-    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 {
+.markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 {
       color: #ffffff;
       font-weight: 700;
       line-height: 1.35;
       margin: 1.3em 0 0.45em 0;
     }
-
-    .markdown-body h1:first-child, .markdown-body h2:first-child, .markdown-body h3:first-child {
+.markdown-body h1:first-child, .markdown-body h2:first-child, .markdown-body h3:first-child {
       margin-top: 0;
     }
-
-    .markdown-body h1 {
+.markdown-body h1 {
       font-size: 1.38em;
       border-bottom: 1px solid rgba(255, 255, 255, 0.12);
       padding-bottom: 0.35em;
     }
-
-    .markdown-body h2 {
+.markdown-body h2 {
       font-size: 1.22em;
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       padding-bottom: 0.25em;
     }
-
-    .markdown-body h3 {
+.markdown-body h3 {
       font-size: 1.1em;
       color: #38bdf8;
     }
-
-    .markdown-body h4 {
+.markdown-body h4 {
       font-size: 0.98em;
       color: #cbd5e1;
     }
-
-    .markdown-body strong, .markdown-body b {
+.markdown-body strong, .markdown-body b {
       color: #ffffff;
       font-weight: 600;
     }
-
-    .markdown-body em, .markdown-body i {
+.markdown-body em, .markdown-body i {
       color: #cbd5e1;
     }
-
-    .markdown-body code:not(pre code) {
+.markdown-body code:not(pre code) {
       font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Consolas, monospace;
       background: rgba(56, 189, 248, 0.12);
       border: 1px solid rgba(56, 189, 248, 0.28);
@@ -2818,8 +2568,7 @@ export class GdmLiveAudio extends LitElement {
       font-weight: 500;
       word-break: break-word;
     }
-
-    .markdown-body pre {
+.markdown-body pre {
       background: #080c14;
       padding: 40px 20px 18px 20px;
       border-radius: 12px;
@@ -2833,20 +2582,18 @@ export class GdmLiveAudio extends LitElement {
       word-break: normal;
       position: relative;
     }
-
-    .markdown-body pre::-webkit-scrollbar {
+.markdown-body pre::-webkit-scrollbar {
       height: 6px;
     }
-    .markdown-body pre::-webkit-scrollbar-track {
+.markdown-body pre::-webkit-scrollbar-track {
       background: rgba(0, 0, 0, 0.2);
       border-radius: 3px;
     }
-    .markdown-body pre::-webkit-scrollbar-thumb {
+.markdown-body pre::-webkit-scrollbar-thumb {
       background: rgba(255, 255, 255, 0.18);
       border-radius: 3px;
     }
-
-    .markdown-body pre code {
+.markdown-body pre code {
       background: transparent;
       border: none;
       padding: 0;
@@ -2858,9 +2605,8 @@ export class GdmLiveAudio extends LitElement {
       font-weight: 400;
       tab-size: 2;
     }
-
-    /* Code Block Header Overlay */
-    .code-block-header {
+/* Code Block Header Overlay */
+.code-block-header {
       position: absolute;
       top: 0;
       left: 0;
@@ -2877,24 +2623,20 @@ export class GdmLiveAudio extends LitElement {
       user-select: none;
       z-index: 5;
     }
-
-    .code-window-dots {
+.code-window-dots {
       display: flex;
       align-items: center;
       gap: 6px;
     }
-
-    .code-dot {
+.code-dot {
       width: 10px;
       height: 10px;
       border-radius: 50%;
     }
-
-    .code-dot.red { background: #ef4444; opacity: 0.85; }
-    .code-dot.yellow { background: #f59e0b; opacity: 0.85; }
-    .code-dot.green { background: #10b981; opacity: 0.85; }
-
-    .code-lang-tag {
+.code-dot.red { background: #ef4444; opacity: 0.85; }
+.code-dot.yellow { background: #f59e0b; opacity: 0.85; }
+.code-dot.green { background: #10b981; opacity: 0.85; }
+.code-lang-tag {
       font-family: 'JetBrains Mono', monospace;
       font-size: 0.7rem;
       font-weight: 700;
@@ -2903,8 +2645,7 @@ export class GdmLiveAudio extends LitElement {
       letter-spacing: 0.6px;
       margin-left: 8px;
     }
-
-    .code-copy-btn {
+.code-copy-btn {
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid rgba(255, 255, 255, 0.12);
       color: #cbd5e1;
@@ -2919,46 +2660,39 @@ export class GdmLiveAudio extends LitElement {
       gap: 4px;
       transition: all 0.15s ease;
     }
-
-    .code-copy-btn:hover {
+.code-copy-btn:hover {
       background: rgba(56, 189, 248, 0.15);
       border-color: rgba(56, 189, 248, 0.35);
       color: #38bdf8;
     }
-
-    /* SYNTAX TOKEN COLORING */
-    .hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-doctag { color: #c678dd; font-weight: 600; }
-    .hljs-string, .hljs-title.class_ { color: #98c379; }
-    .hljs-number, .hljs-literal, .hljs-boolean { color: #d19a66; }
-    .hljs-title.function_, .hljs-function, .hljs-attr, .hljs-property { color: #61afef; }
-    .hljs-comment, .hljs-quote { color: #64748b; font-style: italic; }
-    .hljs-type, .hljs-class, .hljs-name { color: #e5c07b; }
-    .hljs-variable, .hljs-template-variable { color: #e06c75; }
-    .hljs-punctuation, .hljs-operator { color: #abb2bf; }
-    .hljs-meta, .hljs-tag { color: #5c6370; }
-
-    .markdown-body ul, .markdown-body ol {
+/* SYNTAX TOKEN COLORING */
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-doctag { color: #c678dd; font-weight: 600; }
+.hljs-string, .hljs-title.class_ { color: #98c379; }
+.hljs-number, .hljs-literal, .hljs-boolean { color: #d19a66; }
+.hljs-title.function_, .hljs-function, .hljs-attr, .hljs-property { color: #61afef; }
+.hljs-comment, .hljs-quote { color: #64748b; font-style: italic; }
+.hljs-type, .hljs-class, .hljs-name { color: #e5c07b; }
+.hljs-variable, .hljs-template-variable { color: #e06c75; }
+.hljs-punctuation, .hljs-operator { color: #abb2bf; }
+.hljs-meta, .hljs-tag { color: #5c6370; }
+.markdown-body ul, .markdown-body ol {
       margin: 0.5em 0 1em 0;
       padding-left: 1.6em;
     }
-
-    .markdown-body li {
+.markdown-body li {
       margin-bottom: 0.45em;
       line-height: 1.65;
       color: #e2e8f0;
     }
-
-    .markdown-body ul > li::marker {
+.markdown-body ul > li::marker {
       color: #38bdf8;
     }
-
-    .markdown-body ol > li::marker {
+.markdown-body ol > li::marker {
       color: #38bdf8;
       font-weight: 600;
       font-family: 'JetBrains Mono', monospace;
     }
-
-    .markdown-body blockquote {
+.markdown-body blockquote {
       margin: 1.2em 0;
       padding: 10px 18px;
       background: rgba(0, 170, 255, 0.06);
@@ -2967,12 +2701,10 @@ export class GdmLiveAudio extends LitElement {
       color: #cbd5e1;
       font-style: italic;
     }
-
-    .markdown-body blockquote p {
+.markdown-body blockquote p {
       margin: 0;
     }
-
-    .markdown-body table {
+.markdown-body table {
       width: 100%;
       border-collapse: separate;
       border-spacing: 0;
@@ -2982,65 +2714,45 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 8px;
       overflow: hidden;
     }
-
-    .markdown-body th, .markdown-body td {
+.markdown-body th, .markdown-body td {
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       border-right: 1px solid rgba(255, 255, 255, 0.08);
       padding: 9px 14px;
       text-align: left;
     }
-
-    .markdown-body th:last-child, .markdown-body td:last-child {
+.markdown-body th:last-child, .markdown-body td:last-child {
       border-right: none;
     }
-
-    .markdown-body tr:last-child td {
+.markdown-body tr:last-child td {
       border-bottom: none;
     }
-
-    .markdown-body th {
+.markdown-body th {
       background: rgba(15, 23, 42, 0.9);
       font-weight: 700;
       color: #f8fafc;
       letter-spacing: 0.4px;
     }
-
-    .markdown-body tr:nth-child(even) {
+.markdown-body tr:nth-child(even) {
       background: rgba(255, 255, 255, 0.02);
     }
-
-    .markdown-body a {
+.markdown-body a {
       color: #38bdf8;
       text-decoration: none;
       border-bottom: 1px dashed rgba(56, 189, 248, 0.4);
       transition: color 0.15s, border-color 0.15s;
     }
-
-    .markdown-body a:hover {
+.markdown-body a:hover {
       text-decoration: none;
       color: #7dd3fc;
       border-bottom-style: solid;
     }
-
-    .system-thought {
-      font-size: 0.85rem;
-      color: var(--text-secondary);
-      background: rgba(255, 255, 255, 0.03);
-      border-left: 3px solid var(--glow-color);
-      padding: 8px 12px;
-      margin: 8px 0;
-      border-radius: 4px;
-      font-style: italic;
-    }
-
-    .message-bubble img,
+.message-bubble img,
     .message-bubble video {
       max-width: 100%;
       border-radius: 8px;
       margin-top: 8px;
     }
-    
-    .file-attachment-card {
+.file-attachment-card {
       display: flex;
       align-items: center;
       gap: 12px;
@@ -3050,8 +2762,7 @@ export class GdmLiveAudio extends LitElement {
       margin-top: 8px;
       border: 1px solid var(--border-color);
     }
-    
-    .file-attachment-icon {
+.file-attachment-icon {
       width: 32px;
       height: 32px;
       display: flex;
@@ -3061,27 +2772,25 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 4px;
       color: var(--glow-color);
     }
-
-    .loading-indicator {
+.loading-indicator {
       display: flex;
       gap: 4px;
       align-items: center;
     }
-
-    .loading-indicator span {
+.loading-indicator span {
       width: 8px;
       height: 8px;
       border-radius: 50%;
       background-color: var(--glow-color);
       animation: bounce 1.4s infinite ease-in-out both;
     }
-    .loading-indicator span:nth-child(1) {
+.loading-indicator span:nth-child(1) {
       animation-delay: -0.32s;
     }
-    .loading-indicator span:nth-child(2) {
+.loading-indicator span:nth-child(2) {
       animation-delay: -0.16s;
     }
-    @keyframes bounce {
+@keyframes bounce {
       0%,
       80%,
       100% {
@@ -3091,79 +2800,40 @@ export class GdmLiveAudio extends LitElement {
         transform: scale(1);
       }
     }
-
-    .chat-input-area {
-      padding: 10px 16px 14px 16px;
-      border-top: 1px solid rgba(255, 255, 255, 0.1);
-      background: rgba(9, 11, 16, 0.98);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.8);
+.chat-input-area {
+      /* Dec 27, 2026: no slab, no border, no shadow — the composer
+         floats on the page background, centered with the message
+         column, exactly like Muse's type bar zone. */
+      padding: 8px 16px 16px 16px;
+      background: transparent;
       flex-shrink: 0;
       width: 100%;
       box-sizing: border-box;
       position: relative;
       z-index: 100 !important; /* Top-level priority protecting input zone and all interactive command chips/buttons */
       pointer-events: auto !important;
-      isolation: isolate;
-      will-change: height;
-    }
-
-    .chat-meta-bar {
-      position: relative;
-      z-index: 101 !important;
-      pointer-events: auto !important;
       display: flex;
-      flex-wrap: nowrap;
+      flex-direction: column;
       align-items: center;
-      gap: 6px;
-      overflow-x: auto;
-      overflow-y: hidden;
-      padding: 3px 2px 7px 2px;
-      margin-bottom: 3px;
-      scrollbar-width: thin;
-      scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
-      -webkit-overflow-scrolling: touch;
-      max-width: 100%;
     }
-    .chat-meta-bar::-webkit-scrollbar {
-      height: 4px;
+/* The dictation recording bar is a direct child (not wrapped in
+       .composer-wrap) — keep it in the same centered column. */
+.chat-input-area > .input-wrapper {
+      max-width: 768px;
+      margin: 0 auto;
     }
-    .chat-meta-bar::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    .chat-meta-bar::-webkit-scrollbar-thumb {
-      background: rgba(255, 255, 255, 0.16);
-      border-radius: 4px;
-    }
-
-    .chat-meta-label {
-      font-size: 0.68rem;
-      font-weight: 700;
-      color: #38bdf8;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      white-space: nowrap;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding-right: 4px;
-      user-select: none;
-      flex-shrink: 0;
-    }
-
-    .attachment-preview {
+.attachment-preview {
       position: relative;
       margin: 0 8px 12px 8px;
     }
-    .attachment-preview img,
+.attachment-preview img,
     .attachment-preview video {
       max-width: 100px;
       max-height: 100px;
       border-radius: 8px;
       border: 1px solid var(--border-color);
     }
-    .file-preview-placeholder {
+.file-preview-placeholder {
       width: 100px;
       height: 60px;
       background: #222;
@@ -3179,7 +2849,7 @@ export class GdmLiveAudio extends LitElement {
       text-align: center;
       overflow: hidden;
     }
-    .remove-attachment-btn {
+.remove-attachment-btn {
       position: absolute;
       top: -8px;
       right: -8px;
@@ -3194,15 +2864,16 @@ export class GdmLiveAudio extends LitElement {
       align-items: center;
       justify-content: center;
     }
-
-    .input-wrapper {
+.input-wrapper {
+      /* THE PILL (Dec 27, 2026): one rounded bar — '+' left, text
+         field, mic + send right. Nothing else. */
       display: flex;
       align-items: flex-end;
-      gap: 6px;
-      background: rgba(13, 17, 26, 0.75);
-      border-radius: 10px;
-      padding: 3px 6px;
-      border: 1px solid var(--border-color);
+      gap: 4px;
+      background: rgba(255, 255, 255, 0.055);
+      border-radius: 26px;
+      padding: 5px 6px;
+      border: 1px solid rgba(255, 255, 255, 0.13);
       box-sizing: border-box;
       width: 100%;
       position: relative;
@@ -3211,12 +2882,20 @@ export class GdmLiveAudio extends LitElement {
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
       will-change: border-color, box-shadow;
     }
-    .input-wrapper:focus-within {
-      border-color: var(--glow-color);
-      box-shadow: 0 0 10px var(--glow-color-faded);
+.input-wrapper:focus-within {
+      border-color: rgba(0, 170, 255, 0.45);
+      box-shadow: 0 0 0 3px rgba(0, 170, 255, 0.10);
     }
-
-    .chat-input-area textarea,
+.input-wrapper .icon-btn,
+    .input-wrapper .mic-btn,
+    .input-wrapper .send-btn {
+      width: 36px;
+      height: 36px;
+      min-width: 36px;
+      min-height: 36px;
+      border-radius: 50%;
+    }
+.chat-input-area textarea,
     .chat-input-area button,
     .chat-input-area .mic-btn,
     .chat-input-area .send-btn {
@@ -3224,9 +2903,8 @@ export class GdmLiveAudio extends LitElement {
       z-index: 102 !important;
       pointer-events: auto !important;
     }
-
-    /* User message input textarea: vertically resizable with min/max height & layout stability */
-    .chat-input-area textarea {
+/* User message input textarea: vertically resizable with min/max height & layout stability */
+.chat-input-area textarea {
       flex: 1 1 auto;
       min-width: 0;
       width: 100%;
@@ -3237,10 +2915,10 @@ export class GdmLiveAudio extends LitElement {
       color: var(--text-primary);
       font-size: var(--chat-font-size, 1.15rem);
       font-weight: var(--chat-font-weight, normal);   /* ← this makes Bold Chat work in the input */
-      padding: 11px 12px 9px 12px;
-      min-height: 48px;
+      padding: 9px 6px 7px 6px;
+      min-height: 38px;
       max-height: min(55vh, 520px);   /* ← much taller, still safe for the UI */
-      resize: vertical;               /* keeps the bottom-right drag handle */
+      resize: none;                    /* Dec 27, 2026: a pill has no drag handle — it grows by typing (wraps + scrolls) */
       line-height: 1.5;
       font-family: inherit;
       box-sizing: border-box;
@@ -3250,16 +2928,15 @@ export class GdmLiveAudio extends LitElement {
       vertical-align: bottom;
       transition: none;
     }
-    .chat-input-area textarea:focus {
+.chat-input-area textarea:focus {
       outline: none;
       box-shadow: none;
       border: none;
     }
-    .chat-input-area textarea::placeholder {
+.chat-input-area textarea::placeholder {
       color: rgba(255, 255, 255, 0.4);
     }
-
-    .input-wrapper button,
+.input-wrapper button,
     .chat-input-area .input-wrapper button {
       width: 40px;
       height: 40px;
@@ -3277,58 +2954,43 @@ export class GdmLiveAudio extends LitElement {
       font-size: 1.15rem;          /* makes the icons themselves a bit larger */
       transition: color 0.15s, background-color 0.15s, box-shadow 0.15s;
     }
-
-    .input-wrapper button:hover:not(:disabled),
+.input-wrapper button:hover:not(:disabled),
     .chat-input-area .input-wrapper button:hover:not(:disabled) {
       color: var(--glow-color);
       background-color: rgba(255, 255, 255, 0.08);
       box-shadow: 0 0 8px var(--glow-color-faded);
     }
-
-    .chat-font-slider {
-      appearance: none;
-      -webkit-appearance: none;
-      background: rgba(255, 255, 255, 0.15) !important;
-      border-radius: 2px;
-      height: 3px;
-      outline: none;
-    }
-    .chat-font-slider::-webkit-slider-thumb {
-      appearance: none;
-      -webkit-appearance: none;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--glow-color) !important;
-      box-shadow: 0 0 6px var(--glow-color);
-      cursor: pointer;
-    }
-    .chat-font-slider::-moz-range-thumb {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--glow-color) !important;
-      border: none;
-      cursor: pointer;
-    }
-
-    .chat-input-area .input-wrapper button.send-btn {
+.chat-input-area .input-wrapper button.send-btn {
       background-color: var(--glow-color);
       color: var(--background-primary);
     }
-    .chat-input-area .input-wrapper button.send-btn:disabled {
+.chat-input-area .input-wrapper button.send-btn:disabled {
       background-color: #555;
       color: #999;
       cursor: not-allowed;
     }
-
-    /* Dictation recording bar (Dec 17, 2026): replaces the input row
+/* Send button proportions (Dec 27, 2026, owner): the paper-plane
+   button was the same 40px block as every other composer control
+   and read oversized next to them. It is now a smaller, subtler
+   32px round button in the Muse app's proportions; click behavior
+   and the disabled/queue states are unchanged. */
+.chat-input-area .input-wrapper button.send-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      margin-bottom: 6px;
+    }
+.chat-input-area .input-wrapper button.send-btn svg {
+      width: 18px;
+      height: 18px;
+    }
+/* Dictation recording bar (Dec 17, 2026): replaces the input row
        while a take is being captured — trash, live timer + Listening...,
        stop, send. Accent colors only; no red anywhere in this bar. */
-    .chat-input-area .input-wrapper.dictation-bar {
+.chat-input-area .input-wrapper.dictation-bar {
       align-items: center;
     }
-    .dictation-status {
+.dictation-status {
       flex: 1 1 auto;
       min-width: 0;
       display: flex;
@@ -3337,7 +2999,7 @@ export class GdmLiveAudio extends LitElement {
       padding: 0 8px;
       min-height: 48px;
     }
-    .dictation-rec-dot {
+.dictation-rec-dot {
       width: 9px;
       height: 9px;
       flex-shrink: 0;
@@ -3346,39 +3008,36 @@ export class GdmLiveAudio extends LitElement {
       box-shadow: 0 0 8px var(--glow-color);
       animation: dictation-dot-pulse 1.6s infinite ease-in-out;
     }
-    @keyframes dictation-dot-pulse {
+@keyframes dictation-dot-pulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.3; }
     }
-    .dictation-timer {
+.dictation-timer {
       font-family: monospace;
       font-size: 1rem;
       font-weight: bold;
       color: var(--text-primary);
       min-width: 42px;
     }
-    .dictation-listening {
+.dictation-listening {
       color: rgba(255, 255, 255, 0.7);
       font-size: 0.95rem;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
-    .chat-input-area .input-wrapper button.mic-btn.recording {
+.chat-input-area .input-wrapper button.mic-btn.recording {
       color: #ff3b30;
       background-color: rgba(255, 59, 48, 0.15);
       animation: mic-pulse 1.5s infinite ease-in-out;
     }
-
-    .chat-input-area .input-wrapper button.mic-btn.continuous {
+.chat-input-area .input-wrapper button.mic-btn.continuous {
       color: #34c759 !important;
       background-color: rgba(52, 199, 89, 0.15) !important;
       border: 1.5px solid #34c759 !important;
       animation: mic-pulse-green 1.5s infinite ease-in-out !important;
     }
-    
-    @keyframes mic-pulse {
+@keyframes mic-pulse {
       0% {
         box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.4);
       }
@@ -3389,8 +3048,7 @@ export class GdmLiveAudio extends LitElement {
         box-shadow: 0 0 0 0 rgba(255, 59, 48, 0);
       }
     }
-
-    @keyframes mic-pulse-green {
+@keyframes mic-pulse-green {
       0% {
         box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.4);
       }
@@ -3401,32 +3059,24 @@ export class GdmLiveAudio extends LitElement {
         box-shadow: 0 0 0 0 rgba(52, 199, 89, 0);
       }
     }
-
-    /* Phones (Dec 16, 2026): 44px minimum touch targets so the mic,
+/* Phones (Dec 16, 2026): 44px minimum touch targets so the mic,
        attach and send buttons are easy to hit on a small screen, and
        tighter input padding so the text box keeps its width. The
        textarea keeps a 16px font size so iOS does not zoom in when
        The user taps it. */
-    @media (max-width: 768px) {
-      .chat-input-area {
+@media (max-width: 768px) {.chat-input-area {
         padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) 10px;
       }
-      .input-wrapper button,
+.input-wrapper button,
       .chat-input-area .input-wrapper button {
         width: 44px;
         height: 44px;
       }
-      .chat-input-area textarea {
+.chat-input-area textarea {
         font-size: 16px;
         min-height: 44px;
-      }
-      .chat-cmd-chip {
-        padding: 8px 12px;
-        min-height: 36px;
-      }
-    }
-
-    .camera-view, .screen-view {
+      }}
+.camera-view, .screen-view {
       position: absolute;
       top: calc(30px + env(safe-area-inset-top));
       right: calc(30px + env(safe-area-inset-right));
@@ -3442,97 +3092,27 @@ export class GdmLiveAudio extends LitElement {
       cursor: grab;
       touch-action: none;
     }
-
-    .screen-view {
+.screen-view {
       top: calc(260px + env(safe-area-inset-top)); /* Place below camera if both active */
     }
-
-    .camera-view.dragging, .screen-view.dragging {
+.camera-view.dragging, .screen-view.dragging {
       cursor: grabbing;
       transition: none;
     }
-
-    .camera-view:not(.active), .screen-view:not(.active) {
+.camera-view:not(.active), .screen-view:not(.active) {
       opacity: 0;
       pointer-events: none;
     }
-
-    .camera-view video, .screen-view video {
+.camera-view video, .screen-view video {
       width: 100%;
       height: 100%;
       object-fit: cover;
     }
-
-    .camera-canvas {
+.camera-canvas {
       display: none;
     }
-
-    /* New styles for the initialization overlay */
-    .init-overlay {
-      position: fixed;
-      inset: 0;
-      background: var(--background-primary);
-      color: var(--text-primary);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 200;
-      text-align: center;
-      padding: 20px;
-      transition: opacity 0.8s ease-in-out, visibility 0.8s ease-in-out;
-      opacity: 1;
-      visibility: visible;
-    }
-    .init-overlay.fade-out {
-      opacity: 0;
-      visibility: hidden;
-    }
-    .init-content {
-      max-width: 500px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 20px;
-    }
-    .init-content h1 {
-      font-size: 2.5rem;
-      color: var(--glow-color);
-      text-shadow: 0 0 15px var(--glow-color-faded);
-    }
-    .init-content p {
-      font-size: 1.1rem;
-      color: var(--text-secondary);
-      line-height: 1.6;
-    }
-    .start-btn {
-      background-color: var(--glow-color);
-      color: #000;
-      border: none;
-      border-radius: 50px;
-      padding: 15px 30px;
-      font-size: 1.2rem;
-      font-weight: bold;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      transition: transform 0.2s, box-shadow 0.2s;
-      box-shadow: 0 0 20px var(--glow-color-faded);
-      animation: pulse-glow 2s infinite;
-    }
-    .start-btn:hover {
-      transform: scale(1.05);
-      box-shadow: 0 0 30px var(--glow-color);
-    }
-    .start-btn svg {
-      width: 28px;
-      height: 28px;
-    }
-    .disclaimer {
-      font-size: 0.9rem;
-      opacity: 0.7;
-    }
-    @keyframes pulse-glow {
+/* New styles for the initialization overlay */
+@keyframes pulse-glow {
       0% {
         box-shadow: 0 0 20px var(--glow-color-faded);
       }
@@ -3543,9 +3123,8 @@ export class GdmLiveAudio extends LitElement {
         box-shadow: 0 0 20px var(--glow-color-faded);
       }
     }
-
-    /* Production-Grade Missing Model Yes/No Modal */
-    .missing-model-overlay {
+/* Production-Grade Missing Model Yes/No Modal */
+.missing-model-overlay {
       position: fixed;
       inset: 0;
       z-index: 10000;
@@ -3558,11 +3137,11 @@ export class GdmLiveAudio extends LitElement {
       padding: 20px;
       animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
     }
-    @keyframes modalFadeIn {
+@keyframes modalFadeIn {
       from { opacity: 0; transform: scale(0.97); }
       to { opacity: 1; transform: scale(1); }
     }
-    .missing-model-card {
+.missing-model-card {
       width: 100%;
       max-width: 520px;
       background: #0b0f19;
@@ -3577,12 +3156,12 @@ export class GdmLiveAudio extends LitElement {
       gap: 16px;
       position: relative;
     }
-    .missing-model-header {
+.missing-model-header {
       display: flex;
       align-items: flex-start;
       gap: 14px;
     }
-    .missing-model-icon-badge {
+.missing-model-icon-badge {
       width: 44px;
       height: 44px;
       border-radius: 12px;
@@ -3594,11 +3173,11 @@ export class GdmLiveAudio extends LitElement {
       font-size: 1.4rem;
       flex-shrink: 0;
     }
-    .missing-model-icon-badge.starter {
+.missing-model-icon-badge.starter {
       background: rgba(245, 158, 11, 0.12);
       border-color: rgba(245, 158, 11, 0.35);
     }
-    .missing-model-title {
+.missing-model-title {
       font-size: 1.15rem;
       font-weight: 700;
       color: #f8fafc;
@@ -3606,12 +3185,12 @@ export class GdmLiveAudio extends LitElement {
       line-height: 1.3;
       letter-spacing: -0.01em;
     }
-    .missing-model-subtitle {
+.missing-model-subtitle {
       font-size: 0.8rem;
       color: #94a3b8;
       margin-top: 3px;
     }
-    .missing-model-close {
+.missing-model-close {
       background: transparent;
       border: none;
       color: #64748b;
@@ -3621,16 +3200,16 @@ export class GdmLiveAudio extends LitElement {
       padding: 0 4px;
       transition: color 0.15s;
     }
-    .missing-model-close:hover {
+.missing-model-close:hover {
       color: #f1f5f9;
     }
-    .missing-model-specs-row {
+.missing-model-specs-row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
     }
-    .spec-pill {
+.spec-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -3641,13 +3220,13 @@ export class GdmLiveAudio extends LitElement {
       font-size: 0.75rem;
       color: #cbd5e1;
     }
-    .missing-model-reason-box {
+.missing-model-reason-box {
       background: rgba(15, 23, 42, 0.6);
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 10px;
       padding: 12px 14px;
     }
-    .missing-model-progress-card {
+.missing-model-progress-card {
       background: rgba(15, 23, 42, 0.8);
       border: 1px solid rgba(56, 189, 248, 0.25);
       border-radius: 10px;
@@ -3656,25 +3235,25 @@ export class GdmLiveAudio extends LitElement {
       flex-direction: column;
       gap: 6px;
     }
-    .progress-info-line {
+.progress-info-line {
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-size: 0.82rem;
     }
-    .progress-status-text {
+.progress-status-text {
       color: #38bdf8;
       display: inline-flex;
       align-items: center;
       gap: 6px;
       font-weight: 500;
     }
-    .progress-percent-text {
+.progress-percent-text {
       font-family: var(--font-mono, monospace);
       font-weight: 700;
       color: #f1f5f9;
     }
-    .missing-model-progress-track {
+.missing-model-progress-track {
       width: 100%;
       height: 7px;
       background: rgba(255, 255, 255, 0.08);
@@ -3682,21 +3261,21 @@ export class GdmLiveAudio extends LitElement {
       overflow: hidden;
       position: relative;
     }
-    .missing-model-progress-fill {
+.missing-model-progress-fill {
       height: 100%;
       background: linear-gradient(90deg, #0284c7, #38bdf8);
       border-radius: 4px;
       transition: width 0.3s ease;
     }
-    .missing-model-progress-fill.indeterminate {
+.missing-model-progress-fill.indeterminate {
       width: 40% !important;
       animation: indeterminateBar 1.4s infinite linear;
     }
-    @keyframes indeterminateBar {
+@keyframes indeterminateBar {
       0% { transform: translateX(-100%); }
       100% { transform: translateX(250%); }
     }
-    .missing-model-error-alert {
+.missing-model-error-alert {
       background: rgba(239, 68, 68, 0.15);
       border: 1px solid rgba(239, 68, 68, 0.4);
       border-radius: 8px;
@@ -3704,14 +3283,14 @@ export class GdmLiveAudio extends LitElement {
       color: #fca5a5;
       font-size: 0.82rem;
     }
-    .missing-model-actions {
+.missing-model-actions {
       display: flex;
       align-items: center;
       justify-content: flex-end;
       gap: 10px;
       margin-top: 4px;
     }
-    .missing-model-btn {
+.missing-model-btn {
       padding: 8px 16px;
       border-radius: 8px;
       font-size: 0.82rem;
@@ -3723,39 +3302,28 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.18s ease;
       white-space: nowrap;
     }
-    .missing-model-btn.btn-secondary {
+.missing-model-btn.btn-secondary {
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid rgba(255, 255, 255, 0.12);
       color: #cbd5e1;
     }
-    .missing-model-btn.btn-secondary:hover {
+.missing-model-btn.btn-secondary:hover {
       background: rgba(255, 255, 255, 0.12);
       color: #ffffff;
     }
-    .missing-model-btn.btn-primary {
+.missing-model-btn.btn-primary {
       background: #0284c7;
       border: 1px solid #38bdf8;
       color: #ffffff;
       box-shadow: 0 4px 14px rgba(2, 132, 199, 0.4);
     }
-    .missing-model-btn.btn-primary:hover {
+.missing-model-btn.btn-primary:hover {
       background: #0369a1;
       box-shadow: 0 6px 20px rgba(2, 132, 199, 0.6);
     }
-
-    /* Collapsible Sidebar and Terminal Pane (All Positions) */
-    .app-layout-container {
-      display: flex;
-      width: 100vw;
-      height: 100dvh;
-      overflow: hidden;
-      background: var(--background-primary);
-      transition: flex-direction 0.3s ease;
-      position: relative;
-    }
-
-    /* Disable transitions and pointer events on all canvas/visual elements during resizer dragging to guarantee silky-smooth, zero-lag, zero-jitter 60fps tracking */
-    .app-layout-container.dragging-active canvas,
+/* Collapsible Sidebar and Terminal Pane (All Positions) */
+/* Disable transitions and pointer events on all canvas/visual elements during resizer dragging to guarantee silky-smooth, zero-lag, zero-jitter 60fps tracking */
+.app-layout-container.dragging-active canvas,
     .app-layout-container.dragging-active iframe,
     .app-layout-container.dragging-active video,
     .app-layout-container.dragging-active .visualizer-container,
@@ -3765,159 +3333,39 @@ export class GdmLiveAudio extends LitElement {
       pointer-events: none !important;
       user-select: none !important;
     }
-
-    .main-canvas-area {
-      flex: 1;
-      height: 100%;
-      width: 100%;
-      position: relative;
-      overflow: hidden;
-    }
-
-    .agent-sidebar {
-      background: rgba(10, 10, 14, 0.92);
-      backdrop-filter: blur(16px);
-      display: flex;
-      flex-direction: column;
-      z-index: 120;
-      position: absolute;
-      overflow: hidden;
-      transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s;
-      will-change: transform;
-      contain: layout style;
-      visibility: visible;
-    }
-
-    .agent-sidebar.collapsed {
+.agent-sidebar.collapsed {
       pointer-events: none;
       visibility: hidden;
       transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s 0.3s;
     }
-
-    .agent-sidebar.dragging {
+.agent-sidebar.dragging {
       transition: none !important;
     }
-
-    .sidebar-resizer {
-      position: absolute;
-      z-index: 130;
-      background: transparent;
-      transition: background-color 0.2s;
-    }
-    .sidebar-resizer:hover, .sidebar-resizer.dragging {
+.sidebar-resizer:hover, .sidebar-resizer.dragging {
       background-color: var(--glow-color-faded);
     }
-    .pos-right .sidebar-resizer {
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 6px;
-      cursor: col-resize;
-    }
-    .pos-left .sidebar-resizer {
-      right: 0;
-      top: 0;
-      bottom: 0;
-      width: 6px;
-      cursor: col-resize;
-    }
-    .pos-top .sidebar-resizer {
-      bottom: 0;
-      left: 0;
-      right: 0;
-      height: 6px;
-      cursor: row-resize;
-    }
-    .pos-bottom .sidebar-resizer {
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 6px;
-      cursor: row-resize;
-    }
-
-    /* Positional Styles */
-    .agent-sidebar.pos-right {
-      right: 0;
-      top: 0;
-      bottom: 0;
-      width: 420px;
-      height: 100%;
-      border-left: 1px solid var(--border-color);
-      box-shadow: -10px 0 30px rgba(0, 0, 0, 0.8);
-    }
-    .agent-sidebar.pos-right.collapsed {
+/* Positional Styles */
+.agent-sidebar.pos-right.collapsed {
       transform: translateX(100%);
       border-left: none;
       box-shadow: none;
     }
-
-    .agent-sidebar.pos-left {
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 420px;
-      height: 100%;
-      border-right: 1px solid var(--border-color);
-      box-shadow: 10px 0 30px rgba(0, 0, 0, 0.8);
-    }
-    .agent-sidebar.pos-left.collapsed {
+.agent-sidebar.pos-left.collapsed {
       transform: translateX(-100%);
       border-right: none;
       box-shadow: none;
     }
-
-    .agent-sidebar.pos-top {
-      top: 0;
-      left: 0;
-      right: 0;
-      width: 100%;
-      height: 320px;
-      border-bottom: 1px solid var(--border-color);
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.8);
-    }
-    .agent-sidebar.pos-top.collapsed {
+.agent-sidebar.pos-top.collapsed {
       transform: translateY(-100%);
       border-bottom: none;
       box-shadow: none;
     }
-
-    .agent-sidebar.pos-bottom {
-      bottom: 0;
-      left: 0;
-      right: 0;
-      width: 100%;
-      height: 320px;
-      border-top: 1px solid var(--border-color);
-      box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.8);
-    }
-    .agent-sidebar.pos-bottom.collapsed {
+.agent-sidebar.pos-bottom.collapsed {
       transform: translateY(100%);
       border-top: none;
       box-shadow: none;
     }
-
-    .sidebar-header {
-      padding: 16px 20px;
-      border-bottom: 1px solid var(--border-color);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background: rgba(0, 0, 0, 0.4);
-    }
-
-    .sidebar-title {
-      font-size: 1.05rem;
-      font-weight: 700;
-      letter-spacing: 0.5px;
-      color: var(--glow-color);
-      text-transform: uppercase;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .sidebar-close-btn {
+.sidebar-close-btn {
       background: transparent;
       border: none;
       color: var(--text-secondary);
@@ -3929,14 +3377,12 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 50%;
       transition: background-color 0.2s, color 0.2s;
     }
-
-    .sidebar-close-btn:hover {
+.sidebar-close-btn:hover {
       background: rgba(255, 255, 255, 0.1);
       color: var(--text-primary);
     }
-
-    /* Workspace Terminal Pane CSS */
-    .terminal-pane-resizer {
+/* Workspace Terminal Pane CSS */
+.terminal-pane-resizer {
       height: 6px;
       margin: -3px 0;
       background: transparent;
@@ -3945,42 +3391,24 @@ export class GdmLiveAudio extends LitElement {
       transition: background-color 0.2s;
       flex-shrink: 0;
     }
-    .terminal-pane-resizer:hover, .terminal-pane-resizer.dragging {
+.terminal-pane-resizer:hover, .terminal-pane-resizer.dragging {
       background-color: var(--glow-color);
       box-shadow: 0 0 8px var(--glow-color);
     }
-    .terminal-pane-container {
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-      background: rgba(12, 12, 12, 0.95);
-      border-top: 1px solid var(--border-color);
-      transition: height 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-      flex-shrink: 0;
-    }
-    .terminal-pane-container.dragging {
+.terminal-pane-container.dragging {
       transition: none !important;
     }
-    .terminal-pane-container.collapsed {
+.terminal-pane-container.collapsed {
       height: 32px !important;
       min-height: 32px !important;
     }
-    .terminal-pane-container.collapsed .terminal-screen,
+.terminal-pane-container.collapsed .terminal-screen,
     .terminal-pane-container.collapsed .terminal-input-row,
     .terminal-pane-container.collapsed .terminal-controls {
       display: none !important;
     }
-
-    /* Command Prompt Styled Terminal Window */
-    .terminal-window {
-      flex: 1;
-      background: #0c0c0c;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-
-    .terminal-header {
+/* Command Prompt Styled Terminal Window */
+.terminal-header {
       padding: 8px 12px;
       background: #1e1e1e;
       border-bottom: 1px solid #2d2d2d;
@@ -3991,28 +3419,21 @@ export class GdmLiveAudio extends LitElement {
       color: #9b9b9b;
       font-family: 'JetBrains Mono', 'Fira Code', monospace;
     }
-
-    .terminal-header-dots {
-      display: flex;
-      gap: 6px;
-    }
-
-    .terminal-dot {
+.terminal-dot {
       width: 10px;
       height: 10px;
       border-radius: 50%;
       cursor: pointer;
       transition: opacity 0.2s, transform 0.15s;
     }
-    .terminal-dot:hover {
+.terminal-dot:hover {
       opacity: 0.85;
       transform: scale(1.15);
     }
-    .terminal-dot.red { background: #ff5f56; }
-    .terminal-dot.yellow { background: #ffbd2e; }
-    .terminal-dot.green { background: #27c93f; }
-
-    .terminal-screen {
+.terminal-dot.red { background: #ff5f56; }
+.terminal-dot.yellow { background: #ffbd2e; }
+.terminal-dot.green { background: #27c93f; }
+.terminal-screen {
       flex: 1;
       padding: 16px;
       overflow-y: auto;
@@ -4028,45 +3449,24 @@ export class GdmLiveAudio extends LitElement {
       font-feature-settings: "liga" 0;
       letter-spacing: normal;
     }
-
-    .terminal-screen::-webkit-scrollbar {
+.terminal-screen::-webkit-scrollbar {
       width: 8px;
     }
-    .terminal-screen::-webkit-scrollbar-track {
+.terminal-screen::-webkit-scrollbar-track {
       background: rgba(0, 0, 0, 0.2);
     }
-    .terminal-screen::-webkit-scrollbar-thumb {
+.terminal-screen::-webkit-scrollbar-thumb {
       background: rgba(255, 255, 255, 0.1);
       border-radius: 4px;
     }
-    .terminal-screen::-webkit-scrollbar-thumb:hover {
+.terminal-screen::-webkit-scrollbar-thumb:hover {
       background: rgba(255, 255, 255, 0.25);
     }
-
-    .terminal-input-row {
-      padding: 12px 16px;
-      background: #0f0f0f;
-      border-top: 1px solid #1e1e1e;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      font-size: 0.85rem;
-      transition: all 0.3s ease;
-    }
-
-    .terminal-input-row.voice-active {
+.terminal-input-row.voice-active {
       background: rgba(39, 201, 63, 0.08);
       border-top-color: #27c93f;
     }
-
-    .terminal-prompt {
-      color: var(--glow-color);
-      flex-shrink: 0;
-      font-weight: 700;
-    }
-
-    .terminal-input {
+.terminal-input {
       flex: 1;
       background: transparent !important;
       border: none !important;
@@ -4078,105 +3478,49 @@ export class GdmLiveAudio extends LitElement {
       margin: 0 !important;
       box-shadow: none !important;
     }
-
-    .terminal-voice-btn {
-      background: transparent;
-      border: none;
-      color: #777;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 6px;
-      border-radius: 50%;
-      transition: all 0.2s ease;
-      margin-left: 4px;
-    }
-
-    .terminal-voice-btn:hover:not(:disabled) {
-      color: var(--glow-color);
-      background: rgba(255, 255, 255, 0.08);
-    }
-
-    .terminal-voice-btn.active {
+.terminal-voice-btn.active {
       color: #27c93f;
       background: rgba(39, 201, 63, 0.18);
       animation: pulse-mic-glow 1.5s infinite;
     }
-
-    .terminal-voice-btn:disabled {
-      opacity: 0.3;
-      cursor: not-allowed;
-    }
-
-    .terminal-window.voice-active {
+.terminal-window.voice-active {
       border-color: #27c93f !important;
       box-shadow: 0 0 15px rgba(39, 201, 63, 0.2) !important;
     }
-
-    @keyframes pulse-border-green {
+@keyframes pulse-border-green {
       0% { border-color: rgba(39, 201, 63, 0.4); box-shadow: 0 0 5px rgba(39, 201, 63, 0.1); }
       50% { border-color: rgba(39, 201, 63, 1.0); box-shadow: 0 0 15px rgba(39, 201, 63, 0.3); }
       100% { border-color: rgba(39, 201, 63, 0.4); box-shadow: 0 0 5px rgba(39, 201, 63, 0.1); }
     }
-
-    @keyframes pulse-mic-glow {
+@keyframes pulse-mic-glow {
       0% { box-shadow: 0 0 0 0 rgba(39, 201, 63, 0.4); }
       70% { box-shadow: 0 0 0 8px rgba(39, 201, 63, 0); }
       100% { box-shadow: 0 0 0 0 rgba(39, 201, 63, 0); }
     }
-
-    /* Terminal Action/Control Buttons */
-    .terminal-controls {
-      padding: 12px 16px;
-      border-top: 1px solid var(--border-color);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      background: rgba(0, 0, 0, 0.2);
-    }
-
-    .terminal-status-indicator {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      font-weight: 600;
-    }
-
-    .terminal-status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #888;
-    }
-    .terminal-status-dot.active {
+/* Terminal Action/Control Buttons */
+.terminal-status-dot.active {
       background: #27c93f;
       box-shadow: 0 0 8px #27c93f;
     }
-    .terminal-status-dot.starting {
+.terminal-status-dot.starting {
       background: #ffaa00;
       box-shadow: 0 0 8px #ffaa00;
       animation: status-pulse-orange 1s infinite alternate;
     }
-    .terminal-status-dot.stopping {
+.terminal-status-dot.stopping {
       background: #ff2a2a;
       box-shadow: 0 0 8px #ff2a2a;
       animation: status-pulse-red 1s infinite alternate;
     }
-    @keyframes status-pulse-orange {
+@keyframes status-pulse-orange {
       from { opacity: 0.5; transform: scale(0.9); }
       to { opacity: 1; transform: scale(1.1); }
     }
-    @keyframes status-pulse-red {
+@keyframes status-pulse-red {
       from { opacity: 0.5; transform: scale(0.9); }
       to { opacity: 1; transform: scale(1.1); }
     }
-
-    .terminal-btn {
+.terminal-btn {
       background: var(--glow-color-faded);
       border: 1px solid var(--glow-color);
       color: var(--text-primary);
@@ -4189,174 +3533,46 @@ export class GdmLiveAudio extends LitElement {
       letter-spacing: 0.5px;
       transition: all 0.2s ease;
     }
-
-    .terminal-btn:hover:not(:disabled) {
+.terminal-btn:hover:not(:disabled) {
       background: var(--glow-color);
       color: #000;
       box-shadow: 0 0 10px var(--glow-color);
     }
-
-    .terminal-btn.stop {
+.terminal-btn.stop {
       border-color: #ff5555;
       background: rgba(255, 85, 85, 0.15);
       color: #ff8888;
     }
-
-    .terminal-btn.stop:hover:not(:disabled) {
+.terminal-btn.stop:hover:not(:disabled) {
       background: #ff5555;
       color: #000;
       box-shadow: 0 0 12px #ff5555;
     }
-
-    .terminal-btn:disabled {
+.terminal-btn:disabled {
       opacity: 0.5;
       cursor: not-allowed;
     }
-
-    /* Floating Tab Trigger (All Positions) */
-    .terminal-float-tab {
-      position: fixed;
-      background: rgba(10, 10, 14, 0.85);
-      border: 1px solid var(--border-color);
-      cursor: pointer;
-      z-index: 115;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      color: var(--glow-color);
-      box-shadow: 0 0 15px rgba(0, 0, 0, 0.5);
-      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    }
-
-    .terminal-float-tab.dragging {
+/* Floating Tab Trigger (All Positions) */
+.terminal-float-tab.dragging {
       transition: none !important;
     }
-
-    .terminal-float-tab:hover {
-      background: rgba(15, 15, 22, 0.95);
-      color: var(--text-primary);
-      border-color: var(--glow-color);
-    }
-
-    /* Float tab layout per position */
-    .terminal-float-tab.pos-right {
-      right: 0;
-      top: 50%;
-      transform: translateY(-50%);
-      border-right: none;
-      padding: 16px 8px;
-      border-top-left-radius: 10px;
-      border-bottom-left-radius: 10px;
-      flex-direction: column;
-    }
-    .terminal-float-tab.pos-right.shifted {
-      right: 420px;
-    }
-    .terminal-float-tab.pos-right .terminal-float-tab-text {
-      writing-mode: vertical-rl;
-      text-orientation: mixed;
-    }
-
-    .terminal-float-tab.pos-left {
-      left: 0;
-      top: 50%;
-      transform: translateY(-50%);
-      border-left: none;
-      padding: 16px 8px;
-      border-top-right-radius: 10px;
-      border-bottom-right-radius: 10px;
-      flex-direction: column;
-    }
-    .terminal-float-tab.pos-left.shifted {
-      left: 420px;
-    }
-    .terminal-float-tab.pos-left .terminal-float-tab-text {
-      writing-mode: vertical-rl;
-      text-orientation: mixed;
-    }
-
-    .terminal-float-tab.pos-top {
-      top: 0;
-      left: 50%;
-      transform: translateX(-50%);
-      border-top: none;
-      padding: 8px 16px;
-      border-bottom-left-radius: 10px;
-      border-bottom-right-radius: 10px;
-      flex-direction: row;
-    }
-    .terminal-float-tab.pos-top.shifted {
-      top: 320px;
-    }
-    .terminal-float-tab.pos-top .terminal-float-tab-text {
-      writing-mode: horizontal-tb;
-    }
-
-    .terminal-float-tab.pos-bottom {
-      bottom: 0;
-      left: 50%;
-      transform: translateX(-50%);
-      border-bottom: none;
-      padding: 8px 16px;
-      border-top-left-radius: 10px;
-      border-top-right-radius: 10px;
-      flex-direction: row;
-    }
-    .terminal-float-tab.pos-bottom.shifted {
-      bottom: 320px;
-    }
-    .terminal-float-tab.pos-bottom .terminal-float-tab-text {
-      writing-mode: horizontal-tb;
-    }
-
-    .terminal-float-tab svg {
-      width: 20px;
-      height: 20px;
-    }
-
-    .terminal-float-tab-text {
-      font-size: 0.75rem;
-      font-weight: 700;
-      letter-spacing: 1.5px;
-      text-transform: uppercase;
-    }
-
-    @media (max-width: 768px) {
-      .agent-sidebar {
-        width: 100vw;
-        position: fixed;
-        right: 0;
-        top: 0;
-        bottom: 0;
-      }
-      .terminal-float-tab.shifted {
-        right: 0;
-        display: none;
-      }
-      .settings-modal-body {
+/* Float tab layout per position */
+@media (max-width: 768px) {.settings-modal-body {
         flex-direction: column;
       }
-
-      .settings-modal {
-        width: 95vw;
-        max-height: 85vh;
-      }
-
-      .settings-nav {
+.settings-nav {
         border-right: none;
         border-bottom: 1px solid var(--border-color);
         padding: 16px;
         width: 100%;
         display: block;
       }
-
-      .settings-nav h2 {
+.settings-nav h2 {
         margin-bottom: 16px;
         text-align: center;
         font-size: 1.1rem;
       }
-
-      .settings-nav ul {
+.settings-nav ul {
         flex-direction: row;
         overflow-x: auto;
         gap: 0;
@@ -4364,18 +3580,15 @@ export class GdmLiveAudio extends LitElement {
         -ms-overflow-style: none; /* IE and Edge */
         scrollbar-width: none; /* Firefox */
       }
-
-      .settings-nav ul::-webkit-scrollbar {
+.settings-nav ul::-webkit-scrollbar {
         display: none; /* Chrome, Safari, Opera */
       }
-
-      .settings-nav button {
+.settings-nav button {
         padding: 8px 16px;
         white-space: nowrap;
         text-align: center;
       }
-
-      .settings-nav button.active::before {
+.settings-nav button.active::before {
         left: 50%;
         top: auto;
         bottom: 0;
@@ -4384,16 +3597,13 @@ export class GdmLiveAudio extends LitElement {
         height: 3px;
         border-radius: 3px 3px 0 0;
       }
-
-      .settings-content {
+.settings-content {
         padding: 24px 16px;
       }
-
-      .theme-selector {
+.theme-selector {
         grid-template-columns: 1fr;
       }
-
-      .hud {
+.hud {
         padding: 15px;
         padding-left: calc(15px + env(safe-area-inset-left));
         padding-right: calc(15px + env(safe-area-inset-right));
@@ -4402,35 +3612,29 @@ export class GdmLiveAudio extends LitElement {
         align-items: flex-start;
         gap: 12px;
       }
-
-      .hud-actions {
+.hud-actions {
         align-self: flex-end;
       }
-
-      .chat-panel {
+.chat-panel {
         display: none; /* Too cluttered on small screens */
       }
-      .camera-view, .screen-view {
+.camera-view, .screen-view {
         width: 120px;
         top: calc(15px + env(safe-area-inset-top));
         right: calc(15px + env(safe-area-inset-right));
       }
-      .screen-view {
+.screen-view {
         top: calc(160px + env(safe-area-inset-top));
       }
-
-      /* Hide status display and citations on mobile for a cleaner view */
-      .status-display,
+/* Hide status display and citations on mobile for a cleaner view */
+.status-display,
       .citations {
         display: none;
-      }
-    }
-
-    /* ==========================================================================
+      }}
+/* ==========================================================================
        LUMIN TOP NAVIGATION & MULTI-MODE WORKSPACE STYLES
        ========================================================================== */
-
-    .app-root {
+.app-root {
       display: flex;
       flex-direction: column;
       width: 100vw;
@@ -4442,18 +3646,466 @@ export class GdmLiveAudio extends LitElement {
       color: var(--text-primary, #e0e0e0);
       box-sizing: border-box;
     }
-
-    /* Top Navigation Bar */
-    .lumin-top-nav {
+/* ==========================================================================
+       Muse-STYLE SHELL (Dec 27, 2026): slim left sidebar + main column.
+       One quiet rail, one centered conversation column, one pill
+       composer. Everything else lives behind menus.
+       ========================================================================== */
+.app-shell {
+      display: flex;
+      flex-direction: row;
+      flex: 1 1 0%;
+      min-height: 0;
+      width: 100%;
+      position: relative;
+    }
+.app-main-column {
+      flex: 1 1 0%;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+/* --- Sidebar --- */
+.lumin-sidebar {
+      width: 264px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      background: #0a0c12;
+      border-right: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 12px 10px 10px;
+      box-sizing: border-box;
+      min-height: 0;
+      z-index: 200;
+    }
+.sidebar-brand-row {
+      display: flex;
+      align-items: center;
+      padding: 2px 4px 10px;
+    }
+.sidebar-new-chat {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      background: rgba(0, 170, 255, 0.10);
+      border: 1px solid rgba(0, 170, 255, 0.28);
+      border-radius: 10px;
+      color: #e0f2fe;
+      font-size: 0.83rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+.sidebar-new-chat:hover {
+      background: rgba(0, 170, 255, 0.18);
+      border-color: rgba(0, 170, 255, 0.45);
+    }
+.sidebar-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      margin-bottom: 10px;
+    }
+.sidebar-nav-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 7px 10px;
+      background: transparent;
+      border: none;
+      border-radius: 8px;
+      color: var(--text-secondary, #94a3b8);
+      font-size: 0.85rem;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.15s, color 0.15s;
+    }
+.sidebar-nav-item:hover {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary, #f8fafc);
+    }
+.sidebar-nav-item.active {
+      background: rgba(255, 255, 255, 0.07);
+      color: #ffffff;
+    }
+.sidebar-nav-item.active svg {
+      color: var(--glow-color, #00aaff);
+    }
+.sidebar-threads-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px 6px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+      color: var(--text-muted, #64748b);
+      user-select: none;
+    }
+.sidebar-refresh-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted, #64748b);
+      cursor: pointer;
+      padding: 2px;
+      display: inline-flex;
+      border-radius: 4px;
+      transition: color 0.15s;
+    }
+.sidebar-refresh-btn:hover {
+      color: var(--text-primary, #f8fafc);
+    }
+.sidebar-thread-list {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding-bottom: 6px;
+    }
+.sidebar-thread-empty {
+      padding: 8px 10px;
+      font-size: 0.8rem;
+      color: var(--text-muted, #64748b);
+    }
+.sidebar-thread-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 8px 7px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      color: var(--text-secondary, #94a3b8);
+      transition: background 0.15s, color 0.15s;
+      user-select: none;
+    }
+.sidebar-thread-item:hover {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary, #f8fafc);
+    }
+.sidebar-thread-item.active {
+      background: rgba(0, 170, 255, 0.12);
+      color: #ffffff;
+    }
+.sidebar-thread-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 0.83rem;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+.sidebar-thread-meta {
+      flex-shrink: 0;
+      font-size: 0.66rem;
+      font-family: var(--font-mono, monospace);
+      color: var(--text-muted, #64748b);
+      background: rgba(255, 255, 255, 0.05);
+      padding: 1px 6px;
+      border-radius: 999px;
+    }
+.sidebar-thread-delete {
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: none;
+      border-radius: 5px;
+      color: var(--text-muted, #64748b);
+      font-size: 0.95rem;
+      line-height: 1;
+      cursor: pointer;
+      padding: 0;
+    }
+.sidebar-thread-item:hover .sidebar-thread-delete {
+      display: inline-flex;
+    }
+.sidebar-thread-delete:hover {
+      background: rgba(255, 85, 85, 0.18);
+      color: #fca5a5;
+    }
+.sidebar-footer {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 9px 10px 2px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 0.72rem;
+      color: var(--text-muted, #64748b);
+      user-select: none;
+    }
+.sidebar-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+.sidebar-status-dot.active {
+      background: #27c93f;
+      box-shadow: 0 0 6px rgba(39, 201, 63, 0.8);
+    }
+.sidebar-status-dot.starting {
+      background: #ffaa00;
+      box-shadow: 0 0 6px rgba(255, 170, 0, 0.8);
+    }
+.sidebar-status-dot.stopping {
+      background: #ff2a2a;
+      box-shadow: 0 0 6px rgba(255, 42, 42, 0.8);
+    }
+.sidebar-backdrop {
+      display: none;
+    }
+.sidebar-toggle-btn {
+      /* Always visible (Dec 27, 2026): on desktop this button collapses
+         the sidebar rail; on small screens it opens the overlay. */
+      display: inline-flex;
+    }
+@media (max-width: 900px) {.lumin-sidebar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        transform: translateX(-105%);
+        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+        box-shadow: 0 0 60px rgba(0, 0, 0, 0.6);
+      }
+.lumin-sidebar.open {
+        transform: translateX(0);
+      }
+.sidebar-backdrop {
+        display: block;
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.5);
+        z-index: 190;
+      }
+.sidebar-toggle-btn {
+        display: inline-flex;
+      }}
+/* Desktop sidebar collapse (Dec 27, 2026): the top-bar toggle hides
+   the in-flow rail entirely and the main column takes the full width.
+   Scoped to >900px so it can never fight the mobile off-canvas mode
+   above; the toggle button itself lives in the top bar, outside the
+   sidebar, so it stays reachable in both states. */
+@media (min-width: 901px) {
+  .lumin-sidebar {
+        transition: width 0.25s cubic-bezier(0.16, 1, 0.3, 1), padding 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s ease;
+      }
+  .lumin-sidebar.collapsed {
+        width: 0;
+        padding-left: 0;
+        padding-right: 0;
+        border-right-color: transparent;
+        opacity: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+}
+/* --- Top bar additions: Call button + overflow menu --- */
+.nav-call-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: var(--text-primary, #f8fafc);
+      font-size: 0.8rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+.nav-call-btn:hover {
+      background: rgba(255, 255, 255, 0.11);
+    }
+/* Live call: the pill fills call-green so "you are on a call" reads
+   at a glance — like an actual phone call (owner, Dec 27, 2026).
+   The fill is opaque and carries its own deep-green foreground, so
+   contrast holds in light and dark themes alike. The EQ pulse
+   stays as a secondary cue (see the currentColor rule below). */
+.nav-call-btn.active {
+      background: #22c55e;
+      border-color: #16a34a;
+      color: #052e12;
+    }
+/* Hover while live = hang up: the pill turns red, but ONLY when a
+   click would really end the call. While reconnecting the button
+   is disabled (its disabled state binds to the reconnecting flag)
+   and clicks are ignored, so the :not(:disabled) gate keeps it
+   green — the pill never promises an action it won't take. */
+.nav-call-btn.active:hover:not(:disabled) {
+      background: #dc2626;
+      border-color: #b91c1c;
+      color: #ffffff;
+    }
+/* The words swap with the color (owner, Dec 27, 2026): the pill
+   reads "Call" normally and "End call" exactly when the red hover
+   shows — the SAME :hover:not(:disabled) gate, so the label can
+   never promise a hang-up while reconnecting (clicks guarded off). */
+.nav-call-btn .nav-call-label-end {
+      display: none;
+    }
+.nav-call-btn.active:hover:not(:disabled) .nav-call-label-end {
+      display: inline;
+    }
+.nav-call-btn.active:hover:not(:disabled) .nav-call-label-idle {
+      display: none;
+    }
+/* On the colored fills the EQ bars take the pill's foreground
+   instead of their idle blue, so they stay readable on the green
+   (and flip to white over the red hover). */
+.nav-call-btn.active .tab-live-voice-pulse span {
+      background: currentColor;
+    }
+.nav-overflow-wrap {
+      position: relative;
+      display: inline-flex;
+    }
+.nav-overflow-menu,
+    .composer-plus-menu {
+      position: absolute;
+      background: rgba(17, 21, 32, 0.98);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.75);
+      padding: 6px;
+      z-index: 10001;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      animation: popover-enter 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+.nav-overflow-menu {
+      top: calc(100% + 8px);
+      right: 0;
+      width: 230px;
+    }
+.nav-menu-item,
+    .plus-menu-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 8px 10px;
+      background: transparent;
+      border: none;
+      border-radius: 9px;
+      color: var(--text-primary, #f8fafc);
+      font-size: 0.83rem;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s;
+      box-sizing: border-box;
+    }
+.nav-menu-item:hover,
+    .plus-menu-item:hover {
+      background: rgba(255, 255, 255, 0.07);
+    }
+.nav-menu-item.danger {
+      color: #f87171;
+    }
+.nav-menu-item.danger:hover {
+      background: rgba(255, 85, 85, 0.12);
+    }
+.nav-menu-state,
+    .plus-menu-state {
+      margin-left: auto;
+      font-size: 0.7rem;
+      font-family: var(--font-mono, monospace);
+      color: var(--text-muted, #64748b);
+      text-transform: capitalize;
+    }
+.nav-menu-divider,
+    .plus-menu-divider {
+      height: 1px;
+      background: rgba(255, 255, 255, 0.08);
+      margin: 5px 4px;
+    }
+/* --- Composer '+' menu --- */
+.composer-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 768px;
+      margin: 0 auto;
+    }
+.composer-plus-menu {
+      bottom: calc(100% + 10px);
+      left: 0;
+      width: 288px;
+      max-height: min(62vh, 560px);
+      overflow-y: auto;
+    }
+.plus-menu-icon {
+      width: 20px;
+      flex-shrink: 0;
+      text-align: center;
+      font-size: 0.9rem;
+    }
+.plus-menu-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+.plus-menu-cmd {
+      color: var(--text-muted, #64748b);
+      font-family: var(--font-mono, monospace);
+      font-size: 0.72rem;
+    }
+.plus-menu-group-label {
+      padding: 4px 10px 2px;
+      font-size: 0.64rem;
+      font-weight: 700;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+      color: var(--text-muted, #64748b);
+      user-select: none;
+    }
+.composer-plus-btn {
+      transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), color 0.15s, background-color 0.15s !important;
+    }
+.composer-plus-btn.open {
+      transform: rotate(45deg);
+      color: var(--glow-color, #00aaff);
+    }
+/* Top Navigation Bar — quiet single row (Dec 27, 2026): model
+       pill left, Call / Settings / overflow right. The segmented
+       tab cluster is gone; mode navigation lives in the sidebar. */
+.lumin-top-nav {
       height: 48px;
       min-height: 48px;
       width: 100%;
       background: rgba(8, 10, 16, 0.94);
       backdrop-filter: blur(24px) saturate(180%);
       -webkit-backdrop-filter: blur(24px) saturate(180%);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-      display: grid;
-      grid-template-columns: 1fr auto 1fr;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      justify-content: space-between;
       align-items: center;
       padding: 0 16px;
       padding-left: calc(16px + env(safe-area-inset-left));
@@ -4466,8 +4118,7 @@ export class GdmLiveAudio extends LitElement {
       box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
       position: relative;
     }
-
-    .nav-left-section {
+.nav-left-section {
       display: flex;
       align-items: center;
       gap: 10px;
@@ -4475,8 +4126,7 @@ export class GdmLiveAudio extends LitElement {
       min-width: 0;
       position: relative;
     }
-
-    .nav-brand-compact {
+.nav-brand-compact {
       display: flex;
       align-items: center;
       gap: 8px;
@@ -4491,17 +4141,14 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
       position: relative;
     }
-
-    .nav-brand-compact:hover {
+.nav-brand-compact:hover {
       background: rgba(0, 170, 255, 0.05);
       border-color: rgba(0, 170, 255, 0.15);
     }
-
-    .nav-brand-compact:active {
+.nav-brand-compact:active {
       transform: scale(0.96);
     }
-
-    .brand-title-compact {
+.brand-title-compact {
       font-size: 0.96rem;
       font-weight: 800;
       letter-spacing: 2px;
@@ -4511,23 +4158,20 @@ export class GdmLiveAudio extends LitElement {
       transition: color 0.25s ease, text-shadow 0.25s ease, letter-spacing 0.25s ease;
       display: inline-block;
     }
-
-    .nav-brand-compact:hover .brand-title-compact {
+.nav-brand-compact:hover .brand-title-compact {
       color: #38bdf8;
       text-shadow: 0 0 12px rgba(56, 189, 248, 0.65), 0 0 24px rgba(0, 170, 255, 0.35);
       letter-spacing: 2.3px;
     }
-
-    /* LUMIN Multi-Click Easter Egg Particle & Ripple System */
-    .lumin-easter-egg-container {
+/* LUMIN Multi-Click Easter Egg Particle & Ripple System */
+.lumin-easter-egg-container {
       position: fixed;
       inset: 0;
       pointer-events: none;
       z-index: 9999;
       overflow: hidden;
     }
-
-    .lumin-easter-egg-ripple {
+.lumin-easter-egg-ripple {
       position: absolute;
       top: 24px;
       left: 36px;
@@ -4538,23 +4182,19 @@ export class GdmLiveAudio extends LitElement {
       transform: translate(-50%, -50%);
       animation: lumin-egg-expand 2.2s cubic-bezier(0.1, 0.8, 0.3, 1) forwards;
     }
-
-    .lumin-easter-egg-ripple.unlocked {
+.lumin-easter-egg-ripple.unlocked {
       background: radial-gradient(circle, rgba(255, 215, 0, 0.6) 0%, rgba(0, 255, 196, 0.35) 40%, rgba(255, 174, 0, 0) 70%);
     }
-
-    .lumin-easter-egg-ripple.relocked {
+.lumin-easter-egg-ripple.relocked {
       background: radial-gradient(circle, rgba(56, 189, 248, 0.5) 0%, rgba(168, 85, 247, 0.3) 40%, rgba(0, 255, 127, 0) 70%);
     }
-
-    .lumin-easter-egg-particle {
+.lumin-easter-egg-particle {
       position: absolute;
       border-radius: 50%;
       pointer-events: none;
       animation: lumin-particle-flight 2.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
-
-    .lumin-easter-egg-banner {
+.lumin-easter-egg-banner {
       position: absolute;
       top: 64px;
       left: 20px;
@@ -4573,22 +4213,19 @@ export class GdmLiveAudio extends LitElement {
       letter-spacing: 0.8px;
       animation: lumin-banner-slide 2.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
-
-    .lumin-easter-egg-banner.unlocked {
+.lumin-easter-egg-banner.unlocked {
       border: 1px solid rgba(255, 215, 0, 0.75);
       background: rgba(18, 14, 6, 0.95);
       box-shadow: 0 4px 28px rgba(255, 174, 0, 0.45), 0 0 16px rgba(0, 255, 196, 0.3);
       color: #fef08a;
     }
-
-    .lumin-easter-egg-banner.relocked {
+.lumin-easter-egg-banner.relocked {
       border: 1px solid rgba(56, 189, 248, 0.6);
       background: rgba(8, 12, 22, 0.95);
       box-shadow: 0 4px 24px rgba(0, 170, 255, 0.4), 0 0 12px rgba(168, 85, 247, 0.3);
       color: #38bdf8;
     }
-
-    @keyframes lumin-egg-expand {
+@keyframes lumin-egg-expand {
       0% {
         width: 10px;
         height: 10px;
@@ -4603,8 +4240,7 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0;
       }
     }
-
-    @keyframes lumin-particle-flight {
+@keyframes lumin-particle-flight {
       0% {
         transform: translate(0, 0) scale(1);
         opacity: 1;
@@ -4617,8 +4253,7 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0;
       }
     }
-
-    @keyframes lumin-banner-slide {
+@keyframes lumin-banner-slide {
       0% {
         transform: translateY(-12px);
         opacity: 0;
@@ -4636,8 +4271,7 @@ export class GdmLiveAudio extends LitElement {
         opacity: 0;
       }
     }
-
-    .nav-runtime-pill {
+.nav-runtime-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -4657,180 +4291,65 @@ export class GdmLiveAudio extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
     }
-
-    .nav-runtime-pill:hover,
+.nav-runtime-pill:hover,
     .nav-runtime-pill.active {
       background: rgba(0, 170, 255, 0.12);
       border-color: rgba(0, 170, 255, 0.4);
       color: #ffffff;
       box-shadow: 0 0 10px rgba(0, 170, 255, 0.15);
     }
-
-    .runtime-status-dot {
+.runtime-status-dot {
       width: 6px;
       height: 6px;
       border-radius: 50%;
       flex-shrink: 0;
       background: #64748b;
     }
-
-    .runtime-status-dot.online {
+.runtime-status-dot.online {
       background: #22c55e;
       box-shadow: 0 0 6px #22c55e;
     }
-
-    .runtime-status-dot.starting {
+.runtime-status-dot.starting {
       background: #f59e0b;
       box-shadow: 0 0 6px #f59e0b;
       animation: pulse-yellow 1s infinite;
     }
-
-    .runtime-model-text {
+.runtime-model-text {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-
-    .chevron-icon {
+.chevron-icon {
       transition: transform 0.2s ease;
       flex-shrink: 0;
       color: #64748b;
     }
-
-    .chevron-icon.open {
+.chevron-icon.open {
       transform: rotate(180deg);
       color: #38bdf8;
     }
-
-    /* Centered Primary Navigation Cluster */
-    .nav-center-cluster {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      justify-self: center;
-      flex-shrink: 0;
-    }
-
-    /* Top Navigation Tabs - Centered & Balanced Desktop Segmented Rail Control */
-    .nav-tabs {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      background: rgba(4, 6, 12, 0.7);
-      padding: 3px 4px;
-      border-radius: 8px;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.04);
-      position: relative;
-      flex-shrink: 0;
-      margin: 0 auto;
-      height: 32px;
-      box-sizing: border-box;
-    }
-
-    .nav-tab {
-      position: relative;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 4px 12px;
-      height: 26px;
-      box-sizing: border-box;
-      border-radius: 5px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--text-secondary, #94a3b8);
-      font-size: 0.78rem;
-      font-weight: 500;
-      font-family: var(--font-sans, sans-serif);
-      letter-spacing: 0.15px;
-      cursor: pointer;
-      transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
-      outline: none;
-      white-space: nowrap;
-      user-select: none;
-      line-height: 1;
-    }
-
-    .nav-tab svg {
-      width: 14px;
-      height: 14px;
-      color: #64748b;
-      flex-shrink: 0;
-      transition: color 0.15s, transform 0.15s;
-    }
-
-    .nav-tab:hover {
-      color: #f1f5f9;
-      background: rgba(255, 255, 255, 0.06);
-      border-color: rgba(255, 255, 255, 0.05);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    }
-
-    .nav-tab:hover svg {
-      color: #cbd5e1;
-      transform: translateY(-1px);
-    }
-
-    .nav-tab:active {
-      transform: scale(0.97);
-    }
-
-    /* Active Tab State */
-    .nav-tab.active {
+/* Centered Primary Navigation Cluster */
+/* Top Navigation Tabs - Centered & Balanced Desktop Segmented Rail Control */
+/* Active Tab State */
+.nav-tab.active {
       color: #ffffff;
       font-weight: 600;
       background: linear-gradient(180deg, rgba(30, 41, 59, 0.95) 0%, rgba(15, 23, 42, 0.98) 100%);
       border-color: rgba(0, 170, 255, 0.45);
       box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45), 0 0 14px rgba(0, 170, 255, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.18);
     }
-
-    .nav-tab.active svg {
+.nav-tab.active svg {
       color: var(--glow-color, #00aaff);
       filter: drop-shadow(0 0 5px rgba(0, 170, 255, 0.6));
       transform: scale(1.05);
     }
-
-    .nav-tab .tab-hotkey {
-      font-size: 0.58rem;
-      font-family: var(--font-mono, monospace);
-      font-weight: 600;
-      padding: 1px 4px;
-      border-radius: 3px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      color: #64748b;
-      line-height: 1;
-      margin-left: 2px;
-      transition: all 0.15s;
-    }
-
-    .nav-tab:hover .tab-hotkey {
-      color: #94a3b8;
-      border-color: rgba(255, 255, 255, 0.12);
-      background: rgba(255, 255, 255, 0.08);
-    }
-
-    .nav-tab.active .tab-hotkey {
+.nav-tab.active .tab-hotkey {
       background: rgba(0, 170, 255, 0.16);
       border-color: rgba(0, 170, 255, 0.35);
       color: #38bdf8;
     }
-
-    .nav-mini-eq span {
-      width: 1.5px;
-      height: 100%;
-      background: #38bdf8;
-      border-radius: 1px;
-      animation: voice-bar 0.6s ease-in-out infinite alternate;
-    }
-    .nav-mini-eq span:nth-child(2) { animation-delay: 0.15s; height: 50%; }
-    .nav-mini-eq span:nth-child(3) { animation-delay: 0.3s; height: 80%; }
-
-    /* Right Action Bar Clean */
-    .nav-actions-clean {
+/* Right Action Bar Clean */
+.nav-actions-clean {
       display: flex;
       align-items: center;
       justify-content: flex-end;
@@ -4838,26 +4357,8 @@ export class GdmLiveAudio extends LitElement {
       gap: 6px;
       min-width: 0;
     }
-
-    .nav-divider {
-      width: 1px;
-      height: 18px;
-      background: rgba(255, 255, 255, 0.08);
-      margin: 0 2px;
-      flex-shrink: 0;
-    }
-
-    .console-active-dot {
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: #22c55e;
-      box-shadow: 0 0 5px #22c55e;
-      margin-left: 2px;
-    }
-
-    /* Expandable Runtime Controls Drawer Popover - Intelligently Viewport Clamped & Fixed */
-    .runtime-drawer-popover {
+/* Expandable Runtime Controls Drawer Popover - Intelligently Viewport Clamped & Fixed */
+.runtime-drawer-popover {
       position: fixed;
       background: rgba(13, 16, 24, 0.98);
       backdrop-filter: blur(24px);
@@ -4871,14 +4372,24 @@ export class GdmLiveAudio extends LitElement {
       overflow: hidden;
       box-sizing: border-box;
       animation: popover-enter 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+      /* The enter animation grows out of the pill it is anchored to:
+         top-left when the popover hangs below the pill, bottom-left
+         when it flips up above it. */
+      transform-origin: top left;
     }
-
-    @keyframes popover-enter {
+.runtime-drawer-popover.flip-up {
+      transform-origin: bottom left;
+      animation-name: popover-enter-up;
+    }
+@keyframes popover-enter {
       from { opacity: 0; transform: translateY(-8px) scale(0.98); }
       to { opacity: 1; transform: translateY(0) scale(1); }
     }
-
-    .runtime-drawer-header {
+@keyframes popover-enter-up {
+      from { opacity: 0; transform: translateY(8px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+.runtime-drawer-header {
       padding: 10px 14px;
       background: rgba(20, 26, 38, 0.9);
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -4887,8 +4398,7 @@ export class GdmLiveAudio extends LitElement {
       justify-content: space-between;
       flex-shrink: 0;
     }
-
-    .runtime-drawer-title {
+.runtime-drawer-title {
       display: flex;
       align-items: center;
       gap: 7px;
@@ -4898,8 +4408,7 @@ export class GdmLiveAudio extends LitElement {
       color: #38bdf8;
       font-family: var(--font-mono, monospace);
     }
-
-    .runtime-drawer-close {
+.runtime-drawer-close {
       background: transparent;
       border: none;
       color: #94a3b8;
@@ -4910,12 +4419,10 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 4px;
       transition: color 0.15s;
     }
-
-    .runtime-drawer-close:hover {
+.runtime-drawer-close:hover {
       color: #ffffff;
     }
-
-    .runtime-drawer-body {
+.runtime-drawer-body {
       padding: 12px 14px;
       display: flex;
       flex-direction: column;
@@ -4925,14 +4432,12 @@ export class GdmLiveAudio extends LitElement {
       max-height: calc(100vh - 120px);
       max-height: calc(100dvh - 120px);
     }
-
-    .runtime-control-group {
+.runtime-control-group {
       display: flex;
       flex-direction: column;
       gap: 6px;
     }
-
-    .runtime-group-label {
+.runtime-group-label {
       font-size: 0.64rem;
       font-weight: 700;
       letter-spacing: 0.5px;
@@ -4940,8 +4445,7 @@ export class GdmLiveAudio extends LitElement {
       font-family: var(--font-mono, monospace);
       text-transform: uppercase;
     }
-
-    .runtime-agent-row {
+.runtime-agent-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -4951,13 +4455,11 @@ export class GdmLiveAudio extends LitElement {
       background: rgba(255, 255, 255, 0.03);
       border: 1px solid rgba(255, 255, 255, 0.06);
     }
-
-    .runtime-quick-buttons {
+.runtime-quick-buttons {
       display: flex;
       gap: 6px;
     }
-
-    .runtime-btn {
+.runtime-btn {
       flex: 1;
       padding: 6px 8px;
       border-radius: 6px;
@@ -4970,37 +4472,25 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.15s;
       text-align: center;
     }
-
-    .runtime-btn:hover {
+.runtime-btn:hover {
       background: rgba(0, 170, 255, 0.15);
       border-color: rgba(0, 170, 255, 0.4);
       color: #ffffff;
     }
-
-    /* Live Activity Indicators on Tabs */
-    .tab-indicator-dot {
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: #f59e0b;
-      margin-left: 2px;
-    }
-
-    .tab-indicator-dot.running {
+/* Live Activity Indicators on Tabs */
+.tab-indicator-dot.running {
       background: #22c55e;
       box-shadow: 0 0 6px #22c55e;
       animation: pulse-green 1.5s infinite;
     }
-
-    .tab-live-voice-pulse {
+.tab-live-voice-pulse {
       display: inline-flex;
       align-items: center;
       gap: 1.5px;
       height: 10px;
       margin-left: 2px;
     }
-
-    .tab-live-voice-pulse span {
+.tab-live-voice-pulse span {
       display: inline-block;
       width: 2px;
       height: 100%;
@@ -5008,84 +4498,52 @@ export class GdmLiveAudio extends LitElement {
       border-radius: 1px;
       animation: voice-bar 0.8s ease-in-out infinite alternate;
     }
-
-    .tab-live-voice-pulse span:nth-child(2) {
+.tab-live-voice-pulse span:nth-child(2) {
       animation-delay: 0.2s;
       height: 60%;
     }
-    .tab-live-voice-pulse span:nth-child(3) {
+.tab-live-voice-pulse span:nth-child(3) {
       animation-delay: 0.4s;
       height: 80%;
     }
-
-    @keyframes voice-bar {
+@keyframes voice-bar {
       0% { transform: scaleY(0.3); }
       100% { transform: scaleY(1); }
     }
-
-    @media (max-width: 1024px) {
-      .lumin-top-nav {
+@media (max-width: 1024px) {.lumin-top-nav {
         padding: 0 12px;
         gap: 8px;
       }
-      .nav-runtime-pill {
+.nav-runtime-pill {
         max-width: 150px;
-      }
-    }
-
-    @media (max-width: 768px) {
-      .lumin-top-nav {
+      }}
+@media (max-width: 768px) {.lumin-top-nav {
         padding: 0 8px;
         gap: 6px;
       }
-      .brand-title-compact {
+.brand-title-compact {
         font-size: 0.84rem;
         letter-spacing: 1.5px;
       }
-      .nav-runtime-pill {
+.nav-runtime-pill {
         display: none;
-      }
-      .nav-tab .tab-hotkey {
-        display: none;
-      }
-      .nav-tab {
-        padding: 3px 8px;
-        font-size: 0.74rem;
-      }
-    }
-
-    .agent-quick-status {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      padding: 3px 8px;
-      border-radius: 5px;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.07);
-      font-size: 0.68rem;
-      font-family: var(--font-mono);
-      font-weight: bold;
-    }
-
-    .status-dot {
+      }}
+.status-dot {
       width: 6px;
       height: 6px;
       border-radius: 50%;
       background: #64748b;
     }
-
-    .status-dot.active {
+.status-dot.active {
       background: #22c55e;
       box-shadow: 0 0 6px #22c55e;
     }
-
-    .status-dot.starting {
+.status-dot.starting {
       background: #f59e0b;
       box-shadow: 0 0 6px #f59e0b;
       animation: pulse-yellow 1s infinite;
     }
-
-    .nav-action-btn {
+.nav-action-btn {
       padding: 4px 10px;
       border-radius: 5px;
       font-size: 0.72rem;
@@ -5095,60 +4553,31 @@ export class GdmLiveAudio extends LitElement {
       border: 1px solid transparent;
       outline: none;
     }
-
-    .start-agent-btn {
+.start-agent-btn {
       background: rgba(34, 197, 94, 0.15);
       border-color: rgba(34, 197, 94, 0.3);
       color: #22c55e;
     }
-
-    .start-agent-btn:hover:not(:disabled) {
+.start-agent-btn:hover:not(:disabled) {
       background: rgba(34, 197, 94, 0.25);
       box-shadow: 0 0 10px rgba(34, 197, 94, 0.3);
     }
-
-    .stop-agent-btn {
+.stop-agent-btn {
       background: rgba(244, 63, 94, 0.15);
       border-color: rgba(244, 63, 94, 0.3);
       color: #f43f5e;
     }
-
-    .stop-agent-btn:hover {
+.stop-agent-btn:hover {
       background: rgba(244, 63, 94, 0.25);
       box-shadow: 0 0 10px rgba(244, 63, 94, 0.3);
     }
-
-    .nav-tab-btn-console {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      padding: 4px 9px;
-      border-radius: 5px;
-      font-size: 0.72rem;
-      font-weight: 600;
-      font-family: var(--font-mono, monospace);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      background: rgba(255, 255, 255, 0.03);
-      color: var(--text-secondary, #94a3b8);
-      cursor: pointer;
-      transition: all 0.15s;
-      outline: none;
-    }
-
-    .nav-tab-btn-console:hover {
-      background: rgba(255, 255, 255, 0.08);
-      color: #ffffff;
-      border-color: rgba(255, 255, 255, 0.14);
-    }
-
-    .nav-tab-btn-console.active {
+.nav-tab-btn-console.active {
       background: rgba(0, 170, 255, 0.15);
       border-color: rgba(0, 170, 255, 0.35);
       color: #38bdf8;
       box-shadow: 0 0 8px rgba(0, 170, 255, 0.2);
     }
-
-    .nav-icon-btn {
+.nav-icon-btn {
       width: 28px;
       height: 28px;
       border-radius: 6px;
@@ -5162,66 +4591,59 @@ export class GdmLiveAudio extends LitElement {
       transition: all 0.15s;
       outline: none;
     }
-
-    .nav-icon-btn:hover {
+.nav-icon-btn:hover {
       background: rgba(255, 255, 255, 0.08);
       color: #ffffff;
       border-color: rgba(255, 255, 255, 0.14);
     }
-
-    .nav-icon-btn.active {
+.nav-icon-btn.active {
       color: var(--glow-color, #00aaff);
       border-color: var(--glow-color, #00aaff);
       box-shadow: 0 0 8px var(--glow-color-faded, rgba(0, 170, 255, 0.3));
     }
-
-    /* Main Viewport Workspace (Below Header) */
-    .lumin-main-content {
-      flex: 1;
+/* Main Viewport Workspace (Below Header) */
+.lumin-main-content {
+      /* Dec 27, 2026: the shell (flex column) owns the height now —
+         the old 100vh-minus-topbar math double-counted once the
+         sidebar/status strip joined the column. */
+      flex: 1 1 0%;
+      min-height: 0;
       width: 100%;
-      height: calc(100vh - 50px);
-      height: calc(100dvh - 50px);
       position: relative;
       overflow: hidden;
     }
-
-    /* Visualizer Dynamic Stage Positioning */
-    .visualizer-stage {
+/* Visualizer Dynamic Stage Positioning */
+.visualizer-stage {
       transition: opacity 0.15s ease, box-shadow 0.18s ease, border-color 0.18s ease, transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
     }
-
-    /* Voice Mode: Fullscreen 3D Scene - Large, Central, Signature */
-    .visualizer-stage.mode-voice {
+/* Voice Mode: Fullscreen 3D Scene - Large, Central, Signature */
+.visualizer-stage.mode-voice {
       position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
       z-index: 1;
     }
-
-    /* Tab keep-alive (Dec 16, 2026): each tab surface is mounted once
+/* Tab keep-alive (Dec 16, 2026): each tab surface is mounted once
        and then only hidden/shown. display:contents keeps the wrapper
        layout-transparent so the absolutely-positioned surfaces lay out
        exactly as they did unmounted-per-switch; [hidden] must win
        over it, hence !important. No entry animation on the surfaces
        themselves anymore — surfaceFadeIn replaying on every switch
        was the visible flicker. */
-    .tab-keepalive {
+.tab-keepalive {
       display: contents;
     }
-
-    .tab-keepalive[hidden] {
+.tab-keepalive[hidden] {
       display: none !important;
     }
-
-    .voice-mode-overlay {
+.voice-mode-overlay {
       position: absolute;
       inset: 0;
       pointer-events: none;
       z-index: 10;
     }
-
-    @keyframes surfaceFadeIn {
+@keyframes surfaceFadeIn {
       from {
         opacity: 0;
         transform: translateY(3px) scale(0.998);
@@ -5231,19 +4653,16 @@ export class GdmLiveAudio extends LitElement {
         transform: translateY(0) scale(1);
       }
     }
-
-    .voice-mode-overlay .hud {
+.voice-mode-overlay .hud {
       pointer-events: none;
     }
-
-    .voice-mode-overlay .hud * {
+.voice-mode-overlay .hud * {
       pointer-events: auto;
     }
-
-    /* Voice call bar (Dec 16, 2026): sits bottom-center on the Voice
+/* Voice call bar (Dec 16, 2026): sits bottom-center on the Voice
        tab while a call is live — state line, what it heard, and the
        hang-up control. Always readable, never error-red. */
-    .voice-call-bar {
+.voice-call-bar {
       position: absolute;
       left: 50%;
       bottom: 28px;
@@ -5262,15 +4681,22 @@ export class GdmLiveAudio extends LitElement {
       pointer-events: auto;
       text-align: center;
     }
-
-    .voice-call-status {
+.voice-call-status {
       color: #eaf6ff;
       font-size: 15px;
       font-weight: 600;
       letter-spacing: 0.02em;
     }
-
-    .voice-call-heard {
+/* Failed-start notice (mic blocked / no mic): same bar, amber
+       accent per the plain-language error standard — never red. */
+.voice-call-notice {
+      border-color: rgba(255, 170, 0, 0.45);
+    }
+.voice-call-notice .voice-call-status {
+      color: #ffd9a0;
+      font-size: 14px;
+    }
+.voice-call-heard {
       color: rgba(234, 246, 255, 0.75);
       font-size: 13px;
       font-style: italic;
@@ -5279,13 +4705,11 @@ export class GdmLiveAudio extends LitElement {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-
-    .voice-call-actions {
+.voice-call-actions {
       display: flex;
       gap: 10px;
     }
-
-    .voice-call-end,
+.voice-call-end,
     .voice-call-talk,
     .voice-call-skip {
       border: none;
@@ -5295,25 +4719,21 @@ export class GdmLiveAudio extends LitElement {
       font-weight: 600;
       cursor: pointer;
     }
-
-    .voice-call-end {
+.voice-call-end {
       background: #d93025;
       color: #fff;
     }
-
-    .voice-call-talk,
+.voice-call-talk,
     .voice-call-skip {
       background: var(--glow-color, #00aaff);
       color: #04121f;
     }
-
-    .hud-button.call-active {
+.hud-button.call-active {
       background: rgba(217, 48, 37, 0.85) !important;
       color: #fff !important;
     }
-
-    /* Agent Mode: Adaptive 3D Sphere (Compact PIP / Micro-Orb Capsule / Hidden) */
-    .visualizer-stage.mode-agent {
+/* Agent Mode: Adaptive 3D Sphere (Compact PIP / Micro-Orb Capsule / Hidden) */
+.visualizer-stage.mode-agent {
       position: absolute;
       top: 48px;
       right: 16px;
@@ -5331,27 +4751,23 @@ export class GdmLiveAudio extends LitElement {
       touch-action: none;
       transition: box-shadow 0.25s ease, border-color 0.25s ease, opacity 0.2s ease;
     }
-
-    .visualizer-stage.mode-agent.is-dragging {
+.visualizer-stage.mode-agent.is-dragging {
       transition: none !important;
       user-select: none !important;
       box-shadow: 0 20px 48px rgba(0, 0, 0, 0.95), 0 0 32px rgba(0, 170, 255, 0.5) !important;
       border-color: rgba(0, 170, 255, 0.85) !important;
       will-change: left, top, width, height;
     }
-
-    .visualizer-stage.mode-agent.corner-top-left {
+.visualizer-stage.mode-agent.corner-top-left {
       left: 16px !important;
       right: auto !important;
       top: 48px !important;
     }
-
-    .visualizer-stage.mode-agent.vis-compact {
+.visualizer-stage.mode-agent.vis-compact {
       min-width: 180px;
       min-height: 120px;
     }
-
-    .pip-resize-handle {
+.pip-resize-handle {
       position: absolute;
       width: 18px;
       height: 18px;
@@ -5363,92 +4779,80 @@ export class GdmLiveAudio extends LitElement {
       user-select: none;
       transition: color 0.15s ease, transform 0.15s ease;
     }
-
-    .pip-resize-handle.handle-se {
+.pip-resize-handle.handle-se {
       bottom: 0;
       right: 0;
       cursor: nwse-resize;
       align-items: flex-end;
       justify-content: flex-end;
     }
-
-    .pip-resize-handle.handle-sw {
+.pip-resize-handle.handle-sw {
       bottom: 0;
       left: 0;
       cursor: nesw-resize;
       align-items: flex-end;
       justify-content: flex-start;
     }
-
-    .pip-resize-handle.handle-ne {
+.pip-resize-handle.handle-ne {
       top: 0;
       right: 0;
       cursor: nesw-resize;
       align-items: flex-start;
       justify-content: flex-end;
     }
-
-    .pip-resize-handle.handle-nw {
+.pip-resize-handle.handle-nw {
       top: 0;
       left: 0;
       cursor: nwse-resize;
       align-items: flex-start;
       justify-content: flex-start;
     }
-
-    .pip-resize-handle:hover,
+.pip-resize-handle:hover,
     .pip-resize-handle.active {
       color: var(--glow-color, #38bdf8);
       transform: scale(1.2);
     }
-
-    /* Edge Resize Hit Areas */
-    .pip-resize-edge {
+/* Edge Resize Hit Areas */
+.pip-resize-edge {
       position: absolute;
       z-index: 28;
       touch-action: none;
       user-select: none;
       transition: background 0.15s ease;
     }
-
-    .pip-resize-edge.edge-n {
+.pip-resize-edge.edge-n {
       top: 0;
       left: 18px;
       right: 18px;
       height: 6px;
       cursor: ns-resize;
     }
-
-    .pip-resize-edge.edge-s {
+.pip-resize-edge.edge-s {
       bottom: 0;
       left: 18px;
       right: 18px;
       height: 6px;
       cursor: ns-resize;
     }
-
-    .pip-resize-edge.edge-w {
+.pip-resize-edge.edge-w {
       left: 0;
       top: 18px;
       bottom: 18px;
       width: 6px;
       cursor: ew-resize;
     }
-
-    .pip-resize-edge.edge-e {
+.pip-resize-edge.edge-e {
       right: 0;
       top: 18px;
       bottom: 18px;
       width: 6px;
       cursor: ew-resize;
     }
-
-    .pip-resize-edge:hover,
+.pip-resize-edge:hover,
     .pip-resize-edge.active {
       background: rgba(0, 170, 255, 0.35);
     }
-
-    .pip-size-badge {
+.pip-size-badge {
       position: absolute;
       bottom: 8px;
       left: 10px;
@@ -5465,13 +4869,11 @@ export class GdmLiveAudio extends LitElement {
       transition: opacity 0.2s ease;
       z-index: 24;
     }
-
-    .visualizer-stage.mode-agent:hover .pip-size-badge,
+.visualizer-stage.mode-agent:hover .pip-size-badge,
     .visualizer-stage.mode-agent.is-dragging .pip-size-badge {
       opacity: 0.85;
     }
-
-    .visualizer-stage.mode-agent.vis-minimal {
+.visualizer-stage.mode-agent.vis-minimal {
       height: 34px;
       width: 172px;
       border-radius: 18px;
@@ -5486,80 +4888,38 @@ export class GdmLiveAudio extends LitElement {
       border: 1px solid rgba(0, 170, 255, 0.4);
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.7), 0 0 12px rgba(0, 170, 255, 0.2);
     }
-
-    .visualizer-stage.mode-agent.vis-minimal.is-dragging,
+.visualizer-stage.mode-agent.vis-minimal.is-dragging,
     .visualizer-stage.mode-agent.vis-minimal:active {
       cursor: grabbing !important;
     }
-
-    .visualizer-stage.mode-agent.vis-minimal gdm-live-audio-visuals-3d {
+.visualizer-stage.mode-agent.vis-minimal gdm-live-audio-visuals-3d {
       display: none !important;
     }
-
-    .visualizer-stage.mode-agent.vis-hidden {
+.visualizer-stage.mode-agent.vis-hidden {
       display: none !important;
       pointer-events: none !important;
       width: 0 !important;
       height: 0 !important;
       opacity: 0 !important;
     }
-
-    @media (max-height: 650px) {
-      .visualizer-stage.mode-agent.vis-compact {
+@media (max-height: 650px) {.visualizer-stage.mode-agent.vis-compact {
         width: 210px;
         height: 130px;
         max-height: calc(100% - 210px);
-      }
-    }
-
-    @media (max-width: 768px) {
-      .visualizer-stage.mode-agent.vis-compact {
+      }}
+@media (max-width: 768px) {.visualizer-stage.mode-agent.vis-compact {
         width: 180px;
         height: 110px;
         top: 8px;
         right: 8px;
-      }
-    }
-
-    .agent-vis-segmented {
-      display: inline-flex;
-      align-items: center;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid rgba(255, 255, 255, 0.09);
-      border-radius: 6px;
-      padding: 2px;
-      gap: 2px;
-    }
-
-    .agent-vis-seg-btn {
-      background: transparent;
-      border: none;
-      color: rgba(255, 255, 255, 0.6);
-      font-size: 0.68rem;
-      font-weight: 600;
-      padding: 2px 7px;
-      border-radius: 4px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      transition: all 0.15s ease;
-      white-space: nowrap;
-    }
-
-    .agent-vis-seg-btn:hover {
-      color: #fff;
-      background: rgba(255, 255, 255, 0.06);
-    }
-
-    .agent-vis-seg-btn.active {
+      }}
+.agent-vis-seg-btn.active {
       background: rgba(0, 170, 255, 0.2);
       border: 1px solid rgba(0, 170, 255, 0.4);
       color: #38bdf8;
       box-shadow: 0 0 8px rgba(0, 170, 255, 0.25);
     }
-
-    .pip-header {
+.pip-header {
       height: 32px;
       min-height: 32px;
       background: rgba(18, 20, 28, 0.96);
@@ -5577,31 +4937,26 @@ export class GdmLiveAudio extends LitElement {
       cursor: grab;
       touch-action: none;
     }
-
-    .pip-header:active,
+.pip-header:active,
     .visualizer-stage.mode-agent.is-dragging .pip-header {
       cursor: grabbing !important;
     }
-
-    .pip-title {
+.pip-title {
       display: flex;
       align-items: center;
       gap: 6px;
       pointer-events: none;
     }
-
-    .pip-drag-handle {
+.pip-drag-handle {
       opacity: 0.5;
       margin-right: -2px;
       transition: opacity 0.15s ease;
     }
-
-    .pip-header:hover .pip-drag-handle,
+.pip-header:hover .pip-drag-handle,
     .mini-capsule-content:hover .pip-drag-handle {
       opacity: 0.9;
     }
-
-    .pip-pulse-dot {
+.pip-pulse-dot {
       width: 6px;
       height: 6px;
       border-radius: 50%;
@@ -5609,8 +4964,7 @@ export class GdmLiveAudio extends LitElement {
       box-shadow: 0 0 6px var(--glow-color, #00aaff);
       animation: pulse-blue 2s infinite;
     }
-
-    .pip-actions {
+.pip-actions {
       position: relative;
       z-index: 20;
       display: flex;
@@ -5619,8 +4973,7 @@ export class GdmLiveAudio extends LitElement {
       cursor: default;
       pointer-events: auto !important;
     }
-
-    .pip-btn {
+.pip-btn {
       background: rgba(255, 255, 255, 0.05);
       border: 1px solid rgba(255, 255, 255, 0.08);
       color: #94a3b8;
@@ -5639,27 +4992,23 @@ export class GdmLiveAudio extends LitElement {
       pointer-events: auto !important;
       user-select: none;
     }
-
-    .pip-btn:hover {
+.pip-btn:hover {
       color: #fff;
       background: rgba(0, 170, 255, 0.2);
       border-color: rgba(0, 170, 255, 0.4);
       box-shadow: 0 0 8px rgba(0, 170, 255, 0.2);
     }
-
-    .pip-btn:active {
+.pip-btn:active {
       transform: scale(0.92);
     }
-
-    .pip-btn.close-btn:hover {
+.pip-btn.close-btn:hover {
       color: #ff6b6b;
       background: rgba(255, 68, 68, 0.2);
       border-color: rgba(255, 68, 68, 0.4);
       box-shadow: 0 0 8px rgba(255, 68, 68, 0.25);
     }
-
-    /* Minimal Capsule Bar Interior */
-    .mini-capsule-content {
+/* Minimal Capsule Bar Interior */
+.mini-capsule-content {
       display: flex;
       align-items: center;
       gap: 7px;
@@ -5672,13 +5021,11 @@ export class GdmLiveAudio extends LitElement {
       cursor: grab;
       touch-action: none;
     }
-
-    .mini-capsule-content:active,
+.mini-capsule-content:active,
     .visualizer-stage.mode-agent.is-dragging .mini-capsule-content {
       cursor: grabbing !important;
     }
-
-    .mini-orb-pulse {
+.mini-orb-pulse {
       width: 10px;
       height: 10px;
       border-radius: 50%;
@@ -5687,46 +5034,16 @@ export class GdmLiveAudio extends LitElement {
       animation: pulse-blue 1.5s infinite;
       flex-shrink: 0;
     }
-
-    .fullscreen-exit-btn {
-      position: absolute;
-      top: 20px;
-      right: 24px;
-      z-index: 60;
-      background: rgba(15, 15, 25, 0.85);
-      border: 1px solid rgba(0, 170, 255, 0.4);
-      color: #38bdf8;
-      padding: 8px 16px;
-      border-radius: 8px;
-      font-size: 0.82rem;
-      font-weight: 700;
-      cursor: pointer;
-      backdrop-filter: blur(12px);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6), 0 0 12px rgba(0, 170, 255, 0.3);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      transition: all 0.2s ease;
-    }
-
-    .fullscreen-exit-btn:hover {
-      background: rgba(0, 170, 255, 0.2);
-      border-color: #38bdf8;
-      color: #ffffff;
-      transform: translateY(-1px);
-    }
-
-    /* Settings Mode: Minimized background preview */
-    .visualizer-stage.mode-settings {
+/* Settings Mode: Minimized background preview */
+.visualizer-stage.mode-settings {
       position: absolute;
       inset: 0;
       opacity: 0.1;
       pointer-events: none;
       z-index: 1;
     }
-
-    /* Workspaces */
-    .agent-workspace-surface {
+/* Workspaces */
+.agent-workspace-surface {
       position: absolute;
       inset: 0;
       display: flex;
@@ -5735,25 +5052,20 @@ export class GdmLiveAudio extends LitElement {
       backdrop-filter: blur(8px);
       overflow: hidden;
     }
-
-    .agent-workspace-surface.dock-bottom {
+.agent-workspace-surface.dock-bottom {
       flex-direction: column;
     }
-
-    .agent-workspace-surface.dock-right {
+.agent-workspace-surface.dock-right {
       flex-direction: row;
     }
-
-    .agent-workspace-surface.dock-left {
+.agent-workspace-surface.dock-left {
       flex-direction: row;
     }
-
-    .agent-workspace-surface.dock-floating,
+.agent-workspace-surface.dock-floating,
     .agent-workspace-surface.dock-hidden {
       flex-direction: column;
     }
-
-    .agent-chat-wrapper {
+.agent-chat-wrapper {
       flex: 1 1 0%;
       min-width: 0;
       min-height: 0;
@@ -5763,9 +5075,8 @@ export class GdmLiveAudio extends LitElement {
       position: relative;
       overflow: hidden;
     }
-
-    /* Vertical and Horizontal Resizers */
-    .terminal-side-resizer {
+/* Vertical and Horizontal Resizers */
+.terminal-side-resizer {
       width: 6px;
       height: 100%;
       cursor: col-resize;
@@ -5776,80 +5087,19 @@ export class GdmLiveAudio extends LitElement {
       flex-shrink: 0;
       z-index: 20;
     }
-
-    .terminal-side-resizer:hover,
+.terminal-side-resizer:hover,
     .terminal-side-resizer.dragging {
       background: rgba(0, 170, 255, 0.4);
       border-color: #00aaff;
       box-shadow: 0 0 10px rgba(0, 170, 255, 0.5);
     }
-
-    .chat-cmd-chip {
-      width: auto !important;
-      height: auto !important;
-      min-height: 26px;
-      max-height: 28px;
-      align-self: center !important;
-      background: rgba(20, 26, 38, 0.85);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      color: #e2e8f0;
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 6px;
-      cursor: pointer;
-      white-space: nowrap;
-      flex-shrink: 0 !important;
-      transition: all 0.15s ease;
-      font-family: 'JetBrains Mono', monospace;
-      outline: none;
-      user-select: none;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
-      line-height: 1.2;
-    }
-    .chat-cmd-chip:hover {
-      background: rgba(0, 170, 255, 0.22);
-      border-color: rgba(0, 170, 255, 0.55);
-      color: #ffffff;
-      transform: translateY(-1px);
-      box-shadow: 0 4px 12px rgba(0, 170, 255, 0.25);
-    }
-    .chat-cmd-chip:active {
-      transform: translateY(0);
-      background: rgba(0, 170, 255, 0.3);
-    }
-
-    .nav-tab-btn-console {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 6px;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      background: rgba(255, 255, 255, 0.04);
-      color: #cbd5e1;
-      font-size: 0.75rem;
-      font-weight: 600;
-      font-family: 'JetBrains Mono', monospace;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      outline: none;
-    }
-    .nav-tab-btn-console:hover {
-      background: rgba(255, 255, 255, 0.1);
-      color: #ffffff;
-    }
-    .nav-tab-btn-console.active {
+.nav-tab-btn-console.active {
       background: rgba(0, 170, 255, 0.2);
       border-color: rgba(0, 170, 255, 0.45);
       color: #38bdf8;
       box-shadow: 0 0 10px rgba(0, 170, 255, 0.25);
     }
-
-    .settings-workspace-surface {
+.settings-workspace-surface {
       position: absolute;
       inset: 0;
       z-index: 20;
@@ -5859,42 +5109,38 @@ export class GdmLiveAudio extends LitElement {
       flex-direction: column;
       overflow: hidden;
     }
-
-    .studio-preview-resizer {
+.studio-preview-resizer {
       transition: background 0.15s ease, border-color 0.15s ease;
     }
-    .studio-preview-resizer:hover {
+.studio-preview-resizer:hover {
       background: rgba(56, 189, 248, 0.25) !important;
       border-top-color: rgba(56, 189, 248, 0.6) !important;
     }
-    .studio-preview-resizer:hover div:first-child {
+.studio-preview-resizer:hover div:first-child {
       background: #38bdf8 !important;
       box-shadow: 0 0 8px #38bdf8 !important;
     }
-    .studio-preview-resizer.dragging {
+.studio-preview-resizer.dragging {
       background: rgba(56, 189, 248, 0.4) !important;
       border-top-color: rgba(56, 189, 248, 0.9) !important;
     }
-    .studio-preview-resizer.dragging div:first-child {
+.studio-preview-resizer.dragging div:first-child {
       background: #38bdf8 !important;
       box-shadow: 0 0 12px #38bdf8 !important;
     }
-
-    /* ==========================================================================
+/* ==========================================================================
        Visualizer-Only / Cinema Mode (Minimal Chrome, Full Immersion 3D Canvas)
        ========================================================================== */
-    .app-root.visualizer-only-mode {
+.app-root.visualizer-only-mode {
       overflow: hidden;
     }
-
-    .app-root.visualizer-only-mode .lumin-main-content {
+.app-root.visualizer-only-mode .lumin-main-content {
       height: 100vh !important;
       height: 100dvh !important;
       margin: 0 !important;
       padding: 0 !important;
     }
-
-    .app-root.visualizer-only-mode .visualizer-stage {
+.app-root.visualizer-only-mode .visualizer-stage {
       position: absolute !important;
       inset: 0 !important;
       width: 100% !important;
@@ -5910,14 +5156,12 @@ export class GdmLiveAudio extends LitElement {
       background: transparent !important;
       backdrop-filter: none !important;
     }
-
-    .app-root.visualizer-only-mode .visualizer-stage .pip-header,
+.app-root.visualizer-only-mode .visualizer-stage .pip-header,
     .app-root.visualizer-only-mode .visualizer-stage .pip-actions,
     .app-root.visualizer-only-mode .visualizer-stage .mini-capsule-content {
       display: none !important;
     }
-
-    .visualizer-stage.visualizer-only-fullscreen {
+.visualizer-stage.visualizer-only-fullscreen {
       position: absolute !important;
       inset: 0 !important;
       width: 100% !important;
@@ -5928,15 +5172,13 @@ export class GdmLiveAudio extends LitElement {
       box-shadow: none !important;
       background: transparent !important;
     }
-
-    @keyframes cinemaFade {
+@keyframes cinemaFade {
       0% { opacity: 0; transform: translate(-50%, 10px); }
       15% { opacity: 1; transform: translate(-50%, 0); }
       75% { opacity: 1; transform: translate(-50%, 0); }
       100% { opacity: 0; transform: translate(-50%, -6px); }
     }
-
-    .cinema-mode-toast {
+.cinema-mode-toast {
       position: fixed;
       bottom: 28px;
       left: 50%;
@@ -5968,12 +5210,10 @@ export class GdmLiveAudio extends LitElement {
     const savedActivate = localStorage.getItem('project_lumin_activate_word') || localStorage.getItem('synthra_activate_word');
     if (savedActivate !== null) {
       this.activateWord = savedActivate;
-      this.initialActivateWord = savedActivate;
     }
     const savedSleep = localStorage.getItem('project_lumin_sleep_word') || localStorage.getItem('synthra_sleep_word');
     if (savedSleep !== null) {
       this.sleepCommandWord = savedSleep;
-      this.initialSleepCommandWord = savedSleep;
     }
 
     // Load microphone and desktop audio configuration from localStorage
@@ -6072,6 +5312,11 @@ export class GdmLiveAudio extends LitElement {
     // the first render.
     this.loadAssistantSettings();
 
+    // The user's own name, from the same config the agent reads —
+    // a name saved on another surface (or written into USER.md)
+    // shows here too, not just the browser's localStorage copy.
+    void this.loadUserNameFromConfig();
+
     // Subscribe to contextManager updates
     contextManager.subscribe(() => {
       this.requestUpdate();
@@ -6148,6 +5393,54 @@ export class GdmLiveAudio extends LitElement {
       });
     } catch (e) {
       console.warn('Failed to sync cloud_brain to backend config:', e);
+    }
+  }
+
+  // The user's own name (Dec 27, 2026 re-audit): the Settings
+  // "Your name" field used to live only in localStorage, so the
+  // agent — which reads its profile from lumin_context/USER.md —
+  // never saw it. Saves go through POST /api/config {user_name};
+  // the server stores the key AND syncs it into USER.md's Name
+  // line, so the field actually reaches the agent. Debounced: the
+  // field fires per keystroke.
+  private userNameSaveTimer: any = null;
+
+  public saveUserName(name: string) {
+    if (this.userNameSaveTimer) clearTimeout(this.userNameSaveTimer);
+    this.userNameSaveTimer = setTimeout(() => {
+      this.userNameSaveTimer = null;
+      void (async () => {
+        try {
+          await fetch('/api/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user_name: name }),
+          });
+        } catch (e) {
+          console.warn('Failed to sync user_name to backend config:', e);
+        }
+      })();
+    }, 600);
+  }
+
+  /** Adopt the server-stored user_name (the value the agent can
+   * actually see) when one exists — localStorage stays the instant
+   * cache, the config is the shared truth. */
+  private async loadUserNameFromConfig() {
+    try {
+      const res = await fetch('/api/config');
+      if (!res.ok) return;
+      const data = await res.json();
+      const cfg = (data && data.config) || {};
+      if (typeof cfg.user_name === 'string' && cfg.user_name.trim()) {
+        this.userName = cfg.user_name.trim();
+        try {
+          localStorage.setItem('project_lumin_user_name', this.userName);
+        } catch (e) {}
+        this.requestUpdate();
+      }
+    } catch (e) {
+      // Offline / unreachable: the localStorage name stands.
     }
   }
 
@@ -6416,7 +5709,11 @@ export class GdmLiveAudio extends LitElement {
       const messages = (thread && thread.messages) || [];
       const restored: TranscriptionEntry[] = messages
         .filter((m: any) => m && typeof m.text === 'string' && (m.speaker === 'user' || m.speaker === 'ai'))
-        .map((m: any) => ({ speaker: m.speaker, text: m.text } as TranscriptionEntry));
+        .map((m: any) => ({
+          speaker: m.speaker,
+          text: m.text,
+          model: typeof m.model === 'string' && m.model ? m.model : undefined,
+        } as TranscriptionEntry));
       this.mergeRestoredHistory(restored);
     } catch {
       // Server unreachable: the chat just starts empty, as before.
@@ -6482,6 +5779,33 @@ export class GdmLiveAudio extends LitElement {
     } catch {
       // Offline / unreachable: nothing to sync.
     }
+  }
+
+  // Clear chat, for real (Dec 27, 2026): the '+' menu item used to
+  // empty only the local array — the conversation came back on the
+  // next restore and the agent still remembered everything. Now it
+  // clears the active thread's messages on the server AND sends the
+  // agent the /forget command that clears its live context. The
+  // /forget exchange itself lands in the (now empty) chat, which is
+  // the honest receipt that both halves happened.
+  private async clearCurrentChat() {
+    const threadId = this.activeThreadId;
+    this.transcriptionHistory = [];
+    this.requestUpdate();
+    if (threadId) {
+      try {
+        await clearThreadMessages(threadId);
+      } catch {
+        // Server unreachable: the local panel is cleared; the saved
+        // thread could not be — the /forget below still clears the
+        // agent's live context.
+      }
+      if (this.openThread?.id === threadId) {
+        this.openThread = { ...this.openThread, messages: [], summary: '' };
+      }
+      void this.loadThreads();
+    }
+    this.quickExecuteMetaCommand('forget');
   }
 
   private async openThreadById(id: string) {
@@ -6563,13 +5887,22 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private handleWindowClick = (e: MouseEvent) => {
+    const path = e.composedPath ? e.composedPath() : [];
+    const insideAny = (sel: string) => path.some((el: any) => el?.classList?.contains(sel) || el?.closest?.(`.${sel}`));
     if (this.isRuntimeDrawerOpen) {
-      const path = e.composedPath ? e.composedPath() : [];
       const isInside = path.some((el: any) => el?.classList?.contains('runtime-drawer-popover') || el?.id === 'nav-runtime-pill-btn' || el?.closest?.('.runtime-drawer-popover') || el?.closest?.('#nav-runtime-pill-btn'));
       if (!isInside) {
         this.isRuntimeDrawerOpen = false;
         this.requestUpdate();
       }
+    }
+    if (this.isPlusMenuOpen && !insideAny('composer-plus-menu') && !insideAny('composer-plus-btn')) {
+      this.isPlusMenuOpen = false;
+      this.requestUpdate();
+    }
+    if (this.isNavMenuOpen && !insideAny('nav-overflow-menu') && !insideAny('nav-overflow-btn')) {
+      this.isNavMenuOpen = false;
+      this.requestUpdate();
     }
   };
 
@@ -6676,7 +6009,7 @@ export class GdmLiveAudio extends LitElement {
     const btn = this.shadowRoot?.querySelector('#nav-runtime-pill-btn') as HTMLElement | null;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const width = Math.min(340, Math.max(280, window.innerWidth - 24));
+    const width = Math.max(240, Math.min(340, window.innerWidth - 24));
     
     // Clamp horizontal position so it never overflows viewport edge
     let left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
@@ -6896,16 +6229,46 @@ export class GdmLiveAudio extends LitElement {
    * never heard about it (settings audit, Dec 16, 2026). The agent's
    * replies are parsed back into the same state fields.
    */
+  /**
+   * True only when the agent connection is actually open — the
+   * Advanced toggles below may flip only on a confirmed send, and
+   * their displayed state changes only when the agent's own reply
+   * syncs it back (the output-stream parsers above). Anything else
+   * is a fake flip (Dec 27, 2026).
+   */
+  private agentConnectionOpen(): boolean {
+    return !!(this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN);
+  }
+
+  /** Settings sections ask this to disable the agent-owned toggles
+   *  honestly while disconnected. */
+  public isAgentConnected(): boolean {
+    return this.agentConnectionOpen();
+  }
+
   public setDryRunEnabled(on: boolean) {
-    this.dryRunEnabled = on;
+    if (!this.agentConnectionOpen()) {
+      this.agentToggleNotice = 'Not changed — the agent is not connected right now. Start the agent, then flip the switch.';
+      this.requestUpdate();
+      return;
+    }
+    this.agentToggleNotice = '';
+    // No local flip: the agent's "Dry-run execution simulation:
+    // ENABLED/DISABLED" reply is what moves the switch.
     this.quickExecuteMetaCommand(on ? 'dryrun on' : 'dryrun off');
   }
 
   public setMcpEnabled(on: boolean) {
-    this.isMcpEnabled = on;
-    try {
-      localStorage.setItem('project_lumin_mcp_enabled', String(on));
-    } catch (e) {}
+    if (!this.agentConnectionOpen()) {
+      this.agentToggleNotice = 'Not changed — the agent is not connected right now. Start the agent, then flip the switch.';
+      this.requestUpdate();
+      return;
+    }
+    this.agentToggleNotice = '';
+    // No local flip and no localStorage write: enable_mcp also lives
+    // in agent_config.json and the agent's MCP status reply is what
+    // moves this switch — the UI never claims a state the agent has
+    // not confirmed.
     this.quickExecuteMetaCommand(on ? 'mcp on' : 'mcp off');
   }
 
@@ -7142,6 +6505,22 @@ export class GdmLiveAudio extends LitElement {
     this.avatarPopupSpeaker = speaker;
   }
 
+  /**
+   * Clicking the ENLARGED photo in the popup (Dec 27, 2026, owner):
+   * it opens the very same picture picker the Settings avatar
+   * control uses — the popup's hidden file input carries the same
+   * change handler (handleUserAvatarUpload / handleSystemAvatarUpload),
+   * so the chosen picture saves through the exact same path. This
+   * is an added door; the Settings controls work as they always did.
+   */
+  private handleAvatarPopupPhotoClick() {
+    const input = this.shadowRoot?.querySelector('#avatar-popup-file-input') as HTMLInputElement | null;
+    if (input) {
+      input.value = '';
+      input.click();
+    }
+  }
+
   private closeAvatarPopup() {
     this.avatarPopupSpeaker = null;
   }
@@ -7160,7 +6539,9 @@ export class GdmLiveAudio extends LitElement {
         <img
           src=${avatar}
           alt=${isUser ? 'User Avatar' : 'System Avatar'}
-          style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 28px; object-fit: cover; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.3)'}; box-shadow: 0 18px 48px rgba(0,0,0,0.6), 0 0 24px var(--glow-color-faded, rgba(0,170,255,0.15));"
+          title="Click to change this picture"
+          @click=${(e: Event) => { e.stopPropagation(); this.handleAvatarPopupPhotoClick(); }}
+          style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 28px; object-fit: cover; cursor: pointer; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.3)'}; box-shadow: 0 18px 48px rgba(0,0,0,0.6), 0 0 24px var(--glow-color-faded, rgba(0,170,255,0.15));"
         />
       `;
     }
@@ -7168,7 +6549,9 @@ export class GdmLiveAudio extends LitElement {
     return html`
       <span
         class="user-avatar"
-        style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 50%; background: ${isUser ? 'linear-gradient(135deg, var(--glow-color, #00aaff), #0284c7)' : 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06))'}; color: ${isUser ? 'var(--background-primary, #000)' : '#ffffff'}; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.25)'}; box-shadow: ${isUser ? '0 0 24px var(--glow-color-faded, rgba(0,170,255,0.35))' : 'none'}; display: inline-flex; align-items: center; justify-content: center; font-size: 96px; font-weight: 700; font-family: system-ui, sans-serif; line-height: 1;"
+        title="Click to change this picture"
+        @click=${(e: Event) => { e.stopPropagation(); this.handleAvatarPopupPhotoClick(); }}
+        style="width: 240px; height: 240px; max-width: 70vw; max-height: 70vw; border-radius: 50%; cursor: pointer; background: ${isUser ? 'linear-gradient(135deg, var(--glow-color, #00aaff), #0284c7)' : 'linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06))'}; color: ${isUser ? 'var(--background-primary, #000)' : '#ffffff'}; border: 2px solid ${isUser ? 'var(--glow-color)' : 'rgba(255,255,255,0.25)'}; box-shadow: ${isUser ? '0 0 24px var(--glow-color-faded, rgba(0,170,255,0.35))' : 'none'}; display: inline-flex; align-items: center; justify-content: center; font-size: 96px; font-weight: 700; font-family: system-ui, sans-serif; line-height: 1;"
       >
         ${avatar}
       </span>
@@ -7188,6 +6571,12 @@ export class GdmLiveAudio extends LitElement {
         <div class="avatar-popup-card" role="dialog" aria-label="${name} profile picture" @click=${(e: Event) => e.stopPropagation()}>
           ${this.renderAvatarLarge(speaker)}
           <div class="avatar-popup-name">${name}</div>
+          <input
+            type="file"
+            id="avatar-popup-file-input"
+            accept="image/*"
+            style="display: none;"
+            @change=${speaker === 'user' ? this.handleUserAvatarUpload : this.handleSystemAvatarUpload} />
         </div>
       </div>
     `;
@@ -7393,6 +6782,11 @@ export class GdmLiveAudio extends LitElement {
   firstUpdated(changedProperties: PropertyValues) {
     super.firstUpdated(changedProperties);
 
+    // Look & Sound settings restore (Dec 27, 2026): the saved set is
+    // applied before anything reads the fields for a first paint of
+    // the Settings tab, so the tab opens on the user's real look.
+    this.restoreLookSoundSettings();
+
     // Ensure PIP bounds and safe zones are checked and clamped once DOM is attached
     setTimeout(() => {
       this.handleWindowResize();
@@ -7472,6 +6866,21 @@ export class GdmLiveAudio extends LitElement {
           if (typeof data.config.unrestricted_mode === 'boolean') {
             this.unrestrictedMode = data.config.unrestricted_mode;
             localStorage.setItem('project_lumin_unrestricted_mode', String(data.config.unrestricted_mode));
+          }
+          if (typeof data.config.offline_mode === 'boolean') {
+            this.offlineMode = data.config.offline_mode;
+            try {
+              SettingsManager.saveSetting('offlineMode', data.config.offline_mode);
+            } catch (e) {}
+          }
+          if (data.config.tts_mode === 'full' || data.config.tts_mode === 'short' || data.config.tts_mode === 'off') {
+            // The config file is the durable home of the speech mode
+            // (Dec 27, 2026) — a mode saved there wins over the
+            // browser copy on load, so it cannot silently reset.
+            this.ttsMode = data.config.tts_mode;
+            try {
+              localStorage.setItem('project_lumin_tts_mode', data.config.tts_mode);
+            } catch (e) {}
           }
           if (data.config.tts_voice && typeof data.config.tts_voice === 'string') {
             let serverVoice = data.config.tts_voice.trim();
@@ -7554,6 +6963,16 @@ export class GdmLiveAudio extends LitElement {
         return;
       }
       console.log('Terminal WebSocket connected.');
+      // A successful (re)connect ends any reconnecting window
+      // (Dec 27, 2026): isReconnecting is set in onclose when the
+      // retry is scheduled and cleared here — it used to never be
+      // set at all, which made the Call pill's reconnect gate (and
+      // its red-hover protection) dead code.
+      if (this.isReconnecting) {
+        this.isReconnecting = false;
+        this.reconnectAttempts = 0;
+        this.requestUpdate();
+      }
       if (this.shouldStartOnConnect) {
         console.log('Starting local agent...');
         this.startAgent();
@@ -7720,6 +7139,9 @@ export class GdmLiveAudio extends LitElement {
                 );
               }
               if (!isSuccess && structuredStatus.error) {
+                // Raw error goes to the console / Diagnostics only —
+                // the status ribbon shows plain language (Dec 27, 2026).
+                console.error('[Agent tool error]', structuredStatus.error);
                 this.agentErrorMessage = structuredStatus.error;
               }
               this.taskProgress = {
@@ -7743,6 +7165,10 @@ export class GdmLiveAudio extends LitElement {
               this.activeToolStatus = null;
               if (structuredStatus.model) {
                 this.activeModelName = structuredStatus.model;
+                // Remember who is answering THIS turn (verbatim from
+                // the agent) — it becomes the completed message's
+                // model tag, fallback and cloud turns included.
+                this.turnModel = structuredStatus.model;
               }
               this.taskProgress = {
                 taskName: 'Cognitive Reasoning Loop',
@@ -7790,6 +7216,7 @@ export class GdmLiveAudio extends LitElement {
               this.activeToolName = null;
               this.activeToolStatus = 'failed';
               if (structuredStatus.error) {
+                console.error('[Agent error]', structuredStatus.error);
                 this.agentErrorMessage = structuredStatus.error;
               }
               this.requestUpdate();
@@ -7846,6 +7273,7 @@ export class GdmLiveAudio extends LitElement {
             const errTool = toolErrorMatch[1] || this.activeToolName || 'tool';
             const errMsg = toolErrorMatch[2].trim();
             this.activeToolStatus = 'failed';
+            console.error('[Agent tool error]', `${errTool}: ${errMsg}`);
             this.agentErrorMessage = `${errTool}: ${errMsg}`;
             this.requestUpdate();
           }
@@ -7920,6 +7348,7 @@ export class GdmLiveAudio extends LitElement {
           const llmRouterMatch = cleanData.match(/>>> \[LLM ROUTER\]:\s*Selected model '([^']+)'\s*\(([^)]+)\)/i);
           if (llmRouterMatch && llmRouterMatch[1]) {
             this.activeModelName = llmRouterMatch[1];
+            this.turnModel = llmRouterMatch[1];
             this.activeModelReason = llmRouterMatch[2] ? llmRouterMatch[2].trim() : '';
             this.requestUpdate();
           }
@@ -7986,17 +7415,31 @@ export class GdmLiveAudio extends LitElement {
                     }
                   }
 
+                  // Attribution (Dec 27, 2026): the model the agent's
+                  // status stream named during this turn is the one
+                  // that answered — stamp it on the message verbatim
+                  // (fallback and cloud turns included), then persist
+                  // it on the saved thread once the agent has written
+                  // the turn to disk.
+                  const answeredBy = this.turnModel || undefined;
+                  this.turnModel = null;
                   const aiMessage: TranscriptionEntry = {
                     speaker: 'ai',
                     text: displayResponseText,
                     voiceName: this.piperVoice,
                     responseTime: durationSeconds,
+                    model: answeredBy,
                   };
                   this.transcriptionHistory = [...this.transcriptionHistory, aiMessage];
+                  if (answeredBy && this.activeThreadId) {
+                    const threadId = this.activeThreadId;
+                    setTimeout(() => {
+                      setLastAssistantMessageModel(threadId, answeredBy).catch(() => {});
+                    }, 900);
+                  }
                   void this.syncThreadAfterTurn();
-                  this.isGeneratingResponse = false;
                   soundFX.playMessageReceived();
-                  
+
                   // Play TTS for the response only if auto-play is enabled, it is NOT a meta command, and ttsMode is not 'off'!
                   // Speech streaming (Dec 22, 2026): when this turn's
                   // reply already arrived as [SPEECH] sentences, it
@@ -8007,10 +7450,19 @@ export class GdmLiveAudio extends LitElement {
                   } else if (this.isContinuousActive) {
                     soundFX.playComputerReady();
                   }
-                  // The streamed-speech marker belongs to this one
-                  // reply; the next "Agent Response:" (e.g. a
-                  // background delivery) starts clean.
-                  this.speechHandledThisTurn = false;
+                  // Turn completion goes through the ONE shared
+                  // path (Dec 27, 2026 re-audit V5): generation
+                  // state clears and a typed message held mid-call
+                  // runs its turn now — its speech queues behind
+                  // this reply's.
+                  this.completeChatTurn();
+                } else {
+                  // Empty or [META]-only reply (V5): nothing to
+                  // display, but the turn still completes through
+                  // the same shared path. This branch used to do
+                  // nothing at all — the spinner stayed up forever
+                  // and a held message never ran.
+                  this.completeChatTurn();
                 }
               }
             }
@@ -8031,14 +7483,37 @@ export class GdmLiveAudio extends LitElement {
       this.isAgentRunning = false;
       this.isStartingAgent = false;
       this.isStoppingAgent = false;
-      this.requestUpdate();
+      // A dead socket ends any in-flight turn (Dec 27, 2026
+      // re-audit V4): clear the generation/loading state instead of
+      // leaving the spinner up over a connection that no longer
+      // exists, and give a held message its words back in the
+      // composer rather than stranding it in the queue.
+      this.stopResponseTimer();
+      this.transcriptionHistory = this.transcriptionHistory.filter(msg => !msg.isLoading);
+      this.taskProgress = null;
+      this.isGeneratingResponse = false;
+      this.speechHandledThisTurn = false;
+      if (this.queuedChatSend) {
+        const held = this.queuedChatSend;
+        this.queuedChatSend = null;
+        this.restoreQueuedChatSend(held);
+      }
       if (!this.isServerTerminated) {
+        // A reconnect attempt is now in flight (Dec 27, 2026): the
+        // flag the Call pill's disabled gate and the recognition
+        // restart guard read. It clears in onopen on success; if
+        // this attempt's socket closes too, onclose sets it again.
+        this.isReconnecting = true;
+        this.reconnectAttempts++;
         setTimeout(() => {
           if (!this.wsTerminal && !this.isServerTerminated) {
             this.initTerminalWebSocket();
+          } else if (this.wsTerminal) {
+            this.isReconnecting = false;
           }
         }, 2500);
       }
+      this.requestUpdate();
     };
 
     ws.onerror = (err: Event) => {
@@ -8495,8 +7970,91 @@ export class GdmLiveAudio extends LitElement {
     }
   }
 
+  /**
+   * Every Look & Sound control's backing field (Dec 27, 2026). The
+   * tab used to be a write-only surface: nearly none of these
+   * survived a restart because nothing ever saved them. Now any
+   * change to any of them persists the whole set (see updated()),
+   * and firstUpdated restores it — the same round-trip the settings
+   * backup/import uses, so all three paths can never disagree.
+   */
+  private static readonly LOOK_SOUND_FIELDS: string[] = [
+    'masterEffectsEnabled', 'isReverbEnabled', 'isDelayEnabled', 'isFlangerEnabled',
+    'particleSize', 'particleFormationScale', 'particleSpeed', 'particleShape',
+    'visualizerShape', 'visualizerSize', 'visualizerSpeed',
+    'bloomIntensity', 'bloomRadius', 'bloomThreshold',
+    'activeTheme', 'customThemeColors', 'separateCustomColors', 'customMainColor', 'customParticleColor',
+    'showMainVisualizer', 'globalScale',
+    'afterimageEnabled', 'afterimageStrength',
+    'chromaticAberrationEnabled', 'chromaticAberrationIntensity',
+    'morphingEnabled', 'morphingIntensity',
+    'mercuryMetalEnabled', 'mercuryFluidity', 'mercurySheen',
+    'gradientBevelEnabled', 'bevelRingWidth', 'bevelSheen', 'bevelShadowEnabled',
+    'filmGrainEnabled', 'filmGrainIntensity',
+    'scanlinesEnabled', 'scanlinesIntensity', 'scanlinesDensity',
+    'vignetteEnabled', 'vignetteDarkness', 'vignetteOffset',
+    'glitchEnabled', 'glitchIntensity',
+    'anamorphicFlareEnabled', 'flareIntensity', 'flareThreshold',
+    'colorGradingEnabled', 'colorGradingMode', 'colorGradingIntensity',
+    'godRaysEnabled', 'godRaysIntensity',
+    'edgeGlowEnabled', 'edgeGlowIntensity', 'edgeGlowThreshold',
+    'hexGridEnabled', 'hexGridScale',
+    'barrelDistortionEnabled', 'barrelCurvature',
+    'pixelationEnabled', 'pixelSize',
+    'vhsDistortionEnabled', 'vhsTapeNoise',
+    'prismaticDispersionEnabled', 'prismaticSpread',
+    'glowPulseStrength', 'themeTransitionSpeed',
+    'metalness', 'roughness', 'rotationSpeed', 'rotationLocked',
+    'autoPanEnabled', 'autoPanSpeed',
+    'directionalLightIntensity', 'ambientLightIntensity', 'lightColor', 'ambientLightColor',
+    'cameraRotX', 'cameraRotY', 'cameraZoomMult', 'cameraLocked',
+    'envSource', 'envIntensity', 'envReflectionStrength', 'envRotationY',
+    'geometrySource',
+    'customModelScale', 'customModelPosX', 'customModelPosY', 'customModelPosZ',
+    'customModelRotX', 'customModelRotY', 'customModelRotZ',
+    'previewSimulateAudio',
+  ];
+
+  /** Snapshot the Look & Sound fields as a plain object. */
+  private collectLookSoundSettings(): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const field of GdmLiveAudio.LOOK_SOUND_FIELDS) {
+      out[field] = (this as any)[field];
+    }
+    return out;
+  }
+
+  /** Persist the Look & Sound fields so they survive restart. */
+  private persistLookSoundSettings() {
+    try {
+      localStorage.setItem('project_lumin_look_sound', JSON.stringify(this.collectLookSoundSettings()));
+    } catch (e) {}
+  }
+
+  /** Restore the Look & Sound fields saved by persistLookSoundSettings. */
+  private restoreLookSoundSettings() {
+    try {
+      const raw = localStorage.getItem('project_lumin_look_sound');
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return;
+      for (const field of GdmLiveAudio.LOOK_SOUND_FIELDS) {
+        if (saved[field] !== undefined) (this as any)[field] = saved[field];
+      }
+    } catch (e) {}
+  }
+
   protected updated(changedProperties: PropertyValues) {
     super.updated(changedProperties);
+    // Look & Sound persistence (Dec 27, 2026): any change to any of
+    // its fields saves the whole set, whatever changed it — a
+    // Settings control, a preset, a voice command, an import.
+    for (const field of GdmLiveAudio.LOOK_SOUND_FIELDS) {
+      if (changedProperties.has(field as any)) {
+        this.persistLookSoundSettings();
+        break;
+      }
+    }
     // Persist the particle-layer choice and the custom preset list
     // the moment they change, whatever changed them (Settings
     // toggle, a preset, a voice command) — both restore on restart.
@@ -8677,11 +8235,15 @@ export class GdmLiveAudio extends LitElement {
 
       const customActivate = this.activateWord.trim().toLowerCase();
       const wakeWords = Array.from(new Set([customActivate, 'computer', 'wake up', 'hey lumin', 'ok lumin', 'okay lumin', 'hi lumin', 'hello lumin', 'lumin'].filter(Boolean)));
-      const sleepWordLower = this.sleepCommandWord.trim().toLowerCase();
-      const sleepWords = Array.from(new Set([sleepWordLower, 'standby', 'computer standby', 'computer, standby', 'go to sleep', 'sleep', 'goodbye agent', 'end session', "i'm done"].filter(Boolean)));
 
-      const containsSleep = sleepWords.some(w => lowerFinal.includes(w) || lowerInterim.includes(w));
-      const containsActivate = wakeWords.some(w => lowerFinal.includes(w) || lowerInterim.includes(w));
+      // Word-boundary matching (Dec 27, 2026): substring matching
+      // woke the assistant on "illumination" (contains "lumin") and
+      // fired the sleep command on any sentence containing "sleep"
+      // — "I'll sleep on it" wiped the composer draft. Phrases now
+      // match as whole words only, and a bare "sleep" is not a
+      // sleep command at all (see speech-utils).
+      const containsSleep = containsSleepCommand(lowerFinal, this.sleepCommandWord) || containsSleepCommand(lowerInterim, this.sleepCommandWord);
+      const containsActivate = wakeWords.some(w => containsPhrase(lowerFinal, w) || containsPhrase(lowerInterim, w));
 
       if (containsSleep) {
         this.lastSleepTimestamp = Date.now();
@@ -8729,7 +8291,7 @@ export class GdmLiveAudio extends LitElement {
         const fullTranscript = (finalTranscript || interimTranscript).trim();
         let followUpQuery = '';
         for (const ww of wakeWords) {
-          const idx = fullTranscript.toLowerCase().indexOf(ww);
+          const idx = findPhraseIndex(fullTranscript, ww);
           if (idx !== -1) {
             followUpQuery = fullTranscript.slice(idx + ww.length).replace(/^[^a-zA-Z0-9]+/, '').trim();
             break;
@@ -9233,6 +8795,14 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private async handleMicSingleTap() {
+    if (this.voiceCallState !== 'off') {
+      // Dictation during a live call (Dec 27, 2026): the call owns
+      // the microphone, so a dictation started now is doomed — it
+      // either fights the call for the mic or transcribes the call.
+      // Refuse plainly instead of starting a dead take.
+      this.updateStatus('You are on a call — hang up first if you want to dictate a message.');
+      return;
+    }
     if (this.isContinuousActive) {
       this.exitContinuousMode();
       return;
@@ -9261,6 +8831,12 @@ export class GdmLiveAudio extends LitElement {
    * recording here and transcribing on the server (/api/stt).
    */
   private async startDictation() {
+    if (this.voiceCallState !== 'off') {
+      // Same guard as the tap handler, at the door itself: no
+      // dictation capture may start while a call owns the mic.
+      this.updateStatus('You are on a call — hang up first if you want to dictate a message.');
+      return;
+    }
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SR) {
       this.beginDictationCapture(false);
@@ -9316,7 +8892,7 @@ export class GdmLiveAudio extends LitElement {
     }
     try {
       this.updateStatus('Requesting microphone…');
-      this.dictationStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      this.dictationStream = await navigator.mediaDevices.getUserMedia({ audio: this.callAudioConstraints() });
     } catch (err: any) {
       const name = err?.name || '';
       if (name === 'NotAllowedError' || name === 'SecurityError') {
@@ -9552,6 +9128,26 @@ export class GdmLiveAudio extends LitElement {
     await this.startVoiceCall();
   }
 
+  /**
+   * Top-bar Call button: the SAME call toggle as the Voice tab's mic
+   * button — one way in, one way out, one code path. The call starts
+   * and ends IN PLACE, on whatever tab is showing — it never moves
+   * the user. That is safe because nothing about a call depends on
+   * the Voice view being visible: the recognition, the recorder,
+   * the speech pump, the call monitor, and the state machine are
+   * all component state, and the tab surfaces are keep-alive
+   * (hidden, never unmounted), so switching tabs mid-call neither
+   * drops, pauses, nor restarts anything. The Voice view stays the
+   * call's visual home — orb, call bar, in-call cluster — whenever
+   * the user chooses to go there, and its controls read this same
+   * live state. (Dec 27, 2026: an earlier round force-switched to
+   * the Voice view first; the owner rejected being yanked out of
+   * the chat just for tapping Call.)
+   */
+  private async handleNavCallToggle() {
+    await this.handleVoiceCallToggle();
+  }
+
   private callStateLabel(): string {
     switch (this.voiceCallMachine.state) {
       case 'listening':
@@ -9587,6 +9183,49 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private async startVoiceCall() {
+    // Re-entry guard (Dec 27, 2026): a second tap while this start
+    // is still in flight (mic prompt open, recorder opening) must
+    // not run a parallel start — two starts raced and the first
+    // one's mic stream leaked, still capturing after hang-up.
+    if (this.callStartInFlight) return;
+    this.callStartInFlight = true;
+    try {
+      await this.startVoiceCallInner();
+    } finally {
+      this.callStartInFlight = false;
+    }
+  }
+
+  private async startVoiceCallInner() {
+    // The microphone ask lives HERE, in the call flow — not in
+    // Settings. If access was never granted, tapping Call fires the
+    // browser prompt right now (the same getUserMedia machinery the
+    // Settings buttons use). On grant, the Settings "Microphone
+    // Capture Stream" toggle is synced ON so the two never disagree.
+    // On denial the call never starts: no deaf fake "listening",
+    // just one plain notice in the Voice view. The gate runs before
+    // anything else is torn down, so a denied start changes nothing.
+    if (this.micPermissionState !== 'granted') {
+      await this.requestMicrophonePermissionAndEnumerate(true);
+    }
+    if (this.micPermissionState === 'denied') {
+      this.voiceCallNotice = /not found|can not be found|no device/i.test(this.micPermissionError)
+        ? 'No microphone found on this device — plug one in, then hit Call again.'
+        : 'The mic is blocked — click the mic icon in your browser’s address bar to allow it, then hit Call again.';
+      // A call can start from any tab now: mirror the notice to the
+      // shell status line too, or a denial on the Chat tab would be
+      // an invisible no-op (the Voice-view notice alone can't be
+      // seen from there).
+      this.updateStatus(this.voiceCallNotice);
+      this.requestUpdate();
+      return;
+    }
+    if (!this.enableMicrophone) {
+      this.enableMicrophone = true;
+      localStorage.setItem('project_lumin_enable_microphone', 'true');
+    }
+    this.voiceCallNotice = '';
+
     // Take over from every other voice path so only the call owns the mic.
     if (this.dictationActive) await this.stopDictation();
     if (this.isContinuousActive) this.exitContinuousMode();
@@ -9596,8 +9235,14 @@ export class GdmLiveAudio extends LitElement {
 
     this.callSrErrorCount = 0;
     this.callSttFailCount = 0;
+    this.callSttLastError = '';
     this.callMicSuspended = false;
     this.callSkipInFlight = false;
+    // The discard flag is set by hang-up and by every mic close for
+    // speech; if a fresh start did not clear it, the FIRST utterance
+    // of the new call was thrown away unread on the server-STT path
+    // (Dec 27, 2026). A new call starts with nothing to discard.
+    this.callDiscardRecording = false;
     this.cancelSettle();
     this.voiceCallTapToTalk = false;
     this.callUseServerStt = false;
@@ -9651,12 +9296,36 @@ export class GdmLiveAudio extends LitElement {
       this.callAudioContext = null;
     }
     this.callAnalyser = null;
+    // Hang-up mid-generation (Dec 27, 2026): stopping the sound is
+    // only half of hanging up — the agent must also stop GENERATING,
+    // or it keeps working (and its reply can still arrive) after the
+    // call is over. Send the same stop signals the Cancel button
+    // sends, and clear the local generation state to match.
+    if (this.isGeneratingResponse && this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
+      try {
+        this.wsTerminal.send(JSON.stringify({ type: 'input', data: '\x03' }));
+        this.wsTerminal.send(JSON.stringify({ type: 'stop' }));
+      } catch (e) {}
+      this.stopResponseTimer();
+      this.isGeneratingResponse = false;
+      this.taskProgress = null;
+      this.transcriptionHistory = this.transcriptionHistory.filter(msg => !msg.isLoading);
+    }
     this.stopTTS(true);
     try { window.speechSynthesis?.cancel(); } catch {}
     this.voiceCallHeard = '';
     this.voiceCallStatus = '';
     if (wasOn) soundFX.playVoiceStop();
     if (note) this.updateStatus(note);
+    // A mic failure that kills a start attempt also leaves its plain
+    // notice in the Voice view itself, where the user is looking —
+    // the call bar is gone by now, so the status line alone is easy
+    // to miss.
+    if (note && note.startsWith('Microphone blocked')) {
+      this.voiceCallNotice = 'The mic is blocked — click the mic icon in your browser’s address bar to allow it, then hit Call again.';
+    } else if (note && note.startsWith('No microphone found')) {
+      this.voiceCallNotice = 'No microphone found on this device — plug one in, then hit Call again.';
+    }
     // Hand the microphone back to the ambient listener.
     this.initSpeechRecognition();
     this.requestUpdate();
@@ -9727,6 +9396,24 @@ export class GdmLiveAudio extends LitElement {
     try { rec.start(); } catch {}
   }
 
+  /**
+   * Audio constraints for call/dictation capture: echo processing on,
+   * plus the Settings mic picker's device when one is chosen — the
+   * picker is wired into every capture the app opens (Dec 27, 2026).
+   */
+  private callAudioConstraints(): MediaTrackConstraints {
+    const constraints: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    const deviceId = (this.selectedMicAudioDeviceId || '').trim();
+    if (deviceId) {
+      constraints.deviceId = { exact: deviceId };
+    }
+    return constraints;
+  }
+
   /** Server STT path: MediaRecorder + a small VAD for endpointing. The recorder is torn down entirely while the agent speaks. */
   private async startCallRecorder() {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -9737,8 +9424,15 @@ export class GdmLiveAudio extends LitElement {
       // Echo/noise processing helps the listening state; the real
       // loopback protection is structural: while the agent speaks
       // this stream is torn down, so nothing can be heard at all.
+      // The Settings mic picker's chosen device is honored here
+      // (Dec 27, 2026): the picker used to change nothing about
+      // which mic a call actually opened.
+      if (this.callStream) {
+        this.callStream.getTracks().forEach((t) => t.stop());
+        this.callStream = null;
+      }
       this.callStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: this.callAudioConstraints(),
       });
     } catch (err: any) {
       const name = err?.name || '';
@@ -9833,6 +9527,15 @@ export class GdmLiveAudio extends LitElement {
     const text = await this.transcribeCallAudio(chunks);
     if (this.voiceCallMachine.state !== 'listening') return;
     if (!text) {
+      if (this.callSttLastError) {
+        // A real service failure (missing install, dead service)
+        // reaches the user AS ITSELF (Dec 27, 2026) — it used to be
+        // swallowed into the same "Didn't catch that" as an empty
+        // transcript, so a broken install looked like mumbling.
+        this.flashCallStatus(this.callSttLastError);
+        this.callSttLastError = '';
+        return;
+      }
       this.callSttFailCount++;
       if (this.callSttFailCount >= 2 && !this.voiceCallTapToTalk) {
         this.enableCallTapToTalk("Couldn't make out the speech — tap Talk, speak, then tap Send.");
@@ -9846,8 +9549,16 @@ export class GdmLiveAudio extends LitElement {
     this.submitCallTurn();
   }
 
-  /** POST a recorded segment to /api/stt. Returns the text, or null on any failure. */
+  /**
+   * POST a recorded segment to /api/stt. Returns the text, or null
+   * when nothing was heard. A service failure is NOT an empty
+   * transcript: the server's plain error is kept in callSttLastError
+   * so the caller can show the user what actually broke (Dec 27,
+   * 2026 — a missing faster-whisper install used to read as
+   * "Didn't catch that").
+   */
   private async transcribeCallAudio(chunks: Blob[]): Promise<string | null> {
+    this.callSttLastError = '';
     try {
       const blob = new Blob(chunks, { type: this.callMediaRecorder?.mimeType || 'audio/webm' });
       const data = await new Promise<string>((resolve, reject) => {
@@ -9862,9 +9573,13 @@ export class GdmLiveAudio extends LitElement {
         body: JSON.stringify({ data, mimeType: blob.type }),
       });
       const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json?.success) return null;
+      if (!res.ok || !json?.success) {
+        this.callSttLastError = String(json?.error || `The speech service answered ${res.status} — it may not be installed or running.`);
+        return null;
+      }
       return String(json.text || '').trim() || null;
     } catch {
+      this.callSttLastError = 'Could not reach the speech service on this computer.';
       return null;
     }
   }
@@ -9887,8 +9602,16 @@ export class GdmLiveAudio extends LitElement {
       // torn down while the agent talks, so there is nothing to cut.
       if (st === 'listening' && !this.voiceCallTapToTalk) {
         if (loud) {
-          this.callSpeechSince = now;
+          if (!this.callSpeechSince) this.callSpeechSince = now;
           this.callSilenceSince = 0;
+          // Timeout on "wait for speech to stop" (Dec 27, 2026):
+          // continuous noise can hold a segment open forever — cap
+          // it and send what was captured.
+          if (now - this.callSpeechSince >= CALL_MAX_SEGMENT_MS) {
+            this.callSpeechSince = 0;
+            this.callSilenceSince = 0;
+            this.finishCallRecordingSegment();
+          }
         } else if (this.callSpeechSince) {
           if (!this.callSilenceSince) this.callSilenceSince = now;
           else if (now - this.callSilenceSince >= CALL_SILENCE_MS) {
@@ -10071,11 +9794,24 @@ export class GdmLiveAudio extends LitElement {
       return;
     }
     const now = Date.now();
+    const synthSpeaking = !!(window.speechSynthesis && window.speechSynthesis.speaking);
     if (m.state === 'listening') {
+      // Speech that starts while listening (Dec 27, 2026): a chat
+      // reply auto-playing, or the user tapping play on a message
+      // mid-call, used to play into an OPEN call mic — the call
+      // could transcribe and answer the agent itself. Close the mic
+      // for exactly as long as speech is audible, then reopen it.
+      const speechAudible = this.ttsPlaybackState === 'playing' || this.ttsPlaybackState === 'paused' || synthSpeaking;
+      if (speechAudible) {
+        if (!this.callMicSuspended) this.suspendCallMic();
+        return;
+      }
+      if (this.callMicSuspended) {
+        this.resumeCallMic();
+      }
       if (m.silenceDue(now)) this.submitCallTurn();
       return;
     }
-    const synthSpeaking = !!(window.speechSynthesis && window.speechSynthesis.speaking);
     if (m.state === 'thinking') {
       if (this.ttsPlaybackState === 'playing' || synthSpeaking) {
         // Speech has started: close the microphone completely for
@@ -10143,8 +9879,20 @@ export class GdmLiveAudio extends LitElement {
         }
         return;
       }
-      if (now - this.callThinkingSince > 120000) {
-        this.flashCallStatus('That is taking too long — still listening.');
+      if (now - this.callThinkingSince > CALL_TURN_TIMEOUT_MS) {
+        // Dead-turn watchdog (Dec 27, 2026): no reply speech and no
+        // completed reply within the bound — the turn died (agent
+        // gone, socket dropped, generation wedged). Reset the call
+        // to listening and SAY so, instead of leaving voice input
+        // wedged for the rest of the call with no sign why.
+        this.flashCallStatus("That reply died — I'm listening again");
+        if (this.isGeneratingResponse) {
+          this.stopResponseTimer();
+          this.isGeneratingResponse = false;
+          this.taskProgress = null;
+          this.transcriptionHistory = this.transcriptionHistory.filter(msg => !msg.isLoading);
+        }
+        if (this.callMicSuspended) this.resumeCallMic();
         m.finishSpeech();
         this.syncCallUi();
       }
@@ -10183,6 +9931,10 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private async handleMicDoubleTap() {
+    if (this.voiceCallState !== 'off') {
+      this.updateStatus('You are on a call — hang up first if you want to dictate a message.');
+      return;
+    }
     if (this.isContinuousActive) {
       this.exitContinuousMode();
       return;
@@ -10267,154 +10019,10 @@ export class GdmLiveAudio extends LitElement {
     this.updateStatus('Session Reset');
   }
 
-  private openSettings() {
-    this.isSettingsOpen = true;
-    this.initialMasterEffectsEnabled = this.masterEffectsEnabled;
-    this.initialReverbState = this.isReverbEnabled;
-    this.initialDelayState = this.isDelayEnabled;
-    this.initialFlangerState = this.isFlangerEnabled;
-    this.initialParticleSize = this.particleSize;
-    this.initialParticleFormationScale = this.particleFormationScale;
-    this.initialParticleSpeed = this.particleSpeed;
-    this.initialParticleShape = this.particleShape;
-    this.initialVisualizerShape = this.visualizerShape;
-    this.initialVisualizerSize = this.visualizerSize;
-    this.initialVisualizerSpeed = this.visualizerSpeed;
-    this.initialShowParticles = this.showParticles;
-    this.initialShowMainVisualizer = this.showMainVisualizer;
-    this.initialEnableMicrophone = this.enableMicrophone;
-    this.initialEnableDesktopAudio = this.enableDesktopAudio;
-    this.initialSelectedMicAudioDeviceId = this.selectedMicAudioDeviceId;
-    this.initialSelectedDesktopAudioDeviceId = this.selectedDesktopAudioDeviceId;
-    this.initialActivateWord = this.activateWord;
-    this.initialSleepCommandWord = this.sleepCommandWord;
-    this.initialOfflineMode = this.offlineMode;
-    this.initialBloomIntensity = this.bloomIntensity;
-    this.initialBloomRadius = this.bloomRadius;
-    this.initialBloomThreshold = this.bloomThreshold;
-    this.initialTheme = this.activeTheme;
-    this.initialCustomThemeColors = [...this.customThemeColors];
-    this.initialSeparateCustomColors = this.separateCustomColors;
-    this.initialCustomMainColor = this.customMainColor;
-    this.initialCustomParticleColor = this.customParticleColor;
-    this.initialGlobalScale = this.globalScale;
-    this.initialAfterimageEnabled = this.afterimageEnabled;
-    this.initialAfterimageStrength = this.afterimageStrength;
-    this.initialChromaticAberrationEnabled = this.chromaticAberrationEnabled;
-    this.initialMorphingEnabled = this.morphingEnabled;
-    this.initialMercuryMetalEnabled = this.mercuryMetalEnabled;
-    this.initialMercuryFluidity = this.mercuryFluidity;
-    this.initialMercurySheen = this.mercurySheen;
-    this.initialFilmGrainEnabled = this.filmGrainEnabled;
-    this.initialFilmGrainIntensity = this.filmGrainIntensity;
-    this.initialGodRaysEnabled = this.godRaysEnabled;
-    this.initialGodRaysIntensity = this.godRaysIntensity;
-    this.initialEdgeGlowEnabled = this.edgeGlowEnabled;
-    this.initialEdgeGlowIntensity = this.edgeGlowIntensity;
-    this.initialEdgeGlowThreshold = this.edgeGlowThreshold;
-    this.initialHexGridEnabled = this.hexGridEnabled;
-    this.initialHexGridScale = this.hexGridScale;
-    this.initialBarrelDistortionEnabled = this.barrelDistortionEnabled;
-    this.initialBarrelCurvature = this.barrelCurvature;
-    this.initialPixelationEnabled = this.pixelationEnabled;
-    this.initialPixelSize = this.pixelSize;
-    this.initialVhsDistortionEnabled = this.vhsDistortionEnabled;
-    this.initialVhsTapeNoise = this.vhsTapeNoise;
-    this.initialPrismaticDispersionEnabled = this.prismaticDispersionEnabled;
-    this.initialPrismaticSpread = this.prismaticSpread;
-    this.initialGlowPulseStrength = this.glowPulseStrength;
-    this.initialThemeTransitionSpeed = this.themeTransitionSpeed;
-    this.initialMetalness = this.metalness;
-    this.initialRoughness = this.roughness;
-    this.initialRotationSpeed = this.rotationSpeed;
-    this.initialRotationLocked = this.rotationLocked;
-    this.initialAutoPanEnabled = this.autoPanEnabled;
-    this.initialAutoPanSpeed = this.autoPanSpeed;
-    this.initialDirectionalLightIntensity = this.directionalLightIntensity;
-    this.initialAmbientLightIntensity = this.ambientLightIntensity;
-    this.activeSettingsTab = 'VOICE';
 
-    // Query for physical audio input devices and refresh permission state
-    this.requestMicrophonePermissionAndEnumerate(false);
-  }
-
-  private cancelSettings() {
-    this.isSettingsOpen = false;
-    this.masterEffectsEnabled = this.initialMasterEffectsEnabled;
-    this.isReverbEnabled = this.initialReverbState;
-    this.isDelayEnabled = this.initialDelayState;
-    this.isFlangerEnabled = this.initialFlangerState;
-    this.particleSize = this.initialParticleSize;
-    this.particleFormationScale = this.initialParticleFormationScale;
-    this.particleSpeed = this.initialParticleSpeed;
-    this.particleShape = this.initialParticleShape;
-    this.visualizerShape = this.initialVisualizerShape;
-    this.visualizerSize = this.initialVisualizerSize;
-    this.visualizerSpeed = this.initialVisualizerSpeed;
-    this.showParticles = this.initialShowParticles;
-    this.showMainVisualizer = this.initialShowMainVisualizer;
-    this.enableMicrophone = this.initialEnableMicrophone;
-    this.enableDesktopAudio = this.initialEnableDesktopAudio;
-    this.selectedMicAudioDeviceId = this.initialSelectedMicAudioDeviceId;
-    this.selectedDesktopAudioDeviceId = this.initialSelectedDesktopAudioDeviceId;
-    this.activateWord = this.initialActivateWord;
-    this.sleepCommandWord = this.initialSleepCommandWord;
-    this.offlineMode = this.initialOfflineMode;
-    this.bloomIntensity = this.initialBloomIntensity;
-    this.bloomRadius = this.initialBloomRadius;
-    this.bloomThreshold = this.initialBloomThreshold;
-    this.activeTheme = this.initialTheme;
-    this.customThemeColors = [...this.initialCustomThemeColors];
-    this.separateCustomColors = this.initialSeparateCustomColors;
-    this.customMainColor = this.initialCustomMainColor;
-    this.customParticleColor = this.initialCustomParticleColor;
-    this.globalScale = this.initialGlobalScale;
-    this.afterimageEnabled = this.initialAfterimageEnabled;
-    this.afterimageStrength = this.initialAfterimageStrength;
-    this.chromaticAberrationEnabled = this.initialChromaticAberrationEnabled;
-    this.morphingEnabled = this.initialMorphingEnabled;
-    this.mercuryMetalEnabled = this.initialMercuryMetalEnabled;
-    this.mercuryFluidity = this.initialMercuryFluidity;
-    this.mercurySheen = this.initialMercurySheen;
-    this.gradientBevelEnabled = this.initialGradientBevelEnabled;
-    this.bevelRingWidth = this.initialBevelRingWidth;
-    this.bevelSheen = this.initialBevelSheen;
-    this.bevelShadowEnabled = this.initialBevelShadowEnabled;
-    this.filmGrainEnabled = this.initialFilmGrainEnabled;
-    this.filmGrainIntensity = this.initialFilmGrainIntensity;
-    this.godRaysEnabled = this.initialGodRaysEnabled;
-    this.godRaysIntensity = this.initialGodRaysIntensity;
-    this.edgeGlowEnabled = this.initialEdgeGlowEnabled;
-    this.edgeGlowIntensity = this.initialEdgeGlowIntensity;
-    this.edgeGlowThreshold = this.initialEdgeGlowThreshold;
-    this.hexGridEnabled = this.initialHexGridEnabled;
-    this.hexGridScale = this.initialHexGridScale;
-    this.barrelDistortionEnabled = this.initialBarrelDistortionEnabled;
-    this.barrelCurvature = this.initialBarrelCurvature;
-    this.pixelationEnabled = this.initialPixelationEnabled;
-    this.pixelSize = this.initialPixelSize;
-    this.vhsDistortionEnabled = this.initialVhsDistortionEnabled;
-    this.vhsTapeNoise = this.initialVhsTapeNoise;
-    this.prismaticDispersionEnabled = this.initialPrismaticDispersionEnabled;
-    this.prismaticSpread = this.initialPrismaticSpread;
-    this.glowPulseStrength = this.initialGlowPulseStrength;
-    this.themeTransitionSpeed = this.initialThemeTransitionSpeed;
-    this.metalness = this.initialMetalness;
-    this.roughness = this.initialRoughness;
-    this.rotationSpeed = this.initialRotationSpeed;
-    this.rotationLocked = this.initialRotationLocked;
-    this.autoPanEnabled = this.initialAutoPanEnabled;
-    this.autoPanSpeed = this.initialAutoPanSpeed;
-    this.directionalLightIntensity = this.initialDirectionalLightIntensity;
-    this.ambientLightIntensity = this.initialAmbientLightIntensity;
-    this.chromaticAberrationIntensity =
-      this.initialChromaticAberrationIntensity;
-    this.updateAudioEffects();
-  }
 
   private saveSettings(e: Event) {
     e.preventDefault();
-    this.isSettingsOpen = false;
     
     // Save to localStorage
     localStorage.setItem('project_lumin_activate_word', this.activateWord);
@@ -11077,9 +10685,8 @@ export class GdmLiveAudio extends LitElement {
         else if (isVideo) fileType = 'video';
         else if (isAudio) fileType = 'audio';
 
-        const isMediaFile = isVideo || isAudio;
-        const maxSizeBytes = isMediaFile ? 1024 * 1024 * 1024 : 20 * 1024 * 1024;
-        const maxSizeLabel = isMediaFile ? '1024MB (1GB)' : '20MB';
+        const maxSizeBytes = 100 * 1024 * 1024;
+        const maxSizeLabel = '100MB';
 
         if (file.size > maxSizeBytes) {
           throw new Error(`File '${file.name}' (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the ${maxSizeLabel} limit.`);
@@ -11236,9 +10843,8 @@ export class GdmLiveAudio extends LitElement {
       else if (isAudio) fileType = 'audio';
 
       // Perform actual upload to Express server backend to save it locally in uploads/
-      const isMediaFile = isVideo || isAudio;
-      const maxSizeBytes = isMediaFile ? 1024 * 1024 * 1024 : 20 * 1024 * 1024;
-      const maxSizeLabel = isMediaFile ? '1024MB (1GB)' : '20MB';
+        const maxSizeBytes = 100 * 1024 * 1024;
+        const maxSizeLabel = '100MB';
 
       if (file.size > maxSizeBytes) {
         throw new Error(`File '${file.name}' (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds the ${maxSizeLabel} limit.`);
@@ -11404,9 +11010,18 @@ export class GdmLiveAudio extends LitElement {
    * speech, or when the text is never-speak meta chatter.
    */
   private enqueueSpeechSentence(text: string) {
-    const clean = (text || '').trim();
+    let clean = (text || '').trim();
     if (!clean) return;
     if (this.ttsMode === 'off') return;
+    if (this.ttsMode === 'short') {
+      // "Just the short version" (Dec 27, 2026): only the first
+      // sentence of the reply is spoken, shortened — the rest of the
+      // streamed sentences are text-only this turn.
+      if (this.shortSpeechSpokenThisTurn) return;
+      this.shortSpeechSpokenThisTurn = true;
+      clean = shortenForSpeech(clean);
+      if (!clean) return;
+    }
     if (this.voiceCallState === 'off' && !this.autoPlayTTS) return;
     const lowClean = clean.toLowerCase();
     if (
@@ -11616,9 +11231,13 @@ export class GdmLiveAudio extends LitElement {
       } catch (e) {}
     }
 
-    const cleanText = sanitizeTextForTTS(text);
+    // "Just the short version" (Dec 27, 2026): whole-reply playback
+    // speaks only the shortened first sentence when the setting is
+    // on — it used to read the entire answer anyway on the web.
+    const speakText = this.ttsMode === 'short' ? shortenForSpeech(text) : text;
+    const cleanText = sanitizeTextForTTS(speakText);
     const lowCleanText = cleanText.toLowerCase();
-    if (!cleanText || 
+    if (!cleanText ||
         cleanText.includes('[META]') ||
         lowCleanText.includes('lumin meta') || 
         lowCleanText.includes('command manager') || 
@@ -12200,10 +11819,7 @@ export class GdmLiveAudio extends LitElement {
       this.stopRecording(false);
     }
 
-    if (
-      (!this.chatInputText.trim() && this.attachedFiles.length === 0) ||
-      this.isGeneratingResponse
-    ) {
+    if (!this.chatInputText.trim() && this.attachedFiles.length === 0) {
       return;
     }
 
@@ -12228,14 +11844,127 @@ export class GdmLiveAudio extends LitElement {
       }
     }
 
+    if (this.isGeneratingResponse) {
+      // A turn is already running. Outside a voice call nothing
+      // changes: the send is ignored and the draft stays in the box.
+      // DURING a call the text channel stays open (Dec 27, 2026):
+      // the message joins the chat right away and its turn runs
+      // the moment the running one finishes — a typed send is
+      // never dropped, and the composer never locks while the
+      // agent talks. One held message at a time; a further send
+      // while one is held keeps its draft in the box, as before.
+      if (this.voiceCallState === 'off' || this.queuedChatSend) {
+        return;
+      }
+      this.transcriptionHistory = [...this.transcriptionHistory, userMessage];
+      this.queuedChatSend = {
+        text: this.chatInputText,
+        attachments: currentAttachments,
+      };
+      this.chatInputText = '';
+      this.attachedFiles = [];
+      this.requestUpdate();
+      return;
+    }
+
     this.transcriptionHistory = [...this.transcriptionHistory, userMessage];
 
     const prompt = this.chatInputText;
     this.chatInputText = '';
     this.attachedFiles = [];
+    await this.dispatchChatTurn(prompt, currentAttachments);
+  }
+
+  /**
+   * Run the typed message held during a call turn, if one is
+   * waiting. Called when a turn completes and after a cancel: the
+   * held message's user entry is already in the chat, so this goes
+   * straight to the shared wire half of the send pipeline.
+   *
+   * Never silently dropped (Dec 27, 2026): if the dispatch fails —
+   * or comes back with nothing to say — the held words go BACK into
+   * the composer (with their attachments) and a plain note says why,
+   * so the user can send them again. The old drain fired and
+   * forgot: a dead socket at drain time ate the message whole.
+   */
+  private drainQueuedChatSend() {
+    const queued = this.queuedChatSend;
+    if (!queued || this.isGeneratingResponse) return;
+    this.queuedChatSend = null;
+    void this.dispatchChatTurn(queued.text, queued.attachments).then((sent) => {
+      if (sent) return;
+      this.restoreQueuedChatSend(queued);
+    });
+  }
+
+  /**
+   * Put a held message back in the composer (Dec 27, 2026): used
+   * when its dispatch failed and when the socket closes under it —
+   * a typed send is never silently eaten.
+   */
+  private restoreQueuedChatSend(queued: {
+    text: string;
+    attachments: Array<{
+      data?: string;
+      fileUri?: string;
+      mimeType: string;
+      name: string;
+      type: 'image' | 'video' | 'audio' | 'file';
+    }>;
+  }) {
+    if (!this.chatInputText.trim()) {
+      this.chatInputText = queued.text;
+    } else {
+      this.chatInputText = `${this.chatInputText} ${queued.text}`.trim();
+    }
+    this.attachedFiles = [...queued.attachments];
+    this.flashCallStatus('That held message could not be sent — it is back in the box, ready to send again.');
+    this.updateStatus('That held message could not be sent — it is back in the box, ready to send again.');
+    this.requestUpdate();
+  }
+
+  /**
+   * THE one turn-completion path (Dec 27, 2026 re-audit V4/V5):
+   * every way a chat turn can end — a normal reply, an empty or
+   * [META]-only reply, a dead socket — funnels through here so the
+   * generation state ALWAYS clears and a held message ALWAYS gets
+   * its turn or its words back. The empty/[META]-only branch used
+   * to skip completion entirely (spinner forever, queue stranded),
+   * and ws.onclose never cleared the state at all.
+   */
+  private completeChatTurn() {
+    this.stopResponseTimer();
+    this.transcriptionHistory = this.transcriptionHistory.filter(msg => !msg.isLoading);
+    this.taskProgress = null;
+    this.isGeneratingResponse = false;
+    // The streamed-speech marker belongs to the finished reply; the
+    // next "Agent Response:" (e.g. a background delivery) starts
+    // clean.
+    this.speechHandledThisTurn = false;
+    this.drainQueuedChatSend();
+    this.requestUpdate();
+  }
+
+  /**
+   * The wire half of a chat turn, shared by handleSendMessage and
+   * the mid-call queue drain: the user entry is already in the
+   * history — mark the turn busy, build the payload, and put it on
+   * the agent socket (auto-launching / reconnecting as needed).
+   */
+  private async dispatchChatTurn(
+    prompt: string,
+    currentAttachments: Array<{
+      data?: string;
+      fileUri?: string;
+      mimeType: string;
+      name: string;
+      type: 'image' | 'video' | 'audio' | 'file';
+    }>,
+  ): Promise<boolean> {
     this.isGeneratingResponse = true;
     // A new turn starts with a clean streamed-speech marker.
     this.speechHandledThisTurn = false;
+    this.shortSpeechSpokenThisTurn = false;
     soundFX.playComputerProcessing();
     this.taskProgress = {
       taskName: 'Generating Response',
@@ -12297,6 +12026,7 @@ export class GdmLiveAudio extends LitElement {
           throw new Error('Could not establish WebSocket connection to the LUMIN Agent. Please check the Agent Terminal.');
         }
       }
+      return true;
     } catch (err: any) {
       console.error('Text sending failed:', err);
       this.stopResponseTimer();
@@ -12311,6 +12041,7 @@ export class GdmLiveAudio extends LitElement {
           voiceName: this.piperVoice,
         },
       ];
+      return false;
     }
   }
 
@@ -12328,6 +12059,9 @@ export class GdmLiveAudio extends LitElement {
     this.isGeneratingResponse = false;
     this.taskProgress = null;
     this.transcriptionHistory = this.transcriptionHistory.filter(msg => !msg.isLoading);
+    // A message held during a call turn still goes out — cancelling
+    // the running turn must not strand a send the user already made.
+    this.drainQueuedChatSend();
     this.requestUpdate();
   }
 
@@ -12367,6 +12101,15 @@ export class GdmLiveAudio extends LitElement {
   public async handleConfirmModelDownload(modelName: string) {
     soundFX.playCommandAcknowledge();
     const clean = (modelName || 'llama3.2:3b').trim();
+    // Offline gate (Dec 27, 2026 re-audit M5): the Python doors
+    // refuse downloads offline; this client door used to start a
+    // multi-GB pull anyway. The server refuses too — this check
+    // just fails fast with the plain reason before any spinner.
+    if (this.offlineMode) {
+      this.missingModelDownloadError = 'Offline Mode is on, so model downloads are paused — a download needs the internet. Turn Offline Mode off in Settings, then try again.';
+      this.requestUpdate();
+      return;
+    }
     this.isDownloadingMissingModel = true;
     this.missingModelDownloadPercent = 0;
     this.missingModelDownloadStatus = `Connecting to Ollama repository for ${clean}...`;
@@ -12381,7 +12124,14 @@ export class GdmLiveAudio extends LitElement {
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned HTTP ${response.status}`);
+        // Surface the server's own plain reason when it sent one
+        // (e.g. the Offline Mode refusal) instead of a bare status.
+        let serverReason = '';
+        try {
+          const errData = await response.json();
+          serverReason = (errData && (errData.error || errData.message)) || '';
+        } catch (e) {}
+        throw new Error(serverReason || `Server returned HTTP ${response.status}`);
       }
 
       if (response.body) {
@@ -12657,22 +12407,23 @@ export class GdmLiveAudio extends LitElement {
 
   private renderSettingsNav() {
     const tabs: Array<{ id: string; label: string; desc: string; icon: string }> = [
-      { id: 'VOICE', label: 'Voice & Audio', desc: 'Mic, Hotwords & TTS', icon: '🎙️' },
-      { id: 'MODELS', label: 'Models & Persona', desc: 'Inference & Identity', icon: '🧠' },
-      { id: 'CLOUD_BRAIN', label: 'Cloud Brain', desc: 'Frontier model when online', icon: '☁️' },
-      { id: 'CONTEXT_SKILLS', label: 'Context & Skills', desc: 'Identity, Memory & Jobs', icon: '📁' },
-      { id: 'THREADS', label: 'Threads', desc: 'Long conversations, saved', icon: '💬' },
-      { id: 'INTERFACE', label: 'Interface & 3D', desc: 'Visualizer, Themes & FX', icon: '🎨' },
-      { id: 'ADVANCED', label: 'Advanced & MCP', desc: 'Tools, Guards & Backup', icon: '⚙️' },
+      { id: 'ABOUT', label: 'About You', desc: 'Your name, the AI\'s name & look', icon: '👤' },
+      { id: 'VOICE', label: 'Voice & Talking', desc: 'Mic, wake word & voice', icon: '🎙️' },
+      { id: 'MODELS', label: 'Brains & Models', desc: 'Which brain answers you', icon: '🧠' },
+      { id: 'CONTEXT_SKILLS', label: 'Memory & Skills', desc: 'Notes it reads & jobs it can run', icon: '📁' },
+      { id: 'THREADS', label: 'Saved Chats', desc: 'Old chats, kept on this PC', icon: '💬' },
+      { id: 'INTERFACE', label: 'Look & Sound', desc: '3D shape, colors & text', icon: '🎨' },
+      { id: 'PRIVACY', label: 'Privacy & Safety', desc: 'How far Lumin can reach', icon: '🛡️' },
+      { id: 'ADVANCED', label: 'Advanced', desc: 'Extra tools & under the hood', icon: '⚙️' },
     ];
 
     const currentTabId =
-      this.activeSettingsTab === 'VOICE' || this.activeSettingsTab === 'VOICE_COMMANDS'
+      this.activeSettingsTab === 'ABOUT'
+        ? 'ABOUT'
+        : this.activeSettingsTab === 'VOICE' || this.activeSettingsTab === 'VOICE_COMMANDS'
         ? 'VOICE'
-        : this.activeSettingsTab === 'MODELS'
+        : this.activeSettingsTab === 'MODELS' || this.activeSettingsTab === 'CLOUD_BRAIN'
         ? 'MODELS'
-        : this.activeSettingsTab === 'CLOUD_BRAIN'
-        ? 'CLOUD_BRAIN'
         : this.activeSettingsTab === 'CONTEXT_SKILLS'
         ? 'CONTEXT_SKILLS'
         : this.activeSettingsTab === 'THREADS'
@@ -12684,6 +12435,8 @@ export class GdmLiveAudio extends LitElement {
           this.activeSettingsTab === 'ENVIRONMENT' ||
           this.activeSettingsTab === 'GLOW_EFFECTS'
         ? 'INTERFACE'
+        : this.activeSettingsTab === 'PRIVACY'
+        ? 'PRIVACY'
         : 'ADVANCED';
 
     return html`
@@ -12694,9 +12447,9 @@ export class GdmLiveAudio extends LitElement {
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
             </svg>
-            Preferences
+            Settings
           </h2>
-          <span>Configure agent workspace</span>
+          <span>Plain and simple — everything lives here</span>
         </div>
 
         <ul>
@@ -12725,6 +12478,8 @@ export class GdmLiveAudio extends LitElement {
   }
 
   private renderSettingsContent() {
+    const isAbout = this.activeSettingsTab === "ABOUT";
+    const isPrivacy = this.activeSettingsTab === "PRIVACY";
     const isVoice = this.activeSettingsTab === "VOICE" || this.activeSettingsTab === "VOICE_COMMANDS";
     const isModels = this.activeSettingsTab === "MODELS";
     const isCloudBrain = this.activeSettingsTab === "CLOUD_BRAIN";
@@ -12740,97 +12495,122 @@ export class GdmLiveAudio extends LitElement {
 
     return html`
       <div class="settings-content ${isInterface ? 'interface-content-layout' : ''}">
-        ${isVoice
+        ${isAbout
+          ? html`
+            <div style="display: flex; flex-direction: column; gap: 14px;">
+              ${renderAssistantNameBlock(this)}
+              ${renderUserProfileBlock(this)}
+              ${renderAssistantPersonaBlock(this)}
+            </div>
+          `
+          : isVoice
           ? renderVoiceSettingsSection(this)
-          : isModels
-          ? renderModelSettingsSection(this)
-          : isCloudBrain
-          ? renderCloudBrainSettingsSection(this)
+          : isModels || isCloudBrain
+          ? html`
+            <div style="display: flex; flex-direction: column; gap: 14px;">
+              ${renderModelSettingsSection(this)}
+              ${renderCloudBrainSettingsSection(this)}
+            </div>
+          `
           : isContextSkills
           ? renderContextSkillsSettingsSection(this)
           : isThreads
           ? renderThreadsSettingsSection(this)
           : isInterface
           ? renderInterfaceSettingsSection(this)
+          : isPrivacy
+          ? renderPrivacySafetySection(this)
           : renderAdvancedSettingsSection(this)}
       </div>
     `;
   }
 
-  private exportConfig() {
-    const config = {
-      masterEffectsEnabled: this.masterEffectsEnabled,
-      isReverbEnabled: this.isReverbEnabled,
-      isDelayEnabled: this.isDelayEnabled,
-      isFlangerEnabled: this.isFlangerEnabled,
-      particleSize: this.particleSize,
-      particleFormationScale: this.particleFormationScale,
-      particleSpeed: this.particleSpeed,
-      particleShape: this.particleShape,
-      visualizerShape: this.visualizerShape,
-      visualizerSize: this.visualizerSize,
-      visualizerSpeed: this.visualizerSpeed,
-      bloomIntensity: this.bloomIntensity,
-      bloomRadius: this.bloomRadius,
-      bloomThreshold: this.bloomThreshold,
-      activeTheme: this.activeTheme,
-      customThemeColors: this.customThemeColors,
-      separateCustomColors: this.separateCustomColors,
-      customMainColor: this.customMainColor,
-      customParticleColor: this.customParticleColor,
+  /**
+   * The server config keys a settings backup may carry (Dec 27,
+   * 2026): exactly the web-managed, non-secret keys. Saved API keys
+   * are NEVER exported — a backup is a settings file, not a key
+   * vault — and the blocked safety keys are never carried either,
+   * so an import can never smuggle a full-access change.
+   */
+  private static readonly BACKUP_SERVER_CONFIG_KEYS: string[] = [
+    'tts_voice', 'tts_enabled', 'tts_engine', 'tts_allow_cloud_fallback', 'tts_mode',
+    'force_model', 'offline_mode', 'enable_mcp',
+    'assistant_name', 'assistant_profiles', 'cloud_brain', 'ollama_models_dir',
+    'user_system_prompt', 'ffmpeg_path', 'ffprobe_path',
+  ];
+
+  /**
+   * Build the COMPLETE settings backup (Dec 27, 2026): every setting
+   * the UI manages, in four parts — the app fields, the Look & Sound
+   * set, every project_lumin_* browser entry, and the web-managed
+   * server config. The old export carried only the visualizer
+   * fields under a "save ALL your settings" label.
+   */
+  private async collectSettingsBackup(): Promise<Record<string, any>> {
+    const settings = {
+      ...this.collectSettingsFields(),
       showParticles: this.showParticles,
       customVisualizerPresets: this.customVisualizerPresets,
-      showMainVisualizer: this.showMainVisualizer,
-      globalScale: this.globalScale,
-      enableMicrophone: this.enableMicrophone,
-      enableDesktopAudio: this.enableDesktopAudio,
-      activateWord: this.activateWord,
-      sleepCommandWord: this.sleepCommandWord,
-      offlineMode: this.offlineMode,
-      afterimageEnabled: this.afterimageEnabled,
-      afterimageStrength: this.afterimageStrength,
-      chromaticAberrationEnabled: this.chromaticAberrationEnabled,
-      chromaticAberrationIntensity: this.chromaticAberrationIntensity,
-      morphingEnabled: this.morphingEnabled,
-      morphingIntensity: this.morphingIntensity,
-      mercuryMetalEnabled: this.mercuryMetalEnabled,
-      mercuryFluidity: this.mercuryFluidity,
-      mercurySheen: this.mercurySheen,
-      gradientBevelEnabled: this.gradientBevelEnabled,
-      bevelRingWidth: this.bevelRingWidth,
-      bevelSheen: this.bevelSheen,
-      bevelShadowEnabled: this.bevelShadowEnabled,
-      filmGrainEnabled: this.filmGrainEnabled,
-      filmGrainIntensity: this.filmGrainIntensity,
-      glowPulseStrength: this.glowPulseStrength,
-      themeTransitionSpeed: this.themeTransitionSpeed,
-      metalness: this.metalness,
-      roughness: this.roughness,
-      rotationSpeed: this.rotationSpeed,
-      rotationLocked: this.rotationLocked,
-      autoPanEnabled: this.autoPanEnabled,
-      autoPanSpeed: this.autoPanSpeed,
-      directionalLightIntensity: this.directionalLightIntensity,
-      ambientLightIntensity: this.ambientLightIntensity,
-      cameraRotX: this.cameraRotX,
-      cameraRotY: this.cameraRotY,
-      cameraZoomMult: this.cameraZoomMult,
-      cameraLocked: this.cameraLocked,
-      envSource: this.envSource,
-      envIntensity: this.envIntensity,
-      envReflectionStrength: this.envReflectionStrength,
-      envRotationY: this.envRotationY,
-      geometrySource: this.geometrySource,
-      customModelScale: this.customModelScale,
-      customModelPosX: this.customModelPosX,
-      customModelPosY: this.customModelPosY,
-      customModelPosZ: this.customModelPosZ,
-      customModelRotX: this.customModelRotX,
-      customModelRotY: this.customModelRotY,
-      customModelRotZ: this.customModelRotZ,
     };
+    const local: Record<string, string> = {};
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('project_lumin_')) {
+          const val = localStorage.getItem(key);
+          if (val !== null) local[key] = val;
+        }
+      }
+    } catch (e) {}
+    let serverConfig: Record<string, any> = {};
+    try {
+      const res = await fetch('/api/config');
+      const data = await res.json();
+      if (data && data.config) {
+        for (const key of GdmLiveAudio.BACKUP_SERVER_CONFIG_KEYS) {
+          if (data.config[key] !== undefined) serverConfig[key] = data.config[key];
+        }
+      }
+    } catch (e) {}
+    return {
+      app: 'lumin-settings',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      settings,
+      lookSound: this.collectLookSoundSettings(),
+      local,
+      serverConfig,
+    };
+  }
 
-    const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
+  /** The app-level fields of a backup (the historical export shape). */
+  private collectSettingsFields(): Record<string, any> {
+    return {
+      userName: this.userName,
+      systemName: this.systemName,
+      userAvatar: this.userAvatar,
+      systemAvatar: this.systemAvatar,
+      piperVoice: this.piperVoice,
+      ttsMode: this.ttsMode,
+      autoPlayTTS: this.autoPlayTTS,
+      isAutoLaunchOnWakeWord: this.isAutoLaunchOnWakeWord,
+      isAutoStopOnSleepWord: this.isAutoStopOnSleepWord,
+      chatFontSize: this.chatFontSize,
+      chatFontBold: this.chatFontBold,
+      visualizerQuality: this.visualizerQuality,
+      offlineMode: this.offlineMode,
+      selectedMicAudioDeviceId: this.selectedMicAudioDeviceId,
+      selectedDesktopAudioDeviceId: this.selectedDesktopAudioDeviceId,
+      isTerminalEnabled: this.isTerminalEnabled,
+      terminalPosition: this.terminalPosition,
+      terminalFontSize: this.terminalFontSize,
+      terminalIsBold: this.terminalIsBold,
+    };
+  }
+
+  private async exportConfig() {
+    const backup = await this.collectSettingsBackup();
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -12841,96 +12621,211 @@ export class GdmLiveAudio extends LitElement {
     URL.revokeObjectURL(url);
   }
 
+  /**
+   * Validate a parsed settings-backup file (Dec 27, 2026): it must
+   * be a plain object carrying at least one recognizable part — a
+   * settings/lookSound/local/serverConfig object, or (for backups
+   * saved by older versions) at least one known top-level field.
+   * Anything else is rejected with a plain error and NOTHING is
+   * applied — the old import silently accepted any JSON object.
+   */
+  private isValidSettingsBackup(config: any): boolean {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
+    const isObj = (v: any) => !!v && typeof v === 'object' && !Array.isArray(v);
+    if (isObj(config.settings) || isObj(config.lookSound) || isObj(config.local) || isObj(config.serverConfig)) {
+      return true;
+    }
+    const known = [
+      ...GdmLiveAudio.LOOK_SOUND_FIELDS,
+      'userName', 'systemName', 'userAvatar', 'systemAvatar', 'piperVoice', 'ttsMode',
+      'autoPlayTTS', 'chatFontSize', 'chatFontBold', 'visualizerQuality', 'offlineMode',
+      'enableMicrophone', 'enableDesktopAudio', 'activateWord', 'sleepCommandWord',
+      'showParticles', 'customVisualizerPresets',
+    ];
+    return known.some((k) => config[k] !== undefined);
+  }
+
   private importConfig(e: Event) {
     const input = e.target as HTMLInputElement;
     if (!input.files || input.files.length === 0) return;
-    
+
     const file = input.files[0];
     const reader = new FileReader();
     reader.onload = (ev) => {
       try {
-        const config = JSON.parse(ev.target?.result as string);
-        if (config) {
-          if (config.masterEffectsEnabled !== undefined) this.masterEffectsEnabled = config.masterEffectsEnabled;
-          if (config.isReverbEnabled !== undefined) this.isReverbEnabled = config.isReverbEnabled;
-          if (config.isDelayEnabled !== undefined) this.isDelayEnabled = config.isDelayEnabled;
-          if (config.isFlangerEnabled !== undefined) this.isFlangerEnabled = config.isFlangerEnabled;
-          if (config.particleSize !== undefined) this.particleSize = config.particleSize;
-          if (config.particleFormationScale !== undefined) this.particleFormationScale = config.particleFormationScale;
-          if (config.particleSpeed !== undefined) this.particleSpeed = config.particleSpeed;
-          if (config.particleShape !== undefined) this.particleShape = config.particleShape;
-          if (config.visualizerShape !== undefined) this.visualizerShape = config.visualizerShape;
-          if (config.visualizerSize !== undefined) this.visualizerSize = config.visualizerSize;
-          if (config.visualizerSpeed !== undefined) this.visualizerSpeed = config.visualizerSpeed;
-          if (config.bloomIntensity !== undefined) this.bloomIntensity = config.bloomIntensity;
-          if (config.bloomRadius !== undefined) this.bloomRadius = config.bloomRadius;
-          if (config.bloomThreshold !== undefined) this.bloomThreshold = config.bloomThreshold;
-          if (config.activeTheme !== undefined) this.activeTheme = config.activeTheme;
-          if (config.customThemeColors !== undefined) this.customThemeColors = config.customThemeColors;
-          if (config.separateCustomColors !== undefined) this.separateCustomColors = config.separateCustomColors;
-          if (config.customMainColor !== undefined) this.customMainColor = config.customMainColor;
-          if (config.customParticleColor !== undefined) this.customParticleColor = config.customParticleColor;
-          if (config.showParticles !== undefined) this.showParticles = config.showParticles;
-          if (Array.isArray(config.customVisualizerPresets)) this.customVisualizerPresets = config.customVisualizerPresets;
-          if (config.showMainVisualizer !== undefined) this.showMainVisualizer = config.showMainVisualizer;
-          if (config.globalScale !== undefined) this.globalScale = config.globalScale;
-          if (config.enableMicrophone !== undefined) this.enableMicrophone = config.enableMicrophone;
-          if (config.enableDesktopAudio !== undefined) this.enableDesktopAudio = config.enableDesktopAudio;
-          if (config.activateWord !== undefined) this.activateWord = config.activateWord;
-          if (config.sleepCommandWord !== undefined) this.sleepCommandWord = config.sleepCommandWord;
-          if (config.offlineMode !== undefined) this.offlineMode = config.offlineMode;
-          if (config.afterimageEnabled !== undefined) this.afterimageEnabled = config.afterimageEnabled;
-          if (config.afterimageStrength !== undefined) this.afterimageStrength = config.afterimageStrength;
-          if (config.chromaticAberrationEnabled !== undefined) this.chromaticAberrationEnabled = config.chromaticAberrationEnabled;
-          if (config.chromaticAberrationIntensity !== undefined) this.chromaticAberrationIntensity = config.chromaticAberrationIntensity;
-          if (config.morphingEnabled !== undefined) this.morphingEnabled = config.morphingEnabled;
-          if (config.morphingIntensity !== undefined) this.morphingIntensity = config.morphingIntensity;
-          if (config.mercuryMetalEnabled !== undefined) this.mercuryMetalEnabled = config.mercuryMetalEnabled;
-          if (config.mercuryFluidity !== undefined) this.mercuryFluidity = config.mercuryFluidity;
-          if (config.mercurySheen !== undefined) this.mercurySheen = config.mercurySheen;
-          if (config.gradientBevelEnabled !== undefined) this.gradientBevelEnabled = config.gradientBevelEnabled;
-          if (config.bevelRingWidth !== undefined) this.bevelRingWidth = config.bevelRingWidth;
-          if (config.bevelSheen !== undefined) this.bevelSheen = config.bevelSheen;
-          if (config.bevelShadowEnabled !== undefined) this.bevelShadowEnabled = config.bevelShadowEnabled;
-          if (config.filmGrainEnabled !== undefined) this.filmGrainEnabled = config.filmGrainEnabled;
-          if (config.filmGrainIntensity !== undefined) this.filmGrainIntensity = config.filmGrainIntensity;
-          if (config.glowPulseStrength !== undefined) this.glowPulseStrength = config.glowPulseStrength;
-          if (config.themeTransitionSpeed !== undefined) this.themeTransitionSpeed = config.themeTransitionSpeed;
-          if (config.metalness !== undefined) this.metalness = config.metalness;
-          if (config.roughness !== undefined) this.roughness = config.roughness;
-          if (config.rotationSpeed !== undefined) this.rotationSpeed = config.rotationSpeed;
-          if (config.rotationLocked !== undefined) this.rotationLocked = config.rotationLocked;
-          if (config.autoPanEnabled !== undefined) this.autoPanEnabled = config.autoPanEnabled;
-          if (config.autoPanSpeed !== undefined) this.autoPanSpeed = config.autoPanSpeed;
-          if (config.directionalLightIntensity !== undefined) this.directionalLightIntensity = config.directionalLightIntensity;
-          if (config.ambientLightIntensity !== undefined) this.ambientLightIntensity = config.ambientLightIntensity;
-          
-          if (config.cameraRotX !== undefined) this.cameraRotX = config.cameraRotX;
-          if (config.cameraRotY !== undefined) this.cameraRotY = config.cameraRotY;
-          if (config.cameraZoomMult !== undefined) this.cameraZoomMult = config.cameraZoomMult;
-          if (config.cameraLocked !== undefined) this.cameraLocked = config.cameraLocked;
-
-          if (config.envSource !== undefined) this.envSource = config.envSource;
-          if (config.envIntensity !== undefined) this.envIntensity = config.envIntensity;
-          if (config.envReflectionStrength !== undefined) this.envReflectionStrength = config.envReflectionStrength;
-          if (config.envRotationY !== undefined) this.envRotationY = config.envRotationY;
-
-          if (config.geometrySource !== undefined) this.geometrySource = config.geometrySource;
-          if (config.customModelScale !== undefined) this.customModelScale = config.customModelScale;
-          if (config.customModelPosX !== undefined) this.customModelPosX = config.customModelPosX;
-          if (config.customModelPosY !== undefined) this.customModelPosY = config.customModelPosY;
-          if (config.customModelPosZ !== undefined) this.customModelPosZ = config.customModelPosZ;
-          if (config.customModelRotX !== undefined) this.customModelRotX = config.customModelRotX;
-          if (config.customModelRotY !== undefined) this.customModelRotY = config.customModelRotY;
-          if (config.customModelRotZ !== undefined) this.customModelRotZ = config.customModelRotZ;
+        const parsed = JSON.parse(ev.target?.result as string);
+        if (!this.isValidSettingsBackup(parsed)) {
+          alert('That file is not a Lumin settings backup — nothing was changed.');
+          input.value = '';
+          return;
         }
+        void this.applySettingsBackup(parsed);
       } catch (err) {
         console.error("Failed to parse config file", err);
-        alert('Invalid config file.');
+        alert('That file could not be read as a settings backup — nothing was changed.');
       }
       input.value = '';
     };
     reader.readAsText(file);
+  }
+
+  /**
+   * Apply a validated settings backup (Dec 27, 2026) — through the
+   * SAME save paths manual edits use, so an import survives restart
+   * exactly like a hand-made change: fields land on the component,
+   * the Look & Sound set is persisted, browser entries are written
+   * back to localStorage, and the server config part goes through
+   * POST /api/config (which allowlists it and refuses safety keys).
+   * The old import set component fields only — a restart quietly
+   * undid the whole thing.
+   */
+  private async applySettingsBackup(parsed: any) {
+    const config = {
+      ...(parsed || {}),
+      ...((parsed && parsed.settings) || {}),
+      ...((parsed && parsed.lookSound) || {}),
+    };
+    if (config.masterEffectsEnabled !== undefined) this.masterEffectsEnabled = config.masterEffectsEnabled;
+    if (config.isReverbEnabled !== undefined) this.isReverbEnabled = config.isReverbEnabled;
+    if (config.isDelayEnabled !== undefined) this.isDelayEnabled = config.isDelayEnabled;
+    if (config.isFlangerEnabled !== undefined) this.isFlangerEnabled = config.isFlangerEnabled;
+    if (config.particleSize !== undefined) this.particleSize = config.particleSize;
+    if (config.particleFormationScale !== undefined) this.particleFormationScale = config.particleFormationScale;
+    if (config.particleSpeed !== undefined) this.particleSpeed = config.particleSpeed;
+    if (config.particleShape !== undefined) this.particleShape = config.particleShape;
+    if (config.visualizerShape !== undefined) this.visualizerShape = config.visualizerShape;
+    if (config.visualizerSize !== undefined) this.visualizerSize = config.visualizerSize;
+    if (config.visualizerSpeed !== undefined) this.visualizerSpeed = config.visualizerSpeed;
+    if (config.bloomIntensity !== undefined) this.bloomIntensity = config.bloomIntensity;
+    if (config.bloomRadius !== undefined) this.bloomRadius = config.bloomRadius;
+    if (config.bloomThreshold !== undefined) this.bloomThreshold = config.bloomThreshold;
+    if (config.activeTheme !== undefined) this.activeTheme = config.activeTheme;
+    if (config.customThemeColors !== undefined) this.customThemeColors = config.customThemeColors;
+    if (config.separateCustomColors !== undefined) this.separateCustomColors = config.separateCustomColors;
+    if (config.customMainColor !== undefined) this.customMainColor = config.customMainColor;
+    if (config.customParticleColor !== undefined) this.customParticleColor = config.customParticleColor;
+    if (config.showParticles !== undefined) this.showParticles = config.showParticles;
+    if (Array.isArray(config.customVisualizerPresets)) this.customVisualizerPresets = config.customVisualizerPresets;
+    if (config.showMainVisualizer !== undefined) this.showMainVisualizer = config.showMainVisualizer;
+    if (config.globalScale !== undefined) this.globalScale = config.globalScale;
+    if (config.enableMicrophone !== undefined) this.enableMicrophone = config.enableMicrophone;
+    if (config.enableDesktopAudio !== undefined) this.enableDesktopAudio = config.enableDesktopAudio;
+    if (config.activateWord !== undefined) this.activateWord = config.activateWord;
+    if (config.sleepCommandWord !== undefined) this.sleepCommandWord = config.sleepCommandWord;
+    if (config.afterimageEnabled !== undefined) this.afterimageEnabled = config.afterimageEnabled;
+    if (config.afterimageStrength !== undefined) this.afterimageStrength = config.afterimageStrength;
+    if (config.chromaticAberrationEnabled !== undefined) this.chromaticAberrationEnabled = config.chromaticAberrationEnabled;
+    if (config.chromaticAberrationIntensity !== undefined) this.chromaticAberrationIntensity = config.chromaticAberrationIntensity;
+    if (config.morphingEnabled !== undefined) this.morphingEnabled = config.morphingEnabled;
+    if (config.morphingIntensity !== undefined) this.morphingIntensity = config.morphingIntensity;
+    if (config.mercuryMetalEnabled !== undefined) this.mercuryMetalEnabled = config.mercuryMetalEnabled;
+    if (config.mercuryFluidity !== undefined) this.mercuryFluidity = config.mercuryFluidity;
+    if (config.mercurySheen !== undefined) this.mercurySheen = config.mercurySheen;
+    if (config.gradientBevelEnabled !== undefined) this.gradientBevelEnabled = config.gradientBevelEnabled;
+    if (config.bevelRingWidth !== undefined) this.bevelRingWidth = config.bevelRingWidth;
+    if (config.bevelSheen !== undefined) this.bevelSheen = config.bevelSheen;
+    if (config.bevelShadowEnabled !== undefined) this.bevelShadowEnabled = config.bevelShadowEnabled;
+    if (config.filmGrainEnabled !== undefined) this.filmGrainEnabled = config.filmGrainEnabled;
+    if (config.filmGrainIntensity !== undefined) this.filmGrainIntensity = config.filmGrainIntensity;
+    if (config.glowPulseStrength !== undefined) this.glowPulseStrength = config.glowPulseStrength;
+    if (config.themeTransitionSpeed !== undefined) this.themeTransitionSpeed = config.themeTransitionSpeed;
+    if (config.metalness !== undefined) this.metalness = config.metalness;
+    if (config.roughness !== undefined) this.roughness = config.roughness;
+    if (config.rotationSpeed !== undefined) this.rotationSpeed = config.rotationSpeed;
+    if (config.rotationLocked !== undefined) this.rotationLocked = config.rotationLocked;
+    if (config.autoPanEnabled !== undefined) this.autoPanEnabled = config.autoPanEnabled;
+    if (config.autoPanSpeed !== undefined) this.autoPanSpeed = config.autoPanSpeed;
+    if (config.directionalLightIntensity !== undefined) this.directionalLightIntensity = config.directionalLightIntensity;
+    if (config.ambientLightIntensity !== undefined) this.ambientLightIntensity = config.ambientLightIntensity;
+    if (config.cameraRotX !== undefined) this.cameraRotX = config.cameraRotX;
+    if (config.cameraRotY !== undefined) this.cameraRotY = config.cameraRotY;
+    if (config.cameraZoomMult !== undefined) this.cameraZoomMult = config.cameraZoomMult;
+    if (config.cameraLocked !== undefined) this.cameraLocked = config.cameraLocked;
+    if (config.envSource !== undefined) this.envSource = config.envSource;
+    if (config.envIntensity !== undefined) this.envIntensity = config.envIntensity;
+    if (config.envReflectionStrength !== undefined) this.envReflectionStrength = config.envReflectionStrength;
+    if (config.envRotationY !== undefined) this.envRotationY = config.envRotationY;
+    if (config.geometrySource !== undefined) this.geometrySource = config.geometrySource;
+    if (config.customModelScale !== undefined) this.customModelScale = config.customModelScale;
+    if (config.customModelPosX !== undefined) this.customModelPosX = config.customModelPosX;
+    if (config.customModelPosY !== undefined) this.customModelPosY = config.customModelPosY;
+    if (config.customModelPosZ !== undefined) this.customModelPosZ = config.customModelPosZ;
+    if (config.customModelRotX !== undefined) this.customModelRotX = config.customModelRotX;
+    if (config.customModelRotY !== undefined) this.customModelRotY = config.customModelRotY;
+    if (config.customModelRotZ !== undefined) this.customModelRotZ = config.customModelRotZ;
+    // Remaining Look & Sound fields (post-processing family) ride
+    // the same generic path as persistence.
+    for (const field of GdmLiveAudio.LOOK_SOUND_FIELDS) {
+      if (config[field] !== undefined) (this as any)[field] = config[field];
+    }
+    // Identity, voice and chat fields from the settings part.
+    if (config.userName !== undefined) this.userName = config.userName;
+    if (config.userAvatar !== undefined) this.userAvatar = config.userAvatar;
+    if (config.systemAvatar !== undefined) this.systemAvatar = config.systemAvatar;
+    if (config.chatFontSize !== undefined) this.chatFontSize = config.chatFontSize;
+    if (config.chatFontBold !== undefined) this.chatFontBold = config.chatFontBold;
+    if (config.autoPlayTTS !== undefined) this.autoPlayTTS = !!config.autoPlayTTS;
+    if (config.isAutoLaunchOnWakeWord !== undefined) this.isAutoLaunchOnWakeWord = !!config.isAutoLaunchOnWakeWord;
+    if (config.isAutoStopOnSleepWord !== undefined) this.isAutoStopOnSleepWord = !!config.isAutoStopOnSleepWord;
+    if (config.selectedMicAudioDeviceId !== undefined) this.selectedMicAudioDeviceId = config.selectedMicAudioDeviceId;
+    if (config.selectedDesktopAudioDeviceId !== undefined) this.selectedDesktopAudioDeviceId = config.selectedDesktopAudioDeviceId;
+    if (config.visualizerQuality !== undefined) this.setVisualizerQuality(config.visualizerQuality);
+    if (config.piperVoice !== undefined) void this.setTtsVoice(String(config.piperVoice));
+    if (config.ttsMode !== undefined) this.setTtsMode(config.ttsMode);
+    if (config.offlineMode !== undefined) void this.setOfflineMode(!!config.offlineMode);
+
+    // Browser entries: written back verbatim (project_lumin_* keys
+    // only), so every per-key setting the UI manages is restored.
+    const local = (parsed && parsed.local) || {};
+    if (local && typeof local === 'object') {
+      try {
+        for (const [key, value] of Object.entries(local)) {
+          if (key.startsWith('project_lumin_') && typeof value === 'string') {
+            localStorage.setItem(key, value);
+          }
+        }
+      } catch (e) {}
+    }
+    // The durable field-level saves for the parts above.
+    this.persistLookSoundSettings();
+    try {
+      localStorage.setItem('project_lumin_user_name', this.userName);
+      localStorage.setItem('project_lumin_user_avatar', this.userAvatar);
+      localStorage.setItem('project_lumin_system_avatar', this.systemAvatar);
+      localStorage.setItem('project_lumin_activate_word', this.activateWord);
+      localStorage.setItem('project_lumin_sleep_word', this.sleepCommandWord);
+      localStorage.setItem('project_lumin_enable_microphone', String(this.enableMicrophone));
+      localStorage.setItem('project_lumin_enable_desktop_audio', String(this.enableDesktopAudio));
+      localStorage.setItem('project_lumin_selected_mic_device', this.selectedMicAudioDeviceId);
+      localStorage.setItem('project_lumin_selected_desktop_device', this.selectedDesktopAudioDeviceId);
+      localStorage.setItem('project_lumin_chat_font_size', this.chatFontSize);
+      localStorage.setItem('project_lumin_chat_font_bold', String(this.chatFontBold));
+      localStorage.setItem('project_lumin_auto_play_tts', String(this.autoPlayTTS));
+      localStorage.setItem('project_lumin_auto_launch_wake', String(this.isAutoLaunchOnWakeWord));
+      localStorage.setItem('project_lumin_auto_stop_sleep', String(this.isAutoStopOnSleepWord));
+    } catch (e) {}
+
+    // Server config part: through the real config save path. Only
+    // the backup's own allowlisted keys are sent — a backup can
+    // never carry a safety key into the file.
+    const serverConfig = (parsed && parsed.serverConfig) || {};
+    if (serverConfig && typeof serverConfig === 'object') {
+      const payload: Record<string, any> = {};
+      for (const key of GdmLiveAudio.BACKUP_SERVER_CONFIG_KEYS) {
+        if (serverConfig[key] !== undefined) payload[key] = serverConfig[key];
+      }
+      if (Object.keys(payload).length > 0) {
+        try {
+          await fetch('/api/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+        } catch (e) {}
+      }
+    }
+    this.updateStatus('Settings brought back and saved.');
+    this.requestUpdate();
   }
 
   private resetConfig() {
@@ -12984,7 +12879,7 @@ export class GdmLiveAudio extends LitElement {
     this.enableDesktopAudio = false;
     this.activateWord = 'computer';
     this.sleepCommandWord = 'standby';
-    this.offlineMode = false;
+    void this.setOfflineMode(false);
     this.ollamaModel = 'llama3';
     this.piperVoice = 'en-US-JennyNeural';
     this.cameraRotX = 0;
@@ -13003,6 +12898,100 @@ export class GdmLiveAudio extends LitElement {
     this.customModelRotX = 0;
     this.customModelRotY = 0;
     this.customModelRotZ = 0;
+    // The rest of the Look & Sound family the old reset never
+    // touched (Dec 27, 2026) — back to the shipped defaults.
+    this.particleFormationScale = 1.0;
+    this.scanlinesEnabled = false;
+    this.scanlinesIntensity = 0.35;
+    this.scanlinesDensity = 600.0;
+    this.vignetteEnabled = false;
+    this.vignetteDarkness = 1.4;
+    this.vignetteOffset = 1.1;
+    this.glitchEnabled = false;
+    this.glitchIntensity = 0.35;
+    this.anamorphicFlareEnabled = false;
+    this.flareIntensity = 0.8;
+    this.flareThreshold = 0.75;
+    this.colorGradingEnabled = false;
+    this.colorGradingMode = 'cyberpunk';
+    this.colorGradingIntensity = 0.85;
+    this.godRaysEnabled = false;
+    this.godRaysIntensity = 0.6;
+    this.edgeGlowEnabled = false;
+    this.edgeGlowIntensity = 0.8;
+    this.edgeGlowThreshold = 0.15;
+    this.hexGridEnabled = false;
+    this.hexGridScale = 24.0;
+    this.barrelDistortionEnabled = false;
+    this.barrelCurvature = 0.15;
+    this.pixelationEnabled = false;
+    this.pixelSize = 6.0;
+    this.vhsDistortionEnabled = false;
+    this.vhsTapeNoise = 0.4;
+    this.prismaticDispersionEnabled = false;
+    this.prismaticSpread = 0.015;
+    this.lightColor = '#ffffff';
+    this.ambientLightColor = '#ffffff';
+    this.previewSimulateAudio = true;
+    this.customVisualizerPresets = [];
+    // Identity / voice / chat fields.
+    this.userName = 'You';
+    this.userAvatar = 'U';
+    this.systemAvatar = 'S';
+    this.chatFontSize = 'default';
+    this.chatFontBold = false;
+    this.autoPlayTTS = false;
+    this.isAutoLaunchOnWakeWord = false;
+    this.isAutoStopOnSleepWord = false;
+    this.selectedMicAudioDeviceId = '';
+    this.selectedDesktopAudioDeviceId = '';
+    this.setVisualizerQuality('low');
+    this.setTtsMode('full');
+    // Practice mode resets server-side too (reset-managed now
+    // includes dryrun: false) — keep the local state in step.
+    this.dryRunEnabled = false;
+    // Every browser copy of every managed setting goes too — then
+    // the (default) Look & Sound set is re-saved so the next load
+    // starts from defaults, not from whatever was cleared mid-air.
+    try {
+      const keys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('project_lumin_')) keys.push(key);
+      }
+      for (const key of keys) localStorage.removeItem(key);
+    } catch (e) {}
+    this.persistLookSoundSettings();
+    // Server half (Dec 27, 2026): reset every web-managed config
+    // key AND clear the saved cloud/API keys — the old reset left
+    // the keys in place, so "reset everything" reset almost
+    // nothing. Full access is NOT resettable from the web
+    // (Critical 10): the endpoint leaves it untouched and says so,
+    // and that limit is shown to the user plainly.
+    void (async () => {
+      try {
+        const res = await fetch('/api/config/reset-managed', { method: 'POST' });
+        const data = await res.json().catch(() => ({} as any));
+        if (data && data.success) {
+          this.cloudBrainConfig = null;
+          this.cloudBrainProviders = null;
+          this.cloudBrainConfigured = null;
+          await this.refreshUnrestrictedMode();
+          this.updateStatus(
+            'Everything is back to how Lumin came — settings, voice, and saved cloud keys are cleared. ' +
+            (data.unrestrictedMode
+              ? 'Heads up: full access is still ON in agent_config.json — this page cannot change it; edit the file on this computer to turn it off.'
+              : 'Full access was off and stays off — it can only be changed in agent_config.json on this computer.')
+          );
+        } else {
+          this.updateStatus('Settings on this page are reset, but the server settings could not be reset — the saved cloud keys may still be there. Try again in a moment.');
+        }
+      } catch (e) {
+        this.updateStatus('Settings on this page are reset, but the server could not be reached — the saved cloud keys may still be there.');
+      }
+      this.requestUpdate();
+    })();
+    this.requestUpdate();
   }
 
   private downloadVoiceCommandsTxt() {
@@ -13095,61 +13084,12 @@ Available Effects:
       if (this.wsTerminal) {
         try { this.wsTerminal.close(); } catch (e) {}
       }
-      this.isSettingsOpen = false;
-      this.isRuntimeDrawerOpen = false;
+        this.isRuntimeDrawerOpen = false;
       this.updateStatus('Server Terminated');
       this.requestUpdate();
     }
   }
 
-  private renderSettingsModal() {
-    return html`
-      <div
-        class="settings-overlay ${this.isSettingsOpen ? 'open' : ''}"
-        @click=${this.cancelSettings}>
-        <div class="settings-modal" @click=${(e: Event) => e.stopPropagation()}>
-          <form @submit=${this.saveSettings} id="settingsForm" style="display: flex; flex-direction: column; width: 100%; height: 100%;">
-            <div class="settings-modal-body">
-              ${this.renderSettingsNav()} ${this.renderSettingsContent()}
-            </div>
-            <div class="settings-modal-footer">
-               <div class="config-actions">
-                 <button type="button" class="config-btn" title="Reset defaults" @click=${this.resetConfig} style="color: #ffaa00;">
-                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px;">
-                     <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
-                     <polyline points="3 3 3 8 8 8"></polyline>
-                   </svg>
-                   Reset
-                 </button>
-                 <input type="file" id="config-import-input" accept=".json" style="display: none;" @change=${this.importConfig} />
-                 <button type="button" class="config-btn" title="Import preset" @click=${() => this.shadowRoot?.getElementById('config-import-input')?.click()}>
-                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px;">
-                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                     <polyline points="17 8 12 3 7 8"></polyline>
-                     <line x1="12" y1="3" x2="12" y2="15"></line>
-                   </svg>
-                   Import
-                 </button>
-                 <button type="button" class="config-btn" title="Export preset" @click=${this.exportConfig}>
-                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px;">
-                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                     <polyline points="7 10 12 15 17 10"></polyline>
-                     <line x1="12" y1="15" x2="12" y2="3"></line>
-                   </svg>
-                   Export
-                 </button>
-               </div>
-               <div class="settings-actions">
-                 <button type="button" class="cancel-btn" @click=${this.forceStopServer} style="color: #ff5555; border-color: rgba(255,85,85,0.4); margin-right: auto;">Kill Server</button>
-                 <button type="button" class="cancel-btn" @click=${this.cancelSettings}>Cancel</button>
-                 <button type="submit" class="save-btn">Save Changes</button>
-               </div>
-            </div>
-          </form>
-        </div>
-      </div>
-    `;
-  }
 
   private renderCitations() {
     if (this.searchCitations.length === 0) {
@@ -13237,106 +13177,6 @@ Available Effects:
           </div>
         ` : ''}
 
-        <div class="chat-accessibility-bar" style="display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; background: rgba(255, 255, 255, 0.03); border-bottom: 1px solid rgba(255, 255, 255, 0.05); gap: 12px; flex-shrink: 0; font-size: 0.75rem; color: rgba(255, 255, 255, 0.6); font-family: monospace;">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <span>Font Size:</span>
-            <input 
-              class="chat-font-slider"
-              type="range" 
-              min="0" 
-              max="2" 
-              step="1" 
-              aria-label="Chat font size"
-              .value=${this.chatFontSize === 'smaller' ? '0' : this.chatFontSize === 'larger' ? '2' : '1'}
-              @input=${(e: Event) => {
-                const val = (e.target as HTMLInputElement).value;
-                this.chatFontSize = val === '0' ? 'smaller' : val === '2' ? 'larger' : 'default';
-                localStorage.setItem('project_lumin_chat_font_size', this.chatFontSize);
-                this.requestUpdate();
-              }}
-              style="width: 70px; cursor: pointer;"
-            />
-            <span style="color: var(--glow-color); font-weight: bold; width: 55px; text-transform: uppercase;">
-              ${this.chatFontSize}
-            </span>
-          </div>
-
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; user-select: none;">
-              <input 
-                type="checkbox" 
-                .checked=${this.chatFontBold} 
-                @change=${(e: Event) => {
-                  this.chatFontBold = (e.target as HTMLInputElement).checked;
-                  localStorage.setItem('project_lumin_chat_font_bold', String(this.chatFontBold));
-                  this.requestUpdate();
-                }}
-                style="accent-color: var(--glow-color); cursor: pointer;"
-              />
-              Bold Chat
-            </label>
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; user-select: none;" title=${this.autoPlayTTS ? 'Auto-Speak ON: Agent reads responses aloud' : 'Silent Mode: Agent responds with text only. Click speaker icon on messages to listen.'}>
-              <input 
-                type="checkbox" 
-                .checked=${this.autoPlayTTS} 
-                @change=${(e: Event) => {
-                  this.handleAutoPlayTTSToggle((e.target as HTMLInputElement).checked);
-                }}
-                style="accent-color: var(--glow-color); cursor: pointer;"
-              />
-              ${this.autoPlayTTS ? 'Auto-Speak' : 'Silent Mode'}
-            </label>
-            <div class="agent-vis-segmented" title="3D visualizer display mode in Agent workspace">
-              <span style="font-size: 0.65rem; color: rgba(255,255,255,0.4); padding-left: 4px; font-weight: bold; text-transform: uppercase;">3D:</span>
-              <button 
-                type="button" 
-                class="agent-vis-seg-btn ${this.agentVisMode === 'compact' ? 'active' : ''}" 
-                @click=${() => this.setAgentVisMode('compact')}
-                title="Show Compact PIP Visualizer"
-              >
-                PIP
-              </button>
-              <button 
-                type="button" 
-                class="agent-vis-seg-btn ${this.agentVisMode === 'minimal' ? 'active' : ''}" 
-                @click=${() => this.setAgentVisMode('minimal')}
-                title="Show Minimal Capsule"
-              >
-                Capsule
-              </button>
-              <button 
-                type="button" 
-                class="agent-vis-seg-btn ${this.agentVisMode === 'hidden' ? 'active' : ''}" 
-                @click=${() => this.setAgentVisMode('hidden')}
-                title="Hide 3D Visualizer for Clean Work Surface"
-              >
-                Hidden
-              </button>
-            </div>
-            <button
-              type="button"
-              @click=${() => this.toggleTerminal()}
-              title="${this.isTerminalOpen ? 'Hide Developer Console (Ctrl+`)' : 'Show Developer Console (Ctrl+`)'}"
-              style="background: ${this.isTerminalOpen ? 'rgba(0, 170, 255, 0.2)' : 'rgba(255, 255, 255, 0.05)'}; border: 1px solid ${this.isTerminalOpen ? 'rgba(0, 170, 255, 0.4)' : 'rgba(255, 255, 255, 0.1)'}; color: ${this.isTerminalOpen ? '#38bdf8' : 'rgba(255, 255, 255, 0.7)'}; font-size: 0.7rem; padding: 2px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; gap: 4px; font-weight: 600;">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="4 17 10 11 4 5"></polyline>
-                <line x1="12" y1="19" x2="20" y2="19"></line>
-              </svg>
-              ${this.isTerminalOpen ? 'Console: ON' : 'Console: OFF'}
-            </button>
-            <button
-              type="button"
-              @click=${this.forceStopServer}
-              title="Force Kill Server & Agent Process Tree"
-              style="background: rgba(255, 68, 68, 0.15); border: 1px solid rgba(255, 68, 68, 0.4); color: #ff6666; font-size: 0.7rem; padding: 2px 8px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; gap: 4px;">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
-                <line x1="12" y1="2" x2="12" y2="12"></line>
-              </svg>
-              Kill Server
-            </button>
-          </div>
-        </div>
 
         <div 
           class="chat-history" 
@@ -13350,6 +13190,7 @@ Available Effects:
                   <span style="display: flex; align-items: center; gap: 6px;">
                     ${this.renderAvatarIcon(entry.speaker)}
                     <span style="font-weight: 600;">${entry.speaker === 'user' ? (this.userName || 'You') : this.assistantDisplayName}</span>
+                    ${entry.speaker === 'ai' && entry.model ? html`<span class="msg-model-tag" title="Answered by ${entry.model}">${entry.model}</span>` : ''}
                     ${entry.text && !entry.isLoading ? html`
                       <button
                         class="msg-copy-btn"
@@ -13567,31 +13408,6 @@ Available Effects:
                 </div>
               `
             : ''}
-          <!-- Quick Meta-Commands Bar -->
-          <div class="chat-meta-bar">
-            <span class="chat-meta-label">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-              </svg>
-              Quick
-            </span>
-            <button type="button" class="chat-cmd-chip" style="color: #38bdf8; border-color: rgba(56, 189, 248, 0.4);" @click=${() => {
-              const skill = skillsManager.getSkillById('morning_brief');
-              if (skill) this.executeSkill(skill);
-            }} title="Run executive Morning Briefing skill">☀️ /morning-brief</button>
-            <button type="button" class="chat-cmd-chip" style="color: #34d399; border-color: rgba(52, 211, 153, 0.4);" @click=${() => {
-              this.switchTab('settings');
-              this.activeSettingsTab = 'CONTEXT_SKILLS';
-            }} title="Open Context Workspace & Skills Registry">💼 Skills & Context</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.cycleAgentVisMode()} title="Cycle 3D visualizer display mode">🔮 3D: ${this.agentVisMode}</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand('help')} title="Show all system capabilities">❓ /help</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand('status')} title="Check system & agent diagnostics">📊 /status</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand('models')} title="Inspect installed Ollama models">🤖 /models</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand('voice list')} title="List Edge-TTS neural voices">🎙️ /voice list</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand('forget')} title="Clear working conversation memory">🧹 /forget</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => this.quickExecuteMetaCommand(this.dryRunEnabled ? 'dryrun off' : 'dryrun on')} title="Toggle safe simulation dry-run mode">🛡️ ${this.dryRunEnabled ? '/dryrun off' : '/dryrun on'}</button>
-            <button type="button" class="chat-cmd-chip" @click=${() => { this.transcriptionHistory = []; this.requestUpdate(); }} title="Clear chat view">🗑️ Clear Chat</button>
-          </div>
 
           ${this.dictationRecording
             ? html`
@@ -13633,25 +13449,31 @@ Available Effects:
                 </div>
               `
             : html`
+          <div class="composer-wrap">
+            ${this.renderPlusMenu()}
           <div class="input-wrapper">
             <button
-              title="Attach content"
-              @click=${() => this.fileInputRef.value?.click()}
-              ?disabled=${this.isGeneratingResponse}>
+              class="composer-plus-btn ${this.isPlusMenuOpen ? 'open' : ''}"
+              title="Attach, quick commands & chat options"
+              @click=${(e: Event) => {
+                e.stopPropagation();
+                this.isPlusMenuOpen = !this.isPlusMenuOpen;
+                this.requestUpdate();
+              }}
+              ?disabled=${this.isGeneratingResponse && this.voiceCallState === 'off'}>
               <svg
                 xmlns="http://www.w3.org/2000/svg"
-                height="24px"
+                height="22px"
                 viewBox="0 0 24 24"
-                width="24px"
+                width="22px"
                 fill="currentColor">
                 <path d="M0 0h24v24H0V0z" fill="none" />
-                <path
-                  d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.38 1.12-2.5 2.5-2.5s2.5 1.12 2.5 2.5v10.5c0 .55-.45 1-1 1s-1-.45-1-1V6H10v9.5c0 1.38 1.12 2.5 2.5 2.5s2.5-1.12 2.5-2.5V5c0-2.21-1.79-4-4-4S7 2.79 7 5v12.5c0 3.04 2.46 5.5 5.5 5.5s5.5-2.46 5.5-5.5V6h-1.5z" />
+                <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
               </svg>
             </button>
             <textarea
               rows="1"
-              placeholder="Ask about visuals, audio, or submitted content..."
+              placeholder="Message"
               .value=${this.chatInputText}
               @input=${(e: Event) =>
                 (this.chatInputText = (
@@ -13659,16 +13481,22 @@ Available Effects:
                 ).value)}
               @keydown=${(e: KeyboardEvent) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
+                  // Drafting stays possible while a reply generates
+                  // (Dec 27, 2026). Outside a call, Enter doesn't
+                  // SEND until the current reply finishes; during a
+                  // call it sends right away — handleSendMessage
+                  // holds the message and runs its turn the moment
+                  // the running one completes.
+                  if (this.isGeneratingResponse && this.voiceCallState === 'off') return;
                   e.preventDefault();
                   this.handleSendMessage();
                 }
-              }}
-              ?disabled=${this.isGeneratingResponse}></textarea>
+              }}></textarea>
             <button
               class="mic-btn ${this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'recording' : ''} ${this.isContinuousActive ? 'continuous' : ''}"
-              title="${this.dictationActive ? (this.dictationStatus || 'Stop dictation') : this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Dictate into the input (Single tap: dictate, Double tap: continuous conversation)')}"
+              title="${this.voiceCallState !== 'off' ? 'On a call — the call is using the mic, so dictation is off until you hang up' : this.dictationActive ? (this.dictationStatus || 'Stop dictation') : this.isContinuousActive ? 'Continuous Mode Active - click to stop' : (this.isRecording || (this.isContinuousActive && this.micPausedByTTS) ? 'Stop Voice Recording' : 'Dictate into the input (Single tap: dictate, Double tap: continuous conversation)')}"
               @click=${this.handleMicClick}
-              ?disabled=${this.isGeneratingResponse && !this.isContinuousActive}
+              ?disabled=${(this.isGeneratingResponse && !this.isContinuousActive) || this.voiceCallState !== 'off'}
               style="outline: none;"
             >
               <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 0 24 24" width="24px" fill="currentColor">
@@ -13681,7 +13509,7 @@ Available Effects:
               title="Send message"
               @click=${this.handleSendMessage}
               ?disabled=${(!this.chatInputText.trim() && !this.attachedFile && !this.isScreenSharingEnabled) ||
-              this.isGeneratingResponse}>
+              (this.isGeneratingResponse && this.voiceCallState === 'off')}>
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 height="24px"
@@ -13694,19 +13522,9 @@ Available Effects:
               </svg>
             </button>
           </div>
-          
-            `}
-          <!-- Live console / agent connection status indicator positioned underneath user chat input area.
-               The old red dictation status line that lived here is gone (Dec 17, 2026):
-               the recording state now lives inside the input bar itself. -->
-          <div style="display: flex; justify-content: flex-end; align-items: center; margin-top: 6px; padding: 0 4px; gap: 8px;">
-            <div class="terminal-status-indicator" style="display: flex; align-items: center; gap: 6px; font-family: monospace; font-size: 0.72rem; font-weight: bold; user-select: none;">
-              <span class="terminal-status-dot ${this.isAgentRunning ? 'active' : this.isStartingAgent ? 'starting' : this.isStoppingAgent ? 'stopping' : ''}" style="width: 7px; height: 7px; display: inline-block; border-radius: 50%;"></span>
-              <span style="color: ${this.isAgentRunning ? '#27c93f' : this.isStartingAgent ? '#ffaa00' : this.isStoppingAgent ? '#ff2a2a' : '#888'}; text-transform: uppercase; letter-spacing: 0.5px;">
-                ${this.isAgentRunning ? 'LINK ACTIVE' : this.isStartingAgent ? 'STARTING...' : this.isStoppingAgent ? 'STOPPING...' : 'DISCONNECTED'}
-              </span>
-            </div>
           </div>
+
+            `}
         </div>
       </div>
     `;
@@ -13734,8 +13552,19 @@ Available Effects:
     this.visitedTabs.add(tab);
     localStorage.setItem('project_lumin_active_tab', tab);
     soundFX.playTabSwitch();
-    this.isSettingsOpen = false;
     this.areActionsExpanded = false;
+    this.isPlusMenuOpen = false;
+    this.isNavMenuOpen = false;
+    this.isSidebarOpen = false;
+    if (tab === 'agent' && !this.threadsList && !this.threadsLoading) {
+      void this.loadThreads();
+    }
+    if (tab === 'settings') {
+      // Critical 10: opening Settings re-polls the real full-access
+      // value, so the badge can never sit on a stale local copy while
+      // agent_config.json says something else.
+      void this.refreshUnrestrictedMode();
+    }
     if (this.isVisualizerOnlyMode) {
       this.isVisualizerOnlyMode = false;
     }
@@ -14114,23 +13943,335 @@ Available Effects:
     `;
   }
 
-  public async setUnrestrictedMode(val: boolean) {
-    this.unrestrictedMode = val;
-    localStorage.setItem('project_lumin_unrestricted_mode', String(val));
+  /**
+   * Full Access (Critical 10, Dec 27, 2026): the web UI can NEVER
+   * grant or revoke full access — the server refuses the key through
+   * the API (403, code LOCAL_ONLY), by design. This method therefore
+   * does NOT flip anything: it re-reads the server's fresh value
+   * (the server reads agent_config.json from disk at request time,
+   * so this is always the file's real value) and shows the exact
+   * local steps for changing it. The badge and the toggle only ever
+   * display what that fresh read says.
+   */
+  public async refreshUnrestrictedMode() {
+    try {
+      const res = await fetch('/api/config');
+      const data = await res.json();
+      if (data && data.config && typeof data.config.unrestricted_mode === 'boolean') {
+        this.unrestrictedMode = data.config.unrestricted_mode;
+        localStorage.setItem('project_lumin_unrestricted_mode', String(data.config.unrestricted_mode));
+      }
+    } catch (e) {
+      console.warn('Failed to read unrestricted_mode from backend config:', e);
+    }
+    this.requestUpdate();
+  }
+
+  /**
+   * Clicking the Full Access toggle: no optimistic flip, ever. The
+   * click re-polls the real value and leaves the local steps in its
+   * place — if the file was just edited on this computer, the fresh
+   * read picks the change up and the badge updates to match.
+   */
+  public async setUnrestrictedMode(_val: boolean) {
+    await this.refreshUnrestrictedMode();
+    this.unrestrictedModeNotice =
+      'Full access can only be changed on this computer, not from this page. ' +
+      'To change it: open the agent_config.json file in the Lumin folder (next to the app), ' +
+      'set "unrestricted_mode" to ' + (this.unrestrictedMode ? 'false' : 'true') + ', save the file, ' +
+      'then use the Re-check button on the Privacy & Safety tab — the status will match the file. ' +
+      'You can also ask the terminal agent to change it for you.';
+    this.requestUpdate();
+  }
+
+  // Offline / air-gapped mode (Dec 27, 2026): the Advanced toggle now
+  // does what its label says. The flag persists like any other real
+  // setting AND is POSTed to /api/config as offline_mode — the Python
+  // agent reads it from agent_config.json and honors it (no cloud
+  // brain, no web search, plain offline notices). The older TTS
+  // behavior keyed off this same flag (browser speech instead of the
+  // server voice) is unchanged.
+  public async setOfflineMode(val: boolean) {
+    this.offlineMode = val;
+    try {
+      SettingsManager.saveSetting('offlineMode', val);
+    } catch (e) {}
     try {
       await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ unrestricted_mode: val })
+        body: JSON.stringify({ offline_mode: val })
       });
     } catch (e) {
-      console.warn('Failed to sync unrestricted_mode to backend config:', e);
+      console.warn('Failed to sync offline_mode to backend config:', e);
     }
-    // No chat-input sync here (Dec 16, 2026): this used to also send
-    // 'unrestricted off' as a chat message, and the agent answered it
-    // with a sandbox status line that landed in the chat and was spoken
-    // aloud. The /api/config POST above is the whole sync — the agent
-    // reads unrestricted_mode from agent_config.json on every check.
+    this.requestUpdate();
+  }
+
+  // Settings → Models data (Dec 27, 2026): fetched once when the
+  // section first opens so the Model Manager grid is never an empty
+  // shell waiting for a "Scan Status" click.
+  public async loadModelManagerData() {
+    if (this.modelManagerLoading || this.modelManagerLoaded) return;
+    this.modelManagerLoading = true;
+    try {
+      const res = await fetch('/api/models');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.models) {
+          this.models = data.models;
+          this.runningModels = data.runningModels || [];
+          this.modelManagerLoaded = true;
+        }
+      }
+    } catch (e) {
+      // Offline / unreachable: the grid stays empty and Scan Status
+      // can retry — same failure face as before, just not the default.
+    }
+    this.modelManagerLoading = false;
+    this.requestUpdate();
+  }
+
+  // Settings → Models "Where Your Models Live" (Dec 27, 2026):
+  // fetched once when the section first opens, like the Model
+  // Manager grid above.
+  public async loadModelLocation() {
+    if (this.modelLocationLoading || this.modelLocationLoaded) return;
+    this.modelLocationLoading = true;
+    try {
+      const res = await fetch('/api/models/location');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.success) {
+          this.modelLocation = data;
+          this.modelLocationDirInput = data.dir || '';
+          this.modelLocationLoaded = true;
+        }
+      }
+    } catch (e) {
+      // Unreachable: the section shows its loading line and opening
+      // the tab again retries.
+    }
+    this.modelLocationLoading = false;
+    this.requestUpdate();
+  }
+
+  private async refreshModelLocation() {
+    try {
+      const res = await fetch('/api/models/location');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.success) {
+          this.modelLocation = data;
+          this.modelLocationDirInput = data.dir || '';
+        }
+      }
+    } catch (e) {}
+    try {
+      const res = await fetch('/api/models');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.models) {
+          this.models = data.models;
+          this.runningModels = data.runningModels || [];
+        }
+      }
+    } catch (e) {}
+    this.requestUpdate();
+  }
+
+  // Switch the models folder WITHOUT moving the models. The server
+  // validates, saves, applies, and restarts Ollama if it was running.
+  public async applyModelFolder() {
+    const dir = (this.modelLocationDirInput || '').trim();
+    if (!dir || this.modelLocationBusy) return;
+    this.modelLocationBusy = true;
+    this.modelLocationNotice = null;
+    try {
+      const res = await fetch('/api/models/location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir })
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data.success) {
+        this.modelLocationNotice = data.error || 'That folder could not be used. Check the path and try again.';
+      } else if (data.noop) {
+        this.modelLocationNotice = data.message;
+      } else {
+        let note = data.message || 'Your model folder is set.';
+        const oldBytes = data.oldFolder?.totalBytes || 0;
+        if (oldBytes > 0 && data.visibleModels === 0) {
+          note += ' Heads up: your existing models are still in the old folder, so the picker shows none right now. They are safe on disk — use "Move My Models There Too" below to bring them over.';
+        }
+        if (data.persisted === 'config-only') {
+          note += ' The setting is saved in Lumin; if you ever start Ollama yourself outside Lumin, it will still use its old folder until you point it here too.';
+        }
+        this.modelLocationNotice = note;
+        await this.refreshModelLocation();
+      }
+    } catch (e) {
+      this.modelLocationNotice = 'Could not reach the server to switch folders. Nothing was changed — try again in a moment.';
+    }
+    this.modelLocationBusy = false;
+    this.requestUpdate();
+  }
+
+  // Switch the models folder AND move the models: a background job
+  // on the server (stop Ollama -> move -> apply -> restart), polled
+  // here until it lands.
+  public async moveModelsToFolder() {
+    const dir = (this.modelLocationDirInput || '').trim();
+    if (!dir || this.modelLocationBusy) return;
+    this.modelLocationBusy = true;
+    this.modelLocationNotice = null;
+    try {
+      const res = await fetch('/api/models/location/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir })
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data.success) {
+        this.modelLocationNotice = data.error || 'The move could not be started. Nothing was changed.';
+        this.modelLocationBusy = false;
+      } else if (data.noop) {
+        this.modelLocationNotice = data.message;
+        this.modelLocationBusy = false;
+      } else {
+        this.modelMoveJob = { status: 'running', phase: 'starting', message: 'Getting ready…' };
+        this.pollModelMoveStatus();
+      }
+    } catch (e) {
+      this.modelLocationNotice = 'Could not reach the server to start the move. Nothing was changed — try again in a moment.';
+      this.modelLocationBusy = false;
+    }
+    this.requestUpdate();
+  }
+
+  private pollModelMoveStatus() {
+    if (this.modelMovePollTimer) return;
+    this.modelMovePollTimer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/models/location/move/status');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.job) {
+          this.modelMoveJob = data.job;
+          if (data.job.status === 'done' || data.job.status === 'failed') {
+            this.stopModelMovePolling();
+            this.modelLocationBusy = false;
+            this.modelLocationNotice = data.job.status === 'done'
+              ? (data.job.message || 'All done — your models live in the new folder now.')
+              : (data.job.error || 'The move did not finish. Your original models were not deleted.');
+            await this.refreshModelLocation();
+          }
+        }
+        this.requestUpdate();
+      } catch (e) {}
+    }, 1200);
+  }
+
+  private stopModelMovePolling() {
+    if (this.modelMovePollTimer) {
+      clearInterval(this.modelMovePollTimer);
+      this.modelMovePollTimer = null;
+    }
+  }
+
+  // The one checked model-switch path for Settings → Models (Dec 27,
+  // 2026): the quick pills and the manager cards used to set the UI
+  // active model optimistically, swallow failures, and send a
+  // different command string than the drawer. This mirrors the
+  // drawer's selector instead: POST /api/models/switch first (the
+  // server saves the lock and tells the agent), mirror the same
+  // "model switch …" terminal sync the drawer sends for local locks,
+  // and only then update the UI. On failure the displayed model stays
+  // where it was and a plain notice shows.
+  public async quickSwitchModel(target: string) {
+    const clean = (target || '').trim();
+    if (!clean) return;
+    const isAuto = clean === 'auto';
+    try {
+      const res = await fetch('/api/models/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: clean })
+      });
+      if (!res.ok) throw new Error(`switch failed: ${res.status}`);
+      const data = await res.json().catch(() => ({} as any));
+      if (data && data.success === false) throw new Error(data.error || 'switch failed');
+    } catch (e) {
+      this.modelSwitchNotice = `Couldn't switch to ${isAuto ? 'Auto-Router' : clean} — still on ${this.activeModelName || 'the previous model'}. Check the connection and try again.`;
+      this.requestUpdate();
+      return;
+    }
+    this.modelSwitchNotice = null;
+    this.activeModelName = isAuto ? 'Auto-Router' : clean;
+    this.ollamaModel = isAuto ? 'Auto-Router' : clean;
+    this.activePlatform = isAuto ? 'Auto-Router' : 'Ollama';
+    try {
+      localStorage.setItem('project_lumin_active_model', clean);
+      localStorage.setItem('project_lumin_ollama_model', clean);
+    } catch (e) {}
+    if (this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
+      this.wsTerminal.send(JSON.stringify({
+        type: 'input',
+        data: isAuto ? 'model auto' : `model switch ${clean}`
+      }));
+    }
+    this.requestUpdate();
+  }
+
+  // Open the model selector with the dropdown expanded (Dec 27,
+  // 2026). The selector lives inside the runtime drawer, so opening
+  // it means: be on a surface where the drawer makes sense, open the
+  // drawer, then expand the selector once it exists in the DOM. Used
+  // by the top-bar model pill (one click straight to the list) and by
+  // Settings → Models "Open Full Model Catalog".
+  public openModelCatalog() {
+    if (this.currentTab === 'settings') {
+      this.switchTab('agent');
+    }
+    this.toggleRuntimeDrawer(true);
+    void this.updateComplete.then(() => {
+      const selector = this.shadowRoot?.querySelector('#lumin-nav-model-selector') as any;
+      if (selector && typeof selector.openModal === 'function') {
+        selector.openModal();
+      }
+    });
+  }
+
+  /**
+   * Spoken-reply length mode (Dec 27, 2026): 'full' | 'short' |
+   * 'off'. The picker used to write localStorage and fire a chat
+   * meta command ONLY when the socket happened to be open — the
+   * agent never learned the mode otherwise and 'off' (stay silent)
+   * quietly reset. Now the mode persists locally AND through
+   * POST /api/config as tts_mode, the config key the agent reads —
+   * the same save path as every other durable setting — and the
+   * legacy meta command still goes out when connected.
+   */
+  public setTtsMode(mode: 'full' | 'short' | 'off') {
+    this.ttsMode = mode;
+    try {
+      localStorage.setItem('project_lumin_tts_mode', mode);
+    } catch (e) {}
+    try {
+      void fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tts_mode: mode })
+      });
+    } catch (e) {}
+    if (this.wsTerminal && this.wsTerminal.readyState === WebSocket.OPEN) {
+      try {
+        this.wsTerminal.send(JSON.stringify({
+          type: 'input',
+          data: `tts mode ${mode}`
+        }));
+      } catch (e) {}
+    }
     this.requestUpdate();
   }
 
@@ -14170,8 +14311,14 @@ Available Effects:
 
   private async triggerLuminEasterEgg() {
     this.isLuminEasterEggActive = true;
-    const isUnlocking = !this.unrestrictedMode;
-    await this.setUnrestrictedMode(isUnlocking);
+    // Critical 10 (Dec 27, 2026): the 5-click pattern can no longer
+    // toggle full access — the web UI never grants or revokes it.
+    // The burst stays as a status celebration: it re-reads the real
+    // value from agent_config.json (fresh, server-side) and the
+    // banner reports the state the file actually holds, plus the
+    // notice in Privacy & Safety carries the local steps.
+    await this.setUnrestrictedMode(!this.unrestrictedMode);
+    const isUnlocking = this.unrestrictedMode;
 
     // Audio cue & feedback
     if (isUnlocking) {
@@ -14227,7 +14374,9 @@ Available Effects:
     this.luminClickTimestamps = this.luminClickTimestamps.filter(t => now - t < 2500);
     this.luminClickTimestamps.push(now);
 
-    // Require 5 clicks within 2.5 seconds to trigger Unrestricted Mode toggle
+    // Require 5 clicks within 2.5 seconds to trigger the access
+    // status burst (Critical 10: it re-reads the real mode — the web
+    // UI can no longer toggle full access itself).
     if (this.luminClickTimestamps.length >= 5) {
       this.luminClickTimestamps = [];
       this.triggerLuminEasterEgg();
@@ -14237,13 +14386,55 @@ Available Effects:
     }
   }
 
-  private renderTopNav() {
-    const isVoiceLive = this.isRecording || (this.isContinuousActive && this.micPausedByTTS) || this.ttsPlaybackState === 'playing';
+  // ==========================================================================
+  // Muse-style chat chrome (Dec 27, 2026): slim left sidebar (brand,
+  // nav, chats), a quiet top bar, and everything that used to crowd the
+  // chat surface relocated into two menus — the composer's '+' menu and
+  // the top bar's overflow menu. Nothing was deleted: every control
+  // still calls the exact handler it called from its old home.
+  // ==========================================================================
 
+  private cycleChatFontSize() {
+    const order: Array<'smaller' | 'default' | 'larger'> = ['smaller', 'default', 'larger'];
+    const idx = order.indexOf(this.chatFontSize);
+    this.chatFontSize = order[(idx + 1) % order.length];
+    localStorage.setItem('project_lumin_chat_font_size', this.chatFontSize);
+    this.requestUpdate();
+  }
+
+  private openDiagnosticsPanel() {
+    const sb = this.shadowRoot?.querySelector('lumin-status-bar') as any;
+    if (sb && typeof sb.openDiagnostics === 'function') {
+      sb.openDiagnostics();
+    }
+  }
+
+  // Top-bar sidebar toggle (Dec 27, 2026): one button, two layouts.
+  // On desktop it collapses / expands the in-flow rail (persisted);
+  // on small screens it opens / closes the off-canvas overlay. The
+  // two states are independent and their styles live in separate
+  // media queries, so they never fight.
+  private toggleSidebar() {
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      this.isSidebarOpen = !this.isSidebarOpen;
+    } else {
+      this.isSidebarCollapsed = !this.isSidebarCollapsed;
+      localStorage.setItem('project_lumin_sidebar_collapsed', String(this.isSidebarCollapsed));
+    }
+    this.requestUpdate();
+    // Collapsing/expanding the rail slides the model pill sideways
+    // (0.25s transition); re-anchor the runtime popover to the pill's
+    // settled position so it never sits detached from its control.
+    if (this.isRuntimeDrawerOpen) {
+      window.setTimeout(() => this.updateRuntimeDrawerPosition(), 280);
+    }
+  }
+
+  private renderSidebar() {
+    const threads: any[] = Array.isArray(this.threadsList) ? this.threadsList : [];
     return html`
-      <header class="lumin-top-nav" id="lumin-top-nav">
-        <!-- Left Section: Clean Branding Title + Expandable Runtime Pill -->
-        <div class="nav-left-section">
+      <aside class="lumin-sidebar ${this.isSidebarOpen ? 'open' : ''} ${this.isSidebarCollapsed ? 'collapsed' : ''}" aria-label="Chats and navigation">
+        <div class="sidebar-brand-row">
           <div
             class="nav-brand-compact"
             @click=${this.handleLuminTitleClick}
@@ -14252,153 +14443,342 @@ Available Effects:
             ${this.renderAvatarIcon('ai')}
             <span class="brand-title-compact">${this.assistantDisplayName}</span>
           </div>
+        </div>
+
+        <button
+          type="button"
+          class="sidebar-new-chat"
+          @click=${() => { this.switchTab('agent'); void this.newThread(); }}
+          title="Start a new chat"
+        >
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>New Chat</span>
+        </button>
+
+        <nav class="sidebar-nav" aria-label="Modes">
+          <button
+            type="button"
+            class="sidebar-nav-item ${this.currentTab === 'agent' ? 'active' : ''}"
+            @click=${() => this.switchTab('agent')}
+            title="Chat workspace (Alt+2)"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+            <span>Chat</span>
+          </button>
+          <button
+            type="button"
+            class="sidebar-nav-item ${this.currentTab === 'voice' ? 'active' : ''}"
+            @click=${() => this.switchTab('voice')}
+            title="Voice mode (Alt+1)"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <span>Voice</span>
+          </button>
+          <button
+            type="button"
+            class="sidebar-nav-item ${this.currentTab === 'settings' ? 'active' : ''}"
+            @click=${() => this.switchTab('settings')}
+            title="Settings (Alt+3)"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-threads-header">
+          <span>Chats</span>
+          <button
+            type="button"
+            class="sidebar-refresh-btn"
+            @click=${() => void this.refreshThreads()}
+            title="Refresh chat list"
+          >
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M3 21v-5h5"/></svg>
+          </button>
+        </div>
+
+        <div class="sidebar-thread-list">
+          ${this.threadsList === null
+            ? html`<div class="sidebar-thread-empty">${this.threadsLoading ? 'Loading…' : 'No chats yet'}</div>`
+            : threads.map((t: any) => html`
+              <div
+                class="sidebar-thread-item ${t.id === this.activeThreadId ? 'active' : ''}"
+                @click=${() => { this.switchTab('agent'); void this.openThreadById(t.id); }}
+                title=${t.title || 'Conversation'}
+              >
+                <span class="sidebar-thread-title">${t.title || 'Conversation'}</span>
+                <span class="sidebar-thread-meta">${t.message_count ?? 0}</span>
+                <button
+                  type="button"
+                  class="sidebar-thread-delete"
+                  title="Delete this chat"
+                  @click=${(e: Event) => { e.stopPropagation(); void this.deleteThreadById(t.id); }}
+                >&times;</button>
+              </div>
+            `)}
+        </div>
+
+        <div class="sidebar-footer" title=${this.isAgentRunning ? 'Lumin is running' : 'Lumin is off'}>
+          <span class="sidebar-status-dot ${this.isAgentRunning ? 'active' : this.isStartingAgent ? 'starting' : this.isStoppingAgent ? 'stopping' : ''}"></span>
+          <span class="sidebar-status-text">${this.isAgentRunning ? 'Ready' : this.isStartingAgent ? 'Starting…' : this.isStoppingAgent ? 'Stopping…' : 'Off'}</span>
+        </div>
+      </aside>
+      ${this.isSidebarOpen ? html`<div class="sidebar-backdrop" @click=${() => { this.isSidebarOpen = false; this.requestUpdate(); }}></div>` : ''}
+    `;
+  }
+
+  private renderPlusMenu() {
+    if (!this.isPlusMenuOpen) return '';
+    const close = () => { this.isPlusMenuOpen = false; this.requestUpdate(); };
+    return html`
+      <div class="composer-plus-menu" @click=${(e: Event) => e.stopPropagation()}>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.fileInputRef.value?.click(); }}>
+          <span class="plus-menu-icon">📎</span><span class="plus-menu-label">Attach file…</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => {
+          close();
+          const skill = skillsManager.getSkillById('morning_brief');
+          if (skill) this.executeSkill(skill);
+        }}>
+          <span class="plus-menu-icon">☀️</span><span class="plus-menu-label">Morning Brief</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => {
+          close();
+          this.switchTab('settings');
+          this.activeSettingsTab = 'CONTEXT_SKILLS';
+        }}>
+          <span class="plus-menu-icon">💼</span><span class="plus-menu-label">Skills &amp; notes</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.quickExecuteMetaCommand('help'); }}>
+          <span class="plus-menu-icon">❓</span><span class="plus-menu-label">Help <span class="plus-menu-cmd">/help</span></span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.quickExecuteMetaCommand('status'); }}>
+          <span class="plus-menu-icon">📊</span><span class="plus-menu-label">Status <span class="plus-menu-cmd">/status</span></span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.quickExecuteMetaCommand('models'); }}>
+          <span class="plus-menu-icon">🤖</span><span class="plus-menu-label">Models <span class="plus-menu-cmd">/models</span></span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.quickExecuteMetaCommand('voice list'); }}>
+          <span class="plus-menu-icon">🎙️</span><span class="plus-menu-label">Voices <span class="plus-menu-cmd">/voice list</span></span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); this.quickExecuteMetaCommand('forget'); }}>
+          <span class="plus-menu-icon">🧹</span><span class="plus-menu-label">Forget this chat <span class="plus-menu-cmd">/forget</span></span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => this.quickExecuteMetaCommand(this.dryRunEnabled ? 'dryrun off' : 'dryrun on')}>
+          <span class="plus-menu-icon">🛡️</span><span class="plus-menu-label">Practice mode</span>
+          <span class="plus-menu-state">${this.dryRunEnabled ? 'On' : 'Off'}</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => this.cycleAgentVisMode()}>
+          <span class="plus-menu-icon">🔮</span><span class="plus-menu-label">3D visualizer</span>
+          <span class="plus-menu-state">${this.agentVisMode === 'compact' ? 'Small window' : this.agentVisMode === 'minimal' ? 'Pill' : 'Hidden'}</span>
+        </button>
+        <div class="plus-menu-divider"></div>
+        <div class="plus-menu-group-label">Chat display</div>
+        <button type="button" class="plus-menu-item" @click=${() => this.cycleChatFontSize()}>
+          <span class="plus-menu-icon">🔠</span><span class="plus-menu-label">Font size</span>
+          <span class="plus-menu-state">${this.chatFontSize === 'smaller' ? 'Small' : this.chatFontSize === 'larger' ? 'Big' : 'Normal'}</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => {
+          this.chatFontBold = !this.chatFontBold;
+          localStorage.setItem('project_lumin_chat_font_bold', String(this.chatFontBold));
+          this.requestUpdate();
+        }}>
+          <span class="plus-menu-icon">𝐁</span><span class="plus-menu-label">Bold chat</span>
+          <span class="plus-menu-state">${this.chatFontBold ? 'On' : 'Off'}</span>
+        </button>
+        <button type="button" class="plus-menu-item" @click=${() => this.handleAutoPlayTTSToggle(!this.autoPlayTTS)}>
+          <span class="plus-menu-icon">🔇</span><span class="plus-menu-label">Silent mode</span>
+          <span class="plus-menu-state">${this.autoPlayTTS ? 'Off' : 'On'}</span>
+        </button>
+        <div class="plus-menu-divider"></div>
+        <button type="button" class="plus-menu-item" @click=${() => { close(); void this.clearCurrentChat(); }}>
+          <span class="plus-menu-icon">🗑️</span><span class="plus-menu-label">Clear chat</span>
+        </button>
+      </div>
+    `;
+  }
+
+  private renderNavMenu() {
+    if (!this.isNavMenuOpen) return '';
+    const close = () => { this.isNavMenuOpen = false; this.requestUpdate(); };
+    return html`
+      <div class="nav-overflow-menu" @click=${(e: Event) => e.stopPropagation()}>
+        <button type="button" class="nav-menu-item" @click=${() => {
+          close();
+          if (this.currentTab !== 'agent') {
+            this.switchTab('agent');
+            this.toggleTerminal(true);
+          } else {
+            this.toggleTerminal();
+          }
+        }}>
+          <span>Terminal</span>
+          <span class="nav-menu-state">${this.isTerminalOpen ? 'On' : 'Off'}</span>
+        </button>
+        <button type="button" class="nav-menu-item" @click=${() => { close(); this.openDiagnosticsPanel(); }}>
+          <span>Health & logs</span>
+        </button>
+        <button type="button" class="nav-menu-item" @click=${() => { close(); this.toggleVisualizerOnlyMode(); }}>
+          <span>Cinema Mode</span>
+        </button>
+        <button type="button" class="nav-menu-item" @click=${() => { soundFX.toggleEnabled(); this.requestUpdate(); }}>
+          <span>Sound Effects</span>
+          <span class="nav-menu-state">${soundFX.getEnabled() ? 'On' : 'Off'}</span>
+        </button>
+        <button type="button" class="nav-menu-item" @click=${() => { close(); this.toggleFullscreen(); }}>
+          <span>Fullscreen</span>
+        </button>
+        <div class="nav-menu-divider"></div>
+        <button type="button" class="nav-menu-item danger" @click=${() => { close(); this.forceStopServer(); }}>
+          <span>Stop Lumin</span>
+        </button>
+      </div>
+    `;
+  }
+
+  private renderTopNav() {
+    const isVoiceLive = this.voiceCallState !== 'off' || this.isRecording || (this.isContinuousActive && this.micPausedByTTS) || this.ttsPlaybackState === 'playing';
+
+    return html`
+      <header class="lumin-top-nav" id="lumin-top-nav">
+        <!-- Left: sidebar toggle (collapses the rail on desktop, opens
+             the off-canvas overlay on small screens) + compact model selector.
+             The brand lives at the top of the sidebar now; the runtime
+             pill below is the model selector — it opens the drawer with
+             the full model list, agent start/stop and quick actions. -->
+        <div class="nav-left-section">
+          <button
+            class="nav-icon-btn sidebar-toggle-btn"
+            @click=${() => this.toggleSidebar()}
+            title="Toggle sidebar"
+            aria-label="Toggle sidebar"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
 
           ${this.unrestrictedMode ? html`
-            <button 
-              class="unrestricted-badge-pill" 
+            <button
+              class="unrestricted-badge-pill"
               @click=${() => this.switchTab('settings')}
-              title="UNRESTRICTED SYSTEM ACCESS ACTIVE - Sandbox limits disabled. Click to review in Settings."
+              title="FULL ACCESS IS ON — Lumin can touch any file on this computer. Click to review in Settings."
               style="display: inline-flex; align-items: center; gap: 5px; background: rgba(234, 179, 8, 0.15); border: 1px solid rgba(234, 179, 8, 0.45); color: #facc15; font-size: 0.68rem; font-weight: 700; padding: 2px 8px; border-radius: 9999px; cursor: pointer; text-transform: uppercase; letter-spacing: 0.5px; transition: all 0.2s;"
             >
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
                 <path d="M7 11V7a5 5 0 0 1 9.9-1"></path>
               </svg>
-              <span>UNRESTRICTED</span>
+              <span>FULL ACCESS</span>
             </button>
           ` : ''}
 
-          <button 
+          <button
             id="nav-runtime-pill-btn"
             class="nav-runtime-pill ${this.isRuntimeDrawerOpen ? 'active' : ''}"
             @click=${(e: Event) => {
               e.stopPropagation();
-              this.toggleRuntimeDrawer();
+              // One click straight to the model list (Dec 27, 2026):
+              // the pill used to open the drawer and make the user
+              // click a second trigger inside it. The drawer still
+              // hosts Launch/Stop and Terminal below the selector.
+              if (this.isRuntimeDrawerOpen) {
+                this.toggleRuntimeDrawer(false);
+              } else {
+                this.openModelCatalog();
+              }
             }}
-            title="Runtime & Model Controls (Click to open)"
+            title="Pick the brain (click to open)"
           >
             <span class="runtime-status-dot ${this.isAgentRunning ? 'online' : this.isStartingAgent ? 'starting' : ''}"></span>
-            <span class="runtime-model-text">${this.activeModelName || 'Auto-Router'}</span>
+            <span class="runtime-model-text">${this.activeModelName || 'Pick a brain'}</span>
             <svg class="chevron-icon ${this.isRuntimeDrawerOpen ? 'open' : ''}" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="6 9 12 15 18 9"></polyline>
             </svg>
           </button>
 
-          ${this.renderRuntimeDrawer()}
+          <!-- The runtime drawer popover is NOT rendered here: this
+               header's backdrop-filter would make it the containing
+               block for the popover's position:fixed, shifting it by
+               the sidebar's width. It renders at the app root instead
+               (see render()) so its viewport coordinates stay true. -->
         </div>
 
-        <!-- Center Section: Visually Centered Primary Tab Bar -->
-        <div class="nav-center-cluster">
-          <nav class="nav-tabs" role="tablist" aria-label="LUMIN Workstation Navigation">
-            <button 
-              class="nav-tab ${this.currentTab === 'voice' ? 'active' : ''}" 
-              @click=${() => this.switchTab('voice')}
-              role="tab"
-              id="nav-tab-voice"
-              aria-selected=${this.currentTab === 'voice'}
-              title="Immersive Voice Experience with Fullscreen 3D Visualizer (Alt+1)"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-                <line x1="12" y1="19" x2="12" y2="22"/>
-              </svg>
-              <span>Voice</span>
-              ${isVoiceLive ? html`
-                <span class="tab-live-voice-pulse" title="Voice audio active">
-                  <span></span><span></span><span></span>
-                </span>
-              ` : ''}
-              <span class="tab-hotkey" title="Shortcut: Alt+1">⌥1</span>
-            </button>
-
-            <button 
-              class="nav-tab ${this.currentTab === 'agent' ? 'active' : ''}" 
-              @click=${() => this.switchTab('agent')}
-              role="tab"
-              id="nav-tab-agent"
-              aria-selected=${this.currentTab === 'agent'}
-              title="Developer Agent Workspace & Terminal (Alt+2)"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
-                <line x1="8" y1="21" x2="16" y2="21"/>
-                <line x1="12" y1="17" x2="12" y2="21"/>
-              </svg>
-              <span>Agent</span>
-              ${this.isAgentRunning ? html`<span class="tab-indicator-dot running" title="Agent process active"></span>` : this.isStartingAgent ? html`<span class="tab-indicator-dot" style="background:#f59e0b;" title="Agent starting..."></span>` : ''}
-              <span class="tab-hotkey" title="Shortcut: Alt+2">⌥2</span>
-            </button>
-
-            <button 
-              class="nav-tab ${this.currentTab === 'settings' ? 'active' : ''}" 
-              @click=${() => this.switchTab('settings')}
-              role="tab"
-              id="nav-tab-settings"
-              aria-selected=${this.currentTab === 'settings'}
-              title="Global System & AI Settings (Alt+3)"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="3"/>
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-              </svg>
-              <span>Settings</span>
-              <span class="tab-hotkey" title="Shortcut: Alt+3">⌥3</span>
-            </button>
-          </nav>
-        </div>
-
-        <!-- Right Section: Clean Action Buttons -->
+        <!-- Right: Call, the always-visible tab switcher, and the
+             overflow menu that now hosts Console, Diagnostics, Cinema
+             Mode, Sound FX, Fullscreen and Kill Server. -->
         <div class="nav-actions-clean">
           <button
-            class="nav-tab-btn-console ${this.isTerminalOpen && this.currentTab === 'agent' ? 'active' : ''}"
-            @click=${() => {
-              if (this.currentTab !== 'agent') {
-                this.switchTab('agent');
-                this.toggleTerminal(true);
-              } else {
-                this.toggleTerminal();
-              }
-            }}
-            title="${this.isTerminalOpen ? 'Hide Developer Terminal Panel (Ctrl+`)' : 'Show Developer Terminal Panel (Ctrl+`)'}"
+            class="nav-call-btn ${this.voiceCallState !== 'off' ? 'active' : ''}"
+            @click=${() => void this.handleNavCallToggle()}
+            title="${this.voiceCallState !== 'off' ? 'End voice call' : 'Start a voice call'}"
+            ?disabled=${this.isReconnecting}
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="4 17 10 11 4 5"></polyline>
-              <line x1="12" y1="19" x2="20" y2="19"></line>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/>
             </svg>
-            <span>Console</span>
-            ${this.isAgentRunning ? html`<span class="console-active-dot"></span>` : ''}
+            <span class="nav-call-label-idle">Call</span>
+            <span class="nav-call-label-end">End call</span>
+            ${isVoiceLive ? html`
+              <span class="tab-live-voice-pulse" title="Voice audio active">
+                <span></span><span></span><span></span>
+              </span>
+            ` : ''}
           </button>
 
-          <div class="nav-divider"></div>
+          <!-- Always-visible tab switcher (Dec 27, 2026, owner item
+               6, kept minimal in Muse's style): three quiet icon
+               buttons in the top bar's existing nav-icon-btn
+               language — the Settings gear was already here; Chat
+               and Voice join it. The top bar renders whether the
+               sidebar is expanded, collapsed, or off-canvas, so a
+               tab switch is always ONE click, even mid-call. Same
+               switchTab path as the sidebar nav (which is untouched),
+               so call behavior is identical: switchTab never ends,
+               pauses, or restarts a call. -->
+          <button
+            class="nav-icon-btn nav-tab-btn ${this.currentTab === 'agent' ? 'active' : ''}"
+            @click=${() => this.switchTab('agent')}
+            title="Chat (Alt+2)"
+            aria-label="Chat"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          </button>
 
-          <button 
-            class="nav-icon-btn ${this.isVisualizerOnlyMode ? 'active' : ''}" 
-            @click=${() => this.toggleVisualizerOnlyMode()} 
-            title="Visualizer-Only Cinema Mode (Hide all UI Chrome - Press 'H' or 'V')"
-            id="nav-btn-cinema-mode"
+          <button
+            class="nav-icon-btn nav-tab-btn ${this.currentTab === 'voice' ? 'active' : ''}"
+            @click=${() => this.switchTab('voice')}
+            title="Voice (Alt+1)"
+            aria-label="Voice"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          </button>
+
+          <button
+            class="nav-icon-btn nav-tab-btn ${this.currentTab === 'settings' ? 'active' : ''}"
+            @click=${() => this.switchTab('settings')}
+            title="Settings (Alt+3)"
+            aria-label="Settings"
           >
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
               <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
             </svg>
           </button>
 
-          <button 
-            class="nav-icon-btn ${soundFX.getEnabled() ? 'active' : ''}" 
-            @click=${() => { soundFX.toggleEnabled(); this.requestUpdate(); }} 
-            title="${soundFX.getEnabled() ? 'UI Sound Effects: ON (Click to mute)' : 'UI Sound Effects: Muted (Click to enable)'}"
-          >
-            ${soundFX.getEnabled() ? html`
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
-            ` : html`
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>
-            `}
-          </button>
-
-          <button class="nav-icon-btn" @click=${this.toggleFullscreen} title="Toggle Fullscreen">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
-          </button>
+          <div class="nav-overflow-wrap">
+            <button
+              class="nav-icon-btn nav-overflow-btn ${this.isNavMenuOpen ? 'active' : ''}"
+              @click=${(e: Event) => {
+                e.stopPropagation();
+                this.isNavMenuOpen = !this.isNavMenuOpen;
+                this.requestUpdate();
+              }}
+              title="More actions"
+              aria-label="More actions"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
+            ${this.renderNavMenu()}
+          </div>
         </div>
       </header>
     `;
@@ -14858,6 +15238,12 @@ Available Effects:
             </div>
           </div>
         ` : ''}
+
+        ${this.voiceCallState === 'off' && this.voiceCallNotice ? html`
+          <div class="voice-call-bar voice-call-notice">
+            <div class="voice-call-status">${this.voiceCallNotice}</div>
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -15086,12 +15472,25 @@ Available Effects:
         @dragleave=${this.handleDragLeave}
         @drop=${this.handleDrop}
       >
+        <!-- Muse-style shell (Dec 27, 2026): slim sidebar + a main
+             column holding the quiet top bar, the slim status strip
+             and the content. Hidden wholesale in Cinema Mode. -->
+        <div class="app-shell">
+        ${this.isVisualizerOnlyMode ? '' : this.renderSidebar()}
+        <div class="app-main-column">
+
         <!-- Top Navigation Bar (Hidden in Visualizer-Only Cinema Mode) -->
         ${this.isVisualizerOnlyMode ? '' : this.renderTopNav()}
 
-        <!-- Global Status Bar & Task Progress Indicators (Hidden in Visualizer-Only Cinema Mode) -->
+        <!-- Global Status Bar & Task Progress Indicators (Hidden in Visualizer-Only Cinema Mode).
+             Slim mode (Dec 27, 2026): the constant ribbon row (mode chip,
+             status capsule, model chip, Diagnostics button) no longer
+             renders — those live in the sidebar / top bar / overflow
+             menu now. The event-driven ribbons (task progress, errors,
+             authorization) and the diagnostics flyout still render. -->
         ${this.isVisualizerOnlyMode ? '' : html`
           <lumin-status-bar
+            .slim=${true}
             .currentMode=${this.currentTab}
             .activeModelName=${this.activeModelName}
             .activeModelReason=${this.activeModelReason}
@@ -15124,13 +15523,9 @@ Available Effects:
               this.requestUpdate();
             }}
             @model-click=${() => {
-              const selector = this.shadowRoot?.querySelector('#lumin-nav-model-selector') as any;
-              if (selector && typeof selector.openModal === 'function') {
-                selector.openModal();
-              } else {
-                this.switchTab('settings');
-                this.activeSettingsTab = 'MODELS';
-              }
+              // The selector only exists while the drawer is open —
+              // go through the one path that opens it first (Dec 27).
+              this.openModelCatalog();
             }}
             @toggle-terminal=${() => this.toggleTerminal()}
             @toggle-mode-menu=${() => {
@@ -15140,13 +15535,7 @@ Available Effects:
               this.switchTab(nextMode);
             }}
             @open-model-selector=${() => {
-              const selector = this.shadowRoot?.querySelector('#lumin-nav-model-selector') as any;
-              if (selector && typeof selector.openModal === 'function') {
-                selector.openModal();
-              } else {
-                this.switchTab('settings');
-                this.activeSettingsTab = 'MODELS';
-              }
+              this.openModelCatalog();
             }}
             @voice-change=${(e: CustomEvent) => {
               const newVoice = e.detail?.voice;
@@ -15184,14 +15573,22 @@ Available Effects:
           ${!this.isVisualizerOnlyMode && this.visitedTabs.has('settings') ? html`<div class="tab-keepalive" ?hidden=${this.currentTab !== 'settings'}>${this.renderSettingsModeSurface()}</div>` : ''}
         </main>
 
+        </div>
+        </div>
+
         <!-- Missing Model Yes/No Dialog Prompt -->
         ${this.missingModelPrompt ? this.renderMissingModelModal() : ''}
 
-        <!-- Floating Settings Modal (If triggered while outside settings tab) -->
-        ${!this.isVisualizerOnlyMode && this.isSettingsOpen && this.currentTab !== 'settings' ? this.renderSettingsModal() : ''}
-
         <!-- Avatar Profile Popup (chat avatar / top-left brand avatar click) -->
         ${this.avatarPopupSpeaker ? this.renderAvatarPopup() : ''}
+
+        <!-- Runtime & Model Controls popover (anchored to the top-bar
+             model pill by updateRuntimeDrawerPosition). Rendered at the
+             app root on purpose: inside the top nav, the nav's
+             backdrop-filter becomes the containing block for this
+             position:fixed popover and double-counts the sidebar
+             offset, leaving it floating mid-screen (Dec 27, 2026). -->
+        ${this.renderRuntimeDrawer()}
 
         <!-- Camera and Screen Share Floating Feeds -->
         ${!this.isVisualizerOnlyMode ? this.renderCameraAndScreenFeeds() : ''}
@@ -15229,9 +15626,9 @@ Available Effects:
             <div class="lumin-easter-egg-banner ${this.unrestrictedMode ? 'unlocked' : 'relocked'}">
               <span style="font-size: 0.95rem;">${this.unrestrictedMode ? '⚡' : '🔒'}</span>
               <span>
-                ${this.unrestrictedMode 
-                  ? 'UNRESTRICTED MODE UNLOCKED · FULL SYSTEM ACCESS' 
-                  : 'SANDBOX RESTORED · STANDARD MODE ACTIVE'}
+                ${this.unrestrictedMode
+                  ? 'FULL ACCESS IS ON · SET IN agent_config.json ON THIS COMPUTER'
+                  : 'SAFE MODE · SET IN agent_config.json ON THIS COMPUTER'}
               </span>
             </div>
           </div>

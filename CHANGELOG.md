@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-12-27
+
+### 🖥️ A simpler face: the Muse-style layout
+
+- **Sidebar, one clean column, one pill message bar**: Lumin now opens
+  to a slim sidebar with your chats, a single centered conversation
+  column, and one pill-shaped message bar at the bottom (+ menu,
+  message field, mic, send). Everything you used before is still
+  here — the power tools (Console, Diagnostics, the model drawer)
+  now live in the + and ⋯ menus instead of crowding the screen.
+
+### 🔎 Search answers actually find things now
+
+- **Lookups land on real results**: asking "What's the price of a
+  flight to Tokyo?" used to match pages about the word "price" and
+  answer from those. Lumin now checks that the results are actually
+  about your question and retries with the key terms when they're
+  not — so you get flight results, not a grocery store.
+
+### 🧠 DeepSeek joins the Cloud Brain
+
+- **One more brain to pick**: DeepSeek is now a Cloud Brain choice
+  alongside Gemini, ChatGPT, and Claude. Same deal as the others:
+  optional, off by default, bring your own API key. Local models
+  and web search keep working without it.
+
+### ✅ The deep-audit fix pass: honest all the way down
+
+- **You always know which model answered**: if your chosen model
+  isn't installed and Lumin falls back to another one, the answer
+  now says so — no more silent swaps. Every answer shows which
+  brain wrote it.
+- **Offline Mode means it now**: the Advanced "Offline Mode" toggle
+  actually keeps inference and tools on your machine, instead of
+  only changing how the voice works.
+- **The installer tells the truth**: if a requirement is missing
+  (Python 3.11–3.13, Node.js, or Ollama), setup now says so on the
+  finish screen instead of offering a launch that can't work, and
+  the launcher walks you through what's missing.
+- **Docs corrected**: Python support is 3.11–3.13 everywhere (the
+  README previously claimed 3.14, which does not work), spoken
+  replies stay local by default (the cloud voice fallback now
+  ships off), the README documents the Cloud Brain, and there's a
+  note about the Windows SmartScreen prompt.
+
 ## [1.1.4] - 2026-12-22
 
 ### 🎛️ Visualizer quality is yours — and the orb belongs to the voice while it speaks

@@ -8,7 +8,7 @@ services:
       dockerfile: Dockerfile
     container_name: lumin-ai-agent
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - PORT=3000
       - OLLAMA_HOST=http://ollama:11434
@@ -29,7 +29,8 @@ services:
     image: ollama/ollama:latest
     container_name: lumin-ollama
     ports:
-      - "11434:11434"
+      # Ollama's API has no authentication - keep it on localhost only.
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama-models:/root/.ollama
     healthcheck:

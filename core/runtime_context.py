@@ -169,13 +169,45 @@ class RuntimeContextManager:
             "ReAct Multi-Step Reasoning Engine, Dual-Role MCP Protocol, Protected Sandboxing"
         )
 
+    def get_user_name(self) -> str:
+        """The user's own name, as stated in their profile (USER.md).
+
+        The Settings "Your name" field / profile name used to live
+        only in the UI: it never reached the agent, so the runtime
+        context carried no user name at all and prompts could only
+        guess. The agent's ProfileService is the one reader of
+        USER.md, so the name is read through it (either element of
+        identity_facts may be missing). Returns "" when the profile
+        states no name — never an invented one."""
+        if self.agent is not None:
+            try:
+                facts = self.agent._user_identity_facts()
+                if facts:
+                    name = facts[0]
+                    if name:
+                        return str(name).strip()
+            except Exception:
+                pass
+            svc = getattr(self.agent, "profile_service", None)
+            if svc is not None:
+                try:
+                    profile = svc.user_profile()
+                    name = getattr(profile, "name", None)
+                    if name:
+                        return str(name).strip()
+                except Exception:
+                    pass
+        return ""
+
     def get_user_session_info(self) -> str:
         """Returns structured user session information."""
         user_email = os.environ.get("USER_EMAIL", "")
         session_id = os.environ.get("SESSION_ID", "ssn_active_session")
         workspace = os.getcwd()
         email_part = user_email if user_email else "not set"
-        return f"User Email: {email_part} | Session ID: {session_id} | Workspace: {workspace}"
+        name_part = self.get_user_name()
+        name_segment = f"User Name: {name_part} | " if name_part else ""
+        return f"{name_segment}User Email: {email_part} | Session ID: {session_id} | Workspace: {workspace}"
 
     def build_context_dict(self, active_model: Optional[str] = None) -> Dict[str, str]:
         """Builds a complete key-value dictionary of runtime context variables."""
@@ -189,8 +221,12 @@ class RuntimeContextManager:
         model_val = self.get_active_model(active_model)
         cap_val = self.get_capabilities_summary()
         session_val = self.get_user_session_info()
+        user_name_val = self.get_user_name()
 
         return {
+            "user_name": user_name_val,
+            "your_name": user_name_val,
+            "user_full_name": user_name_val,
             "current_date": date_val,
             "date": date_val,
             "today_date": date_val,
@@ -224,12 +260,29 @@ class RuntimeContextManager:
         from sensible default templates so disk remains the single source of truth.
         """
         context_files = {}
-        workspace_dirs = [
-            os.path.join(os.getcwd(), "lumin_context"),
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "lumin_context")
-        ]
-        
-        target_dir = workspace_dirs[0]
+        # Directory resolution (Dec 27, 2026 deep audit, reconciled
+        # with the Dec 17 CWD-override contract): the old code CREATED
+        # a fresh default lumin_context in whatever directory the
+        # process happened to launch from, so launching from another
+        # directory made the user's real notes "disappear" behind
+        # empty defaults in a stray folder. Creation now happens ONLY
+        # at the app root (this file's project directory). Reading
+        # keeps the deliberate-override order — a lumin_context that
+        # actually exists in the CWD wins (tests and portable installs
+        # rely on it) — and the app root is the fallback, so a launch
+        # from a directory with no lumin_context reads the real notes
+        # instead of newborn defaults.
+        app_root_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "lumin_context")
+        cwd_dir = os.path.join(os.getcwd(), "lumin_context")
+        workspace_dirs = []
+        if os.path.abspath(cwd_dir) != os.path.abspath(app_root_dir) \
+                and os.path.isdir(cwd_dir):
+            workspace_dirs.append(cwd_dir)
+        workspace_dirs.append(app_root_dir)
+
+        target_dir = app_root_dir
         try:
             if not os.path.exists(target_dir):
                 os.makedirs(target_dir, exist_ok=True)
@@ -298,9 +351,12 @@ class RuntimeContextManager:
 
     def get_lumin_skills(self) -> List[Dict[str, Any]]:
         """Reads registered skill capability packs from lumin_context/SKILLS/registry.json."""
+        # App root first, CWD only as fallback — same rule as
+        # get_lumin_context_files (a CWD-first lookup made skills
+        # vanish when the agent was launched from another directory).
         workspace_dirs = [
-            os.path.join(os.getcwd(), "lumin_context", "SKILLS"),
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "lumin_context", "SKILLS")
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lumin_context", "SKILLS"),
+            os.path.join(os.getcwd(), "lumin_context", "SKILLS")
         ]
         for sdir in workspace_dirs:
             rpath = os.path.join(sdir, "registry.json")
@@ -326,7 +382,8 @@ class RuntimeContextManager:
             f"- Current Time: {ctx['current_time']}\n"
             f"- Operating System: {ctx['operating_system']}\n"
             f"- Active Model: {ctx['active_model']}\n"
-            f"- Available Capabilities: {ctx['available_capabilities']}\n"
+            + (f"- User's Name: {ctx['user_name']}\n" if ctx.get('user_name') else "")
+            + f"- Available Capabilities: {ctx['available_capabilities']}\n"
             f"- User Session Information: {ctx['user_session']}\n"
             "==================================="
         )

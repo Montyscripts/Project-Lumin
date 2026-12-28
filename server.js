@@ -11,6 +11,7 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import {
+  clearThreadMessages,
   createThread,
   deleteThread,
   deleteThreadMessage,
@@ -20,8 +21,20 @@ import {
   normalizeMemoryData,
   openThread,
   pinThreadMessage,
+  setLastAssistantMessageModel,
 } from './server/threads.js';
 import { createClientLifecycle } from './server/client-lifecycle.js';
+import {
+  applyUserEnvVar,
+  ensureModelsDir,
+  measureModelsFolder,
+  moveModelsFolder,
+  pathsRelated,
+  readSavedModelsDir,
+  resolveModelsDir,
+  saveModelsDir,
+  validateModelsDirInput,
+} from './server/model-location.js';
 import {
   buildSttCommand,
   parseSttOutput,
@@ -101,6 +114,16 @@ app.use(
   })
 );
 
+// Upload routes carry base64-in-JSON (Dec 27, 2026 re-audit F10):
+// the UI promises a 100MB per-file limit and the handlers enforce
+// 100MB on the DECODED bytes, but the global 10MB JSON cap killed
+// any file over ~7.5MB with a 413 before the handler ever ran —
+// the stated limit was not the real limit. The upload routes get a
+// parser sized for the claim (100MB binary ≈ 134MB base64 + JSON
+// overhead); every other route keeps the tight 10MB cap.
+const uploadJsonParser = express.json({ limit: '150mb' });
+app.use('/api/upload', uploadJsonParser);
+app.use('/api/upload-batch', uploadJsonParser);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
@@ -944,16 +967,29 @@ const CURATED_MODELS = [
   }
 ];
 
-// Helper to query local Ollama tags & running models
+// Helper to query local Ollama tags & running models.
+//
+// Timeouts (Dec 27, 2026): the old 1.2s cap reported a busy Ollama —
+// one in the middle of loading a big model — as "offline / no
+// models", which was simply false. The caps are now generous (8s for
+// the list, 5s for the running set), and the result distinguishes
+// WHY a query failed: status is 'running', 'busy' (the request timed
+// out — Ollama is slow or loading, NOT proven offline), or 'offline'
+// (the connection itself failed). Callers must not describe 'busy'
+// as offline or as "no models installed".
+const OLLAMA_TAGS_TIMEOUT_MS = 8000;
+const OLLAMA_PS_TIMEOUT_MS = 5000;
+
 async function queryOllamaStatus() {
   const ollamaHost = process.env.OLLAMA_HOST || 'http://localhost:11434';
   let isRunning = false;
+  let status = 'offline';
   let installedTags = [];
   let runningModels = [];
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1200);
+    const timeout = setTimeout(() => controller.abort(), OLLAMA_TAGS_TIMEOUT_MS);
     const tagsRes = await fetch(`${ollamaHost}/api/tags`, { signal: controller.signal });
     clearTimeout(timeout);
 
@@ -968,16 +1004,20 @@ async function queryOllamaStatus() {
         details: m.details || {},
       }));
       isRunning = true;
+      status = 'running';
     }
   } catch (err) {
-    // Ollama not responding or offline
+    // A timeout/abort means Ollama did not answer in time — busy or
+    // loading is at least as likely as dead. Anything else (refused
+    // connection, DNS) is a genuine no-answer: offline.
     isRunning = false;
+    status = err && (err.name === 'AbortError' || err.name === 'TimeoutError') ? 'busy' : 'offline';
   }
 
   if (isRunning) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 1000);
+      const timeout = setTimeout(() => controller.abort(), OLLAMA_PS_TIMEOUT_MS);
       const psRes = await fetch(`${ollamaHost}/api/ps`, { signal: controller.signal });
       clearTimeout(timeout);
       if (psRes.ok) {
@@ -987,7 +1027,7 @@ async function queryOllamaStatus() {
     } catch (e) {}
   }
 
-  return { isRunning, ollamaHost, installedTags, runningModels };
+  return { isRunning, status, ollamaHost, installedTags, runningModels };
 }
 
 // Get active model from agent_config.json
@@ -1011,9 +1051,9 @@ function getActiveModelConfig() {
 // Cloud Brain state for the model selector (Dec 16, 2026): whether the
 // user enabled it and whether a Gemini API key is saved. The key itself
 // is never returned — only whether one is stored.
-const CLOUD_PROVIDER_SLOTS = { gemini: 'cloud_brain', openai: 'cloud_openai', anthropic: 'cloud_anthropic' };
-const CLOUD_PROVIDER_DEFAULT_MODELS = { gemini: 'gemini-3.8-flash', openai: 'gpt-6.2-sol', anthropic: 'claude-sonnet-5-5' };
-const CLOUD_PROVIDER_LABELS = { gemini: 'Gemini', openai: 'ChatGPT', anthropic: 'Claude' };
+const CLOUD_PROVIDER_SLOTS = { gemini: 'cloud_brain', openai: 'cloud_openai', anthropic: 'cloud_anthropic', deepseek: 'cloud_deepseek' };
+const CLOUD_PROVIDER_DEFAULT_MODELS = { gemini: 'gemini-3.8-flash', openai: 'gpt-6.2-sol', anthropic: 'claude-sonnet-5-5', deepseek: 'deepseek-chat' };
+const CLOUD_PROVIDER_LABELS = { gemini: 'Gemini', openai: 'ChatGPT', anthropic: 'Claude', deepseek: 'DeepSeek' };
 
 function getCloudBrainInfo() {
   const blank = {
@@ -1022,6 +1062,7 @@ function getCloudBrainInfo() {
       gemini: { configured: false, model: 'gemini-3.8-flash' },
       openai: { configured: false, model: 'gpt-6.2-sol' },
       anthropic: { configured: false, model: 'claude-sonnet-5-5' },
+      deepseek: { configured: false, model: 'deepseek-chat' },
     },
   };
   try {
@@ -1195,6 +1236,42 @@ app.post('/api/threads/:id/messages/:messageId/delete', (req, res) => {
   }
 });
 
+// Stamp the answering model onto the last assistant message in the
+// thread (Dec 27, 2026): the UI saw the real answerer live in the
+// agent's status stream — including fallback and cloud turns — and
+// records it here so restored history can show it. Registered before
+// the :messageId routes so "last-assistant-model" is never mistaken
+// for a message id.
+app.post('/api/threads/:id/messages/last-assistant-model', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    if (!data.threads[req.params.id]) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    if (!setLastAssistantMessageModel(data, req.params.id, req.body?.model)) {
+      return res.status(400).json({ success: false, error: 'No assistant message to stamp, or no model given.' });
+    }
+    writeMemoryFile(data);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Clear chat (Dec 27, 2026): remove every message (and the compressed
+// summary) from a thread server-side, so a cleared chat does not come
+// back on refresh. The agent's live context is cleared separately by
+// the client's /forget command.
+app.post('/api/threads/:id/messages/clear', (req, res) => {
+  try {
+    const data = readMemoryFile();
+    const removed = clearThreadMessages(data, req.params.id);
+    if (removed < 0) return res.status(404).json({ success: false, error: 'Thread not found.' });
+    writeMemoryFile(data);
+    res.json({ success: true, removed });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post('/api/threads/:id/messages/:messageId/pin', (req, res) => {
   try {
     const data = readMemoryFile();
@@ -1209,16 +1286,28 @@ app.post('/api/threads/:id/messages/:messageId/pin', (req, res) => {
 });
 
 // Config API Endpoints: Get and Update agent_config.json
+//
+// readAgentConfigFresh (Dec 27, 2026, Critical 10): EVERY read of the
+// config — this GET included — goes through this helper, which reads
+// agent_config.json FRESH from disk at request time. There is no
+// cached copy anywhere in this server, so a status the UI shows
+// (above all unrestricted_mode) is always the file's real, current
+// value: hand-edit the file and the very next read tells the truth.
+function readAgentConfigFresh() {
+  const configPath = path.join(__dirname, 'agent_config.json');
+  const examplePath = path.join(__dirname, 'agent_config.example.json');
+  if (fs.existsSync(configPath)) {
+    return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  }
+  if (fs.existsSync(examplePath)) {
+    return JSON.parse(fs.readFileSync(examplePath, 'utf8'));
+  }
+  return {};
+}
+
 app.get('/api/config', (req, res) => {
   try {
-    const configPath = path.join(__dirname, 'agent_config.json');
-    const examplePath = path.join(__dirname, 'agent_config.example.json');
-    let config = {};
-    if (fs.existsSync(configPath)) {
-      config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    } else if (fs.existsSync(examplePath)) {
-      config = JSON.parse(fs.readFileSync(examplePath, 'utf8'));
-    }
+    const config = readAgentConfigFresh();
     res.json({ success: true, config });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1233,18 +1322,38 @@ const CONFIG_API_ALLOWLIST = new Set([
   'tts_enabled',
   'tts_engine',
   'tts_allow_cloud_fallback',
+  // Spoken-reply length mode (Dec 27, 2026): the Voice settings
+  // "stay silent / short / full" picker persists through here so the
+  // agent reads the same tts_mode from agent_config.json instead of
+  // depending on a one-off chat command that died with the socket.
+  'tts_mode',
   'force_model',
-  'router_suggestions',
   'ffmpeg_path',
   'ffprobe_path',
   'user_system_prompt',
   'enable_mcp',
+  // Offline / air-gapped mode (Dec 27, 2026): the Settings toggle
+  // writes it here and the Python agent reads it from
+  // agent_config.json — when on, no cloud brain and no web search.
+  'offline_mode',
+  // Model folder location (Dec 27, 2026): where Ollama keeps its
+  // models, picked in Settings -> Models. Written by the
+  // /api/models/location endpoints after validation; readable here
+  // so the config stays the single source of truth.
+  'ollama_models_dir',
   // Renameable assistant identity (Dec 17, 2026): the assistant's name
   // and its saved profiles. The Python agent re-reads both from
   // agent_config.json at the top of every turn, so a Settings save
   // applies live on the next message.
   'assistant_name',
   'assistant_profiles',
+  // The user's own name (Dec 27, 2026 re-audit): the Settings
+  // "Your name" field used to live only in browser localStorage, so
+  // the agent — which reads its profile from lumin_context/USER.md —
+  // never saw it. The key is writable here, and POST /api/config
+  // also syncs it into USER.md's Name line (see
+  // syncUserNameToProfile), so the Settings field reaches the agent.
+  'user_name',
   // Cloud Brain settings (enabled/provider/model) — the API key itself
   // is NOT a config key: it is saved via POST /api/connectors/set-key
   // and lives in agent_config.json -> mcp_api_keys, never in a config
@@ -1257,6 +1366,53 @@ const CONFIG_API_BLOCKED = new Set([
   'auto_approve_destructive',
   'bypass_denylist',
 ]);
+
+const USER_NAME_PLACEHOLDER =
+  '<your full name — optionally followed by your age and where you live, e.g. Jane Doe, 34, Austin, Texas>';
+
+// Bridge the Settings "Your name" into the profile the agent reads
+// (Dec 27, 2026 re-audit): writes the name into the "- **Name**:"
+// line of lumin_context/USER.md, preserving any ", age, place"
+// suffix the line already carries. An empty name — or the UI's own
+// placeholder defaults "You"/"User" — restores the template
+// placeholder, which the profile parser treats as "not stated".
+// Best-effort: a profile write failure never fails the config save.
+function syncUserNameToProfile(rawName) {
+  try {
+    const cleaned = String(rawName ?? '')
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120)
+      .trim();
+    const isClear = !cleaned || /^(you|user)$/i.test(cleaned);
+    const profilePath = path.join(__dirname, 'lumin_context', 'USER.md');
+    if (!fs.existsSync(profilePath)) return;
+    let text = fs.readFileSync(profilePath, 'utf8');
+    const lineRe = /^- \*\*Name\*\*:\s*(.*)$/m;
+    const m = text.match(lineRe);
+    if (isClear) {
+      if (m) {
+        text = text.replace(lineRe, `- **Name**: ${USER_NAME_PLACEHOLDER}`);
+      }
+    } else if (m) {
+      const current = (m[1] || '').trim();
+      let suffix = '';
+      if (current && !current.startsWith('<')) {
+        const comma = current.indexOf(',');
+        if (comma >= 0) suffix = current.slice(comma);
+      }
+      text = text.replace(lineRe, `- **Name**: ${cleaned}${suffix}`);
+    } else if (/^## Identity\s*$/m.test(text)) {
+      text = text.replace(/^## Identity\s*$/m, `## Identity\n- **Name**: ${cleaned}`);
+    } else {
+      text = text.replace(/\s*$/, '') + `\n\n## Identity\n- **Name**: ${cleaned}\n`;
+    }
+    fs.writeFileSync(profilePath, text, 'utf8');
+  } catch (err) {
+    console.warn('[Config] Could not sync user_name into USER.md:', err.message);
+  }
+}
 
 app.post('/api/config', (req, res) => {
   try {
@@ -1271,8 +1427,14 @@ app.post('/api/config', (req, res) => {
     if (req.body && typeof req.body === 'object') {
       const blocked = Object.keys(req.body).filter((k) => CONFIG_API_BLOCKED.has(k));
       if (blocked.length > 0) {
+        // Critical 10 (Dec 27, 2026): the block is CORRECT and stays —
+        // full access can only change by editing agent_config.json on
+        // this computer. The refusal carries a machine-readable code
+        // (LOCAL_ONLY) so the UI can show the local steps instead of
+        // pretending the change went through.
         return res.status(403).json({
           success: false,
+          code: 'LOCAL_ONLY',
           error: `Refused: safety-critical key(s) cannot be changed through the API: ${blocked.join(', ')}. Edit agent_config.json directly instead.`,
         });
       }
@@ -1284,6 +1446,9 @@ app.post('/api/config', (req, res) => {
         // Unknown keys are silently ignored, not merged.
       }
       Object.assign(config, updates);
+      if (Object.prototype.hasOwnProperty.call(updates, 'user_name')) {
+        syncUserNameToProfile(updates.user_name);
+      }
     }
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
     if (req.body?.tts_voice && agentProcess && agentProcess.stdin) {
@@ -1292,6 +1457,71 @@ app.post('/api/config', (req, res) => {
       } catch (err) {}
     }
     res.json({ success: true, config });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Reset every web-managed setting to defaults (Dec 27, 2026): the
+// Settings "Start over (reset everything)" button used to reset only
+// the visualizer fields in the browser — cloud API keys survived, so
+// "reset" was a lie. This endpoint resets the server-side half for
+// real: every allowlisted config key goes back to its default and
+// the saved cloud/API keys (mcp_api_keys) are cleared. The
+// safety-critical keys are NOT touched: unrestricted_mode in
+// particular can only change by editing agent_config.json on this
+// computer (Critical 10), and the response says so plainly so the UI
+// can tell the user.
+const CONFIG_RESET_DEFAULTS = {
+  tts_voice: 'en-US-JennyNeural',
+  tts_enabled: true,
+  tts_engine: 'auto',
+  tts_allow_cloud_fallback: false,
+  tts_mode: 'full',
+  force_model: null,
+  ffmpeg_path: null,
+  ffprobe_path: null,
+  user_system_prompt: '',
+  enable_mcp: true,
+  offline_mode: false,
+  assistant_name: 'LUMIN',
+  assistant_profiles: {},
+  user_name: '',
+  // Practice (dry-run) mode is a managed setting too (Dec 27, 2026
+  // re-audit Low): "reset everything" used to leave the dryrun key
+  // untouched, so practice mode silently stayed ON after a reset
+  // that claimed everything was back to defaults.
+  dryrun: false,
+  cloud_brain: { enabled: false, provider: 'gemini', model: 'gemini-3.8-flash', models: {} },
+};
+
+app.post('/api/config/reset-managed', (req, res) => {
+  try {
+    const configPath = path.join(__dirname, 'agent_config.json');
+    const config = readAgentConfigFresh();
+    for (const [key, value] of Object.entries(CONFIG_RESET_DEFAULTS)) {
+      config[key] = value;
+    }
+    // Cloud/API keys really are cleared — that is the point of reset.
+    const hadKeys =
+      config.mcp_api_keys && typeof config.mcp_api_keys === 'object'
+        ? Object.keys(config.mcp_api_keys).length
+        : 0;
+    config.mcp_api_keys = {};
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+    // Reset clears the name everywhere it lives — including the
+    // USER.md profile line the agent reads (same bridge as
+    // POST /api/config).
+    syncUserNameToProfile('');
+    res.json({
+      success: true,
+      clearedApiKeys: hadKeys > 0,
+      // Honest limit, stated in the response: the blocked safety
+      // keys were left exactly as the file has them.
+      untouchedBlockedKeys: [...CONFIG_API_BLOCKED],
+      unrestrictedMode: config.unrestricted_mode === true,
+      note: 'Full access (unrestricted_mode) was NOT changed — it can only be changed by editing agent_config.json on this computer.',
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -1658,7 +1888,7 @@ app.post('/api/skills/record', (req, res) => {
 // Models API Endpoint: Get installed and catalog models with rich metadata
 app.get('/api/models', async (req, res) => {
   try {
-    const { isRunning, ollamaHost, installedTags, runningModels } = await queryOllamaStatus();
+    const { isRunning, status: ollamaStatus, ollamaHost, installedTags, runningModels } = await queryOllamaStatus();
     const activeModel = getActiveModelConfig();
     const isAutoRouting = activeModel === 'auto' || !activeModel;
 
@@ -1707,7 +1937,12 @@ app.get('/api/models', async (req, res) => {
       if (!processedNames.has(curated.name)) {
         mergedModels.push({
           ...curated,
-          isInstalled: isRunning ? false : true, // If offline, show available catalog models
+          // A catalog entry is a shelf option, never an install claim:
+          // when Ollama is offline we cannot know what is installed,
+          // so these always report NOT installed (Dec 27, 2026 audit —
+          // the old code claimed every curated model was installed
+          // whenever Ollama was down).
+          isInstalled: false,
           isLoadedInVram: false,
         });
       }
@@ -1715,7 +1950,11 @@ app.get('/api/models', async (req, res) => {
 
     const cloudBrainInfo = getCloudBrainInfo();
     let activeModelReason = '';
-    if (!isRunning) {
+    if (!isRunning && ollamaStatus === 'busy') {
+      // Timed out ≠ offline, and an empty list here means "unknown",
+      // never "no models installed" (Dec 27, 2026).
+      activeModelReason = 'Ollama is busy or slow to answer — its model list could not be read in time. It may still be running; scan again in a moment.';
+    } else if (!isRunning) {
       activeModelReason = 'Ollama offline · System fail-safe action mode active';
     } else if (typeof activeModel === 'string' && activeModel.startsWith('cloud_brain')) {
       const lockedProvider = activeModel.includes(':')
@@ -1740,6 +1979,7 @@ app.get('/api/models', async (req, res) => {
       isAutoRouting: isAutoRouting,
       cloudBrain: cloudBrainInfo,
       ollamaRunning: isRunning,
+      ollamaStatus: ollamaStatus,
       ollamaHost: ollamaHost,
       models: mergedModels,
       runningModels: runningModels,
@@ -1751,7 +1991,7 @@ app.get('/api/models', async (req, res) => {
 });
 
 // Switch active model
-app.post('/api/models/switch', (req, res) => {
+app.post('/api/models/switch', async (req, res) => {
   try {
     const { model } = req.body;
     if (typeof model !== 'string') {
@@ -1759,6 +1999,36 @@ app.post('/api/models/switch', (req, res) => {
     }
 
     const cleanModel = model.trim();
+    // Validate the lock (Dec 27, 2026): any string used to become the
+    // locked model, including typos and names that were never
+    // installed. 'auto' and Cloud Brain locks are not Ollama models
+    // and stay allowed; a local name must match an installed model
+    // exactly. If Ollama can't be checked at all, say so instead of
+    // saving a lock nobody verified.
+    const isAutoLock = cleanModel === 'auto';
+    const isCloudLock = cleanModel.startsWith('cloud_brain');
+    if (!isAutoLock && !isCloudLock) {
+      const status = await queryOllamaStatus();
+      if (status.status === 'busy') {
+        return res.status(503).json({
+          success: false,
+          error: 'Ollama is busy or slow right now, so the installed models could not be checked. Try the switch again in a moment.',
+        });
+      }
+      if (!status.isRunning) {
+        return res.status(503).json({
+          success: false,
+          error: 'Ollama is not answering, so the installed models could not be checked. Start Ollama, then try the switch again.',
+        });
+      }
+      const installed = status.installedTags.some((t) => t.name === cleanModel);
+      if (!installed) {
+        return res.status(400).json({
+          success: false,
+          error: `"${cleanModel}" is not an installed model on this computer. Pick one from the installed list.`,
+        });
+      }
+    }
     saveActiveModelConfig(cleanModel);
 
     // If agent process is active, send model command over stdin
@@ -1802,8 +2072,9 @@ app.post('/api/models/load', async (req, res) => {
     }
     const cleanModel = model.trim();
     const ollamaHost = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
-    
+
     // Call Ollama /api/generate with keep_alive to load model
+    let generateOk = false;
     try {
       const response = await fetch(`${ollamaHost}/api/generate`, {
         method: 'POST',
@@ -1814,14 +2085,44 @@ app.post('/api/models/load', async (req, res) => {
           keep_alive: OLLAMA_KEEP_ALIVE
         }),
       });
-      if (response.ok) {
-        return res.json({ success: true, model: cleanModel, status: 'loaded' });
+      generateOk = response.ok;
+      if (!response.ok) {
+        console.warn(`[Server] Preload generate for "${cleanModel}" answered HTTP ${response.status}`);
       }
     } catch (fetchErr) {
       console.warn(`[Server] Preload request failed to connect to Ollama daemon: ${fetchErr.message}`);
     }
 
-    return res.json({ success: true, model: cleanModel, status: 'requested' });
+    // Verify before claiming success (Dec 27, 2026): "Load now" used
+    // to report success even when the request never reached Ollama.
+    // The model counts as loaded only when /api/ps actually lists it
+    // as running; anything else is reported as the failure it is.
+    if (generateOk) {
+      try {
+        const psRes = await fetch(`${ollamaHost}/api/ps`);
+        if (psRes.ok) {
+          const psData = await psRes.json();
+          const running = (psData.models || []).map(m => m.name || m.model);
+          const isLoaded = running.some(r => r === cleanModel || r.startsWith(cleanModel) || cleanModel.startsWith(r));
+          if (isLoaded) {
+            return res.json({ success: true, model: cleanModel, status: 'loaded', verified: true });
+          }
+        }
+      } catch (e) {}
+      return res.status(502).json({
+        success: false,
+        model: cleanModel,
+        status: 'not-loaded',
+        error: `Ollama answered the load request, but "${cleanModel}" is not showing as loaded. It may still be loading — check again in a moment.`,
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      model: cleanModel,
+      status: 'not-loaded',
+      error: `Could not load "${cleanModel}" — Ollama did not accept the load request. Make sure Ollama is running and the model is installed.`,
+    });
   } catch (err) {
     console.error('[API /api/models/load Error]:', err);
     return res.status(500).json({ error: err.message });
@@ -1856,7 +2157,13 @@ app.post('/api/models/unload', async (req, res) => {
       console.warn(`[Server] Unload request failed to connect to Ollama daemon: ${fetchErr.message}`);
     }
 
-    return res.json({ success: true, model: cleanModel, status: 'requested' });
+    // Same honesty rule as load (Dec 27, 2026): never fake success.
+    return res.status(502).json({
+      success: false,
+      model: cleanModel,
+      status: 'not-unloaded',
+      error: `Could not unload "${cleanModel}" — Ollama did not accept the request.`,
+    });
   } catch (err) {
     console.error('[API /api/models/unload Error]:', err);
     return res.status(500).json({ error: err.message });
@@ -1869,6 +2176,19 @@ app.post('/api/models/pull', async (req, res) => {
   if (!model || typeof model !== 'string') {
     return res.status(400).json({ error: 'Model name string required.' });
   }
+
+  // Offline Mode gate (Dec 27, 2026 re-audit M5): the Python doors
+  // refuse model downloads offline; this server door streamed a
+  // multi-GB pull anyway. Same rule, same plain refusal — checked
+  // BEFORE the SSE headers go out so the client gets a clean error.
+  try {
+    const cfgNow = readAgentConfigFresh();
+    if (cfgNow && cfgNow.offline_mode === true) {
+      return res.status(403).json({
+        error: 'Offline Mode is on, so model downloads are paused — a download needs the internet. Turn Offline Mode off in Settings, then try again.',
+      });
+    }
+  } catch (err) { /* unreadable config: fall through to the pull */ }
 
   const cleanModel = model.trim();
 
@@ -1994,6 +2314,283 @@ app.post('/api/models/pull', async (req, res) => {
     });
     return res.end();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Model folder location (Dec 27, 2026): let the user see where Ollama
+// keeps its models and move that home to another drive from inside
+// the app — no OS-level env-var surgery. The pure logic (detection,
+// validation, measuring, safe moves) lives in server/model-location.js;
+// this section owns the live Ollama service and the HTTP surface.
+// ---------------------------------------------------------------------------
+
+function modelsDirConfigPaths() {
+  return {
+    configPath: path.join(__dirname, 'agent_config.json'),
+    examplePath: path.join(__dirname, 'agent_config.example.json'),
+  };
+}
+
+// The folder Ollama should be treated as living in right now.
+function currentModelsDirInfo() {
+  const { configPath } = modelsDirConfigPaths();
+  const savedDir = readSavedModelsDir(configPath);
+  return resolveModelsDir({
+    savedDir,
+    envDir: process.env.OLLAMA_MODELS,
+    platform: process.platform,
+    homeDir: os.homedir(),
+  });
+}
+
+async function waitForOllamaState(wantRunning, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { isRunning } = await queryOllamaStatus();
+    if (isRunning === wantRunning) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+// Stop the running Ollama service (same taskkill/pkill approach as
+// the shutdown helper) and wait until it actually lets go of the
+// models folder.
+async function stopOllamaService() {
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/F', '/IM', 'ollama.exe'], { stdio: 'ignore' });
+      // The tray/app process respawns the runner; kill both images.
+      spawn('taskkill', ['/F', '/IM', 'ollama app.exe'], { stdio: 'ignore' });
+    } else {
+      spawn('pkill', ['-f', 'ollama'], { stdio: 'ignore' });
+    }
+  } catch (e) {
+    console.warn('[ModelLocation] Failed to stop Ollama:', e);
+  }
+  return waitForOllamaState(false, 8000);
+}
+
+// Start `ollama serve` detached with OLLAMA_MODELS pointing at the
+// chosen folder, then wait until it answers (or give up honestly).
+async function startOllamaService(modelsDir) {
+  let spawnError = null;
+  try {
+    const child = spawn('ollama', ['serve'], {
+      env: { ...process.env, OLLAMA_MODELS: modelsDir },
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.on('error', (err) => { spawnError = err; });
+    child.unref();
+  } catch (err) {
+    spawnError = err;
+  }
+  if (spawnError) {
+    console.warn('[ModelLocation] Could not start Ollama:', spawnError);
+    return false;
+  }
+  return waitForOllamaState(true, 20000);
+}
+
+// Persist + OS-apply a validated new models folder, and restart
+// Ollama onto it if (and only if) it was running. Shared by the
+// plain apply endpoint and the move job.
+async function applyModelsDir(newDir, { wasRunning }) {
+  const { configPath, examplePath } = modelsDirConfigPaths();
+  saveModelsDir(configPath, examplePath, newDir);
+  let persisted = 'config-only';
+  try {
+    const applied = await applyUserEnvVar('OLLAMA_MODELS', newDir);
+    if (applied && applied.applied === 'user-environment') persisted = 'user-environment';
+  } catch (err) {
+    // setx failing must not sink the apply: the config is saved and
+    // a Lumin-spawned Ollama still gets the folder directly.
+    console.warn('[ModelLocation] setx OLLAMA_MODELS failed:', err);
+  }
+  let restarted = false;
+  let visibleModels = null;
+  if (wasRunning) {
+    await stopOllamaService();
+    restarted = await startOllamaService(newDir);
+    if (restarted) {
+      if (persisted === 'config-only') persisted = 'session';
+      const status = await queryOllamaStatus();
+      visibleModels = status.installedTags.length;
+    }
+  }
+  return { persisted, restarted, visibleModels };
+}
+
+app.get('/api/models/location', async (req, res) => {
+  try {
+    const info = currentModelsDirInfo();
+    const stats = await measureModelsFolder(info.dir);
+    const status = await queryOllamaStatus();
+    return res.json({
+      success: true,
+      dir: info.dir,
+      source: info.source,
+      savedDir: readSavedModelsDir(modelsDirConfigPaths().configPath),
+      envDir: process.env.OLLAMA_MODELS || null,
+      exists: stats.exists,
+      fileCount: stats.fileCount,
+      totalBytes: stats.totalBytes,
+      ollamaRunning: status.isRunning,
+      visibleModels: status.isRunning ? status.installedTags.length : null,
+    });
+  } catch (err) {
+    console.error('[API /api/models/location Error]:', err);
+    return res.status(500).json({ success: false, error: 'Could not read the model folder info. Try again in a moment.' });
+  }
+});
+
+app.post('/api/models/location', async (req, res) => {
+  try {
+    const check = validateModelsDirInput(req.body && req.body.dir);
+    if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    const newDir = check.dir;
+    const current = currentModelsDirInfo();
+    const relation = pathsRelated(current.dir, newDir);
+    if (relation === 'same') {
+      return res.json({
+        success: true, noop: true, dir: newDir,
+        message: 'That is already where your models live — nothing to change.',
+      });
+    }
+    if (relation === 'a-inside-b' || relation === 'b-inside-a') {
+      return res.status(400).json({ success: false, error: 'The new folder is inside the current models folder (or the other way around). Pick two separate folders.' });
+    }
+    const ensured = await ensureModelsDir(newDir);
+    if (!ensured.ok) return res.status(400).json({ success: false, error: ensured.error });
+
+    const oldStats = await measureModelsFolder(current.dir);
+    const status = await queryOllamaStatus();
+    const applied = await applyModelsDir(newDir, { wasRunning: status.isRunning });
+    return res.json({
+      success: true,
+      dir: newDir,
+      previousDir: current.dir,
+      persisted: applied.persisted,
+      ollamaWasRunning: status.isRunning,
+      ollamaRestarted: applied.restarted,
+      visibleModels: applied.visibleModels,
+      oldFolder: { fileCount: oldStats.fileCount, totalBytes: oldStats.totalBytes },
+      message: status.isRunning && !applied.restarted
+        ? 'The new folder is saved, but Ollama did not come back on its own. Start Ollama again and it will use the new folder.'
+        : 'Your model folder is set. New downloads will land in the new folder.',
+    });
+  } catch (err) {
+    console.error('[API /api/models/location POST Error]:', err);
+    return res.status(500).json({ success: false, error: 'Something went wrong while switching the model folder. Your setting was not changed.' });
+  }
+});
+
+// The move runs as a background job: stopping Ollama, copying
+// gigabytes, and restarting can take a while, and the UI polls
+// GET /api/models/location/move/status for progress.
+let modelMoveJob = null;
+
+app.post('/api/models/location/move', async (req, res) => {
+  try {
+    if (modelMoveJob && modelMoveJob.status === 'running') {
+      return res.status(409).json({ success: false, error: 'A model move is already running. Give it a moment to finish.' });
+    }
+    const check = validateModelsDirInput(req.body && req.body.dir);
+    if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    const newDir = check.dir;
+    const current = currentModelsDirInfo();
+    const relation = pathsRelated(current.dir, newDir);
+    if (relation === 'same') {
+      return res.json({ success: true, noop: true, message: 'Your models already live in that folder — nothing to move.' });
+    }
+    if (relation === 'a-inside-b' || relation === 'b-inside-a') {
+      return res.status(400).json({ success: false, error: 'The new folder is inside the current models folder (or the other way around). Pick two separate folders.' });
+    }
+    const ensured = await ensureModelsDir(newDir);
+    if (!ensured.ok) return res.status(400).json({ success: false, error: ensured.error });
+
+    const oldDir = current.dir;
+    const status = await queryOllamaStatus();
+    const wasRunning = status.isRunning;
+    const job = {
+      id: `move-${Date.now()}`,
+      status: 'running',
+      phase: 'starting',
+      message: 'Getting ready…',
+      progress: { filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0, currentItem: '' },
+      result: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    modelMoveJob = job;
+
+    (async () => {
+      let movedAny = false;
+      try {
+        if (wasRunning) {
+          job.phase = 'stopping-ollama';
+          job.message = 'Stopping Ollama so the models can move…';
+          await stopOllamaService();
+        }
+        job.phase = 'moving';
+        job.message = 'Moving your models…';
+        const moveResult = await moveModelsFolder(oldDir, newDir, {
+          onProgress: (p) => {
+            job.progress = p;
+            job.message = p.currentItem ? `Moving ${p.currentItem}…` : 'Moving your models…';
+          },
+        });
+        movedAny = moveResult.movedFiles > 0;
+        job.phase = 'applying';
+        job.message = 'Pointing Ollama at the new folder…';
+        const applied = await applyModelsDir(newDir, { wasRunning });
+        job.status = 'done';
+        job.phase = 'done';
+        job.result = {
+          dir: newDir,
+          previousDir: oldDir,
+          movedFiles: moveResult.movedFiles,
+          movedBytes: moveResult.movedBytes,
+          moveKind: moveResult.kind,
+          persisted: applied.persisted,
+          ollamaWasRunning: wasRunning,
+          ollamaRestarted: applied.restarted,
+          visibleModels: applied.visibleModels,
+        };
+        job.message = wasRunning && !applied.restarted
+          ? 'Your models moved, but Ollama did not come back on its own. Start Ollama again and it will use the new folder.'
+          : 'All done — your models live in the new folder now.';
+      } catch (err) {
+        console.error('[ModelLocation] Move failed:', err);
+        movedAny = movedAny || (err && err.movedAny === true);
+        job.status = 'failed';
+        job.phase = 'failed';
+        job.error = err && err.message ? err.message : 'The move did not finish.';
+        job.message = 'The move did not finish. Your original models were not deleted.';
+        // Recovery: bring Ollama back up pointing at whichever
+        // folder actually holds the models now, so the app is never
+        // left staring at an empty picker without an explanation.
+        if (wasRunning) {
+          try { await startOllamaService(movedAny ? newDir : oldDir); } catch (e) {}
+        }
+      } finally {
+        job.finishedAt = new Date().toISOString();
+      }
+    })();
+
+    return res.json({ success: true, jobId: job.id });
+  } catch (err) {
+    console.error('[API /api/models/location/move Error]:', err);
+    return res.status(500).json({ success: false, error: 'Something went wrong starting the move. Nothing was changed.' });
+  }
+});
+
+app.get('/api/models/location/move/status', (req, res) => {
+  if (!modelMoveJob) return res.json({ success: true, status: 'idle', job: null });
+  return res.json({ success: true, status: modelMoveJob.status, job: modelMoveJob });
 });
 
 app.post('/api/client/heartbeat', (req, res) => {
@@ -2218,7 +2815,7 @@ app.post('/api/connectors/set-key', async (req, res) => {
   // Cloud Brain keys are per provider (Dec 16, 2026): the Settings UI
   // names the provider so the key lands in that provider's own slot.
   const payload = { key: key.trim() };
-  if (typeof provider === 'string' && ['gemini', 'openai', 'anthropic'].includes(provider)) {
+  if (typeof provider === 'string' && ['gemini', 'openai', 'anthropic', 'deepseek'].includes(provider)) {
     payload.provider = provider;
   }
   try {
@@ -2810,6 +3407,18 @@ async function generateEdgeTTSAudio(cleanText, voiceName) {
   }
 }
 
+// TTS defaults (Dec 27, 2026): these MUST match the Python agent's
+// own defaults (audio/local_tts.py reads tts_engine with default
+// "auto" and tts_allow_cloud_fallback with default True when the
+// keys are absent). The shipped example config used to claim the
+// opposite for the fallback; the code's real behavior is the truth
+// every default here follows.
+const TTS_DEFAULT_ENGINE = 'auto';
+// Local-first default (Dec 27, 2026 re-audit V2): cloud speech is
+// an opt-in fallback. When agent_config.json doesn't state the key,
+// the cloud voice is OFF — matching the Python engine's default.
+const TTS_DEFAULT_ALLOW_CLOUD_FALLBACK = false;
+
 app.post('/api/tts', async (req, res) => {
   const { text } = req.body;
   if (!text) {
@@ -2822,18 +3431,47 @@ app.post('/api/tts', async (req, res) => {
     return res.status(400).send('No speakable text remaining after sanitization');
   }
 
-  // Resolve voice name from configuration or request body
+  // This endpoint IS a Microsoft Edge cloud voice — there is no local
+  // Piper behind it, whatever name the picker used. The engine header
+  // states that on every response so no client has to guess.
+  res.set('X-Lumin-Tts-Engine', 'microsoft-edge-cloud');
+
+  // Resolve voice name + engine settings from a FRESH config read.
   let voiceName = 'en-US-JennyNeural';
+  let cfg = {};
   try {
-    const configPath = path.join(__dirname, 'agent_config.json');
-    if (fs.existsSync(configPath)) {
-      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (cfg.tts_voice) {
-        voiceName = cfg.tts_voice;
-      }
+    cfg = readAgentConfigFresh();
+    if (cfg.tts_voice) {
+      voiceName = cfg.tts_voice;
     }
   } catch (err) {
     console.error('Error reading agent_config.json:', err);
+  }
+
+  // Offline Mode gate (Dec 27, 2026 re-audit V1): this endpoint is a
+  // cloud call. Offline Mode means no network egress — refuse
+  // plainly instead of silently phoning Microsoft.
+  if (cfg.offline_mode === true) {
+    return res.status(400).send('Offline Mode is on, so the cloud web voice will not speak. Turn Offline Mode off, or use a local voice in the terminal app.');
+  }
+
+  // Engine gate (V1): when the user picked the LOCAL Piper engine,
+  // this Microsoft cloud endpoint must never silently speak in
+  // Piper's place — local speech or an honest error.
+  const engineNorm = String(cfg.tts_engine || 'auto').toLowerCase().trim();
+  if (['local_piper', 'piper', 'piper local'].includes(engineNorm)) {
+    return res.status(400).send('The local Piper voice is picked in settings, so the Microsoft cloud web voice will not speak here. The terminal app speaks with Piper on this computer; in the web app, pick a cloud voice or the Auto engine to use the web voice.');
+  }
+
+  // Honor the cloud-fallback setting that exists (Dec 27, 2026): the
+  // user turned cloud voice fallback OFF, so this cloud endpoint
+  // must not speak. Refusing makes the client fall back to the
+  // browser's built-in voice instead of silently using the cloud.
+  const allowCloudFallback = cfg.tts_allow_cloud_fallback !== undefined
+    ? cfg.tts_allow_cloud_fallback === true
+    : TTS_DEFAULT_ALLOW_CLOUD_FALLBACK;
+  if (!allowCloudFallback) {
+    return res.status(400).send('Cloud voice is off in settings (tts_allow_cloud_fallback is false), so the web voice will not speak. The browser voice is used instead.');
   }
 
   const reqVoice = req.body.voice;

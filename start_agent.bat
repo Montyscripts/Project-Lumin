@@ -141,7 +141,7 @@ if defined OLLAMA_EXE (
     >>"%LOG_FILE%" echo   [OK] Ollama ready
 )
 if not defined OLLAMA_EXE (
-    echo   [NOTICE] Ollama CLI not detected. Running in offline/fallback mode.
+    echo   [NOTICE] Ollama was not found - it is not installed, so local models cannot run. Install Ollama from https://ollama.com and re-run start_agent.bat.
 )
 
 :: ── 4. Launch Agent ───────────────────────────────────────────────
@@ -164,7 +164,7 @@ if %errorlevel% neq 0 (
     echo   ═══════════════════════════════════════════════════════════════
     echo   RECOVERY CHECKLIST:
     echo   1. Python Version: Ensure Python 3.11, 3.12, or 3.13 is used ^(3.14+ is unsupported^).
-    echo   2. Dependencies: Run '%VENV_PY% -m pip install -r requirements.txt'.
+    echo   2. Dependencies: Re-run install_windows.bat to reinstall them.
     echo   3. Ollama: Verify Ollama service is active ^('ollama serve'^) with model 'llama3.2:3b'.
     echo   4. NumPy / Edge-TTS: Ensure numpy^>=1.26.0,^<2.3.0 and edge-tts^>=7.2.0 are installed.
     echo   ═══════════════════════════════════════════════════════════════

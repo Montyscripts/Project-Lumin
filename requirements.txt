@@ -26,9 +26,17 @@ numpy>=1.26.0,<3.0.0
 
 # --- Multimodal & File Parsing ---
 pillow>=10.0.0
+# OpenCV: core/capabilities.py and core/upload_pipeline.py import cv2
+# (webcam frame capture, video keyframes/metadata fallback). It was
+# imported but never declared, so stock installs silently lost those
+# paths.
+opencv-python>=4.8.0
 pypdf>=4.0.0
 python-docx>=1.1.0
 openpyxl>=3.1.0
+# xlrd reads legacy .xls spreadsheets in core/upload_pipeline.py. It was
+# used but never listed here, so stock installs always failed .xls files.
+xlrd>=2.0.1
 python-pptx>=0.6.23
 pytesseract>=0.3.10
 pdf2image>=1.17.0

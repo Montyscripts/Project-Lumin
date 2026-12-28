@@ -50,14 +50,16 @@ class TestLocalTTSEngine(unittest.TestCase):
         self.assertEqual(candidates, ["edge_tts"])
 
     def test_auto_fallback_candidate_resolution(self):
-        """In auto mode, if cloud allowed and online, candidates are edge_tts -> local_piper."""
+        """In auto mode, local is tried FIRST; the cloud voice is
+        only the opted-in fallback after it (Dec 27, 2026 re-audit
+        V2 — the order used to be cloud-first)."""
         self.engine.engine_type = "auto"
         self.engine.allow_cloud = True
 
         with patch.object(self.engine, 'check_internet_connection', return_value=True):
             candidates = self.engine.get_candidate_engines()
             # Dec 16, 2026: os_native is NOT in the chain anymore.
-            self.assertEqual(candidates, ["edge_tts", "local_piper"])
+            self.assertEqual(candidates, ["local_piper", "edge_tts"])
 
         with patch.object(self.engine, 'check_internet_connection', return_value=False):
             candidates = self.engine.get_candidate_engines()

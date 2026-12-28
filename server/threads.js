@@ -109,6 +109,42 @@ export function deleteThreadSection(data, threadId, start, end) {
   return e - s + 1;
 }
 
+// Per-message model attribution (Dec 27, 2026): after a turn the UI
+// knows which model/provider actually answered (it saw it live in the
+// agent's status stream) and stamps it onto the last assistant message
+// the agent saved, so "which brain said that?" stays answerable after
+// a refresh. Returns false when there is nothing to stamp.
+export function setLastAssistantMessageModel(data, threadId, model) {
+  const thread = data.threads[threadId];
+  if (!thread) return false;
+  const clean = typeof model === 'string' ? model.trim().slice(0, 120) : '';
+  if (!clean) return false;
+  const messages = thread.messages || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i] && messages[i].speaker === 'ai') {
+      messages[i].model = clean;
+      thread.updated_at = Date.now() / 1000;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Clear chat (Dec 27, 2026): empties a thread's messages AND its
+// compressed summary — clearing the visible messages but keeping the
+// summary would let the "cleared" conversation leak back into the
+// agent's context. Returns the number of messages removed, or -1
+// when the thread does not exist.
+export function clearThreadMessages(data, threadId) {
+  const thread = data.threads[threadId];
+  if (!thread) return -1;
+  const removed = (thread.messages || []).length;
+  thread.messages = [];
+  thread.summary = '';
+  thread.updated_at = Date.now() / 1000;
+  return removed;
+}
+
 export function pinThreadMessage(data, threadId, messageId, pinned) {
   const thread = data.threads[threadId];
   if (!thread) return null;

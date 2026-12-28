@@ -40,6 +40,24 @@ export type VoiceCallState = 'off' | 'listening' | 'thinking' | 'speaking';
 export const CALL_SILENCE_MS = 1100;
 
 /**
+ * Dead-turn watchdog bound (Dec 27, 2026): if a call turn sits in
+ * 'thinking' longer than this with no reply speech and no completed
+ * reply, the turn is declared dead — the machine resets to
+ * 'listening' and the controller surfaces a plain notice. Without a
+ * sane bound a single dead turn wedged voice input for the rest of
+ * the call, silently.
+ */
+export const CALL_TURN_TIMEOUT_MS = 60000;
+
+/**
+ * Longest single recorded segment on the server-STT path (Dec 27,
+ * 2026): the VAD ends a segment when speech stops, but continuous
+ * noise could keep "speech" going forever and the segment would
+ * never be sent. Past this cap the segment is finished as-is.
+ */
+export const CALL_MAX_SEGMENT_MS = 30000;
+
+/**
  * Settle tail after TTS has fully stopped before the mic reopens:
  * long enough for the last of the agent's voice to die out of the
  * room, short enough that the call still feels responsive.

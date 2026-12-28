@@ -9,11 +9,15 @@ echo ====================================================================
 
 echo Stopping LUMIN AI Agent services and freeing port 3000...
 
-:: 1. Terminate any Python process running agent.py
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+:: 1. Terminate this project's Python agent processes only: the
+:: command line or the executable path must name this project folder
+:: (its venv), so an unrelated agent.py on the machine is untouched.
+powershell -NoProfile -Command "$proj = '%PROJ_DIR%'; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent.py*' -and (($_.CommandLine -like \"*$proj*\") -or ($_.ExecutablePath -like \"*$proj*\")) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
-:: 2. Terminate any Node.js process running server.js from this project directory
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*server.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+:: 2. Terminate this project's Node.js server only: server.js in the
+:: command line AND (it owns port 3000 OR the command line names
+:: this project folder). A different app's server.js is left alone.
+powershell -NoProfile -Command "$proj = '%PROJ_DIR%'; $portPids = @(Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*server.js*' -and (($portPids -contains $_.ProcessId) -or ($_.CommandLine -like \"*$proj*\")) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
 :: 3. Optionally stop Ollama if requested via environment variable
 if "%LUMIN_STOP_OLLAMA_ON_SHUTDOWN%"=="1" (

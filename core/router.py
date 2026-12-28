@@ -284,105 +284,6 @@ class IntentRouter:
             "prefer_resident": len(loaded_models) > 0
         }
 
-    def select_model_with_signals(
-        self,
-        signals: dict,
-        installed_models: list[str],
-        default_model: str = "llama3.2:3b"
-    ) -> str:
-        """
-        Consumes modality, complexity, and loaded residency signals to select the best Ollama model.
-        """
-        if not installed_models:
-            return default_model
-
-        modality = signals.get("modality", ModalityType.TEXT)
-        complexity = signals.get("complexity", TaskComplexity.STANDARD)
-        loaded_models = signals.get("loaded_models", [])
-
-        # Tier candidates by modality & complexity
-        if modality == ModalityType.IMAGE_VISION:
-            # Prefer MiniCPM-V first, then Gemma 4, then other vision fallbacks
-            gemma4_installed = [m for m in installed_models if "gemma4" in m.lower()]
-            candidates = [
-                "minicpm-v:8b", "minicpm-v",
-                "gemma4:e4b", "gemma4:12b", "gemma4"
-            ] + gemma4_installed + [
-                "qwen2.5vl:7b", "llava:7b", "qwen2.5vl", "llava"
-            ]
-        elif modality == ModalityType.CODE and complexity in (TaskComplexity.STANDARD, TaskComplexity.COMPLEX):
-            candidates = ["qwen2.5-coder:7b", "codegemma:7b", "qwen2.5-coder", "qwen2.5:7b", "mistral:7b"]
-        elif modality == ModalityType.DOCUMENT:
-            candidates = ["phi4-mini", "qwen2.5:7b", "llama3.2:3b", "mistral:7b"]
-        elif signals.get("deep"):
-            # Deep intellectual conversation: the 8B thinking partner
-            # ONLY. The fast 3B is too small to hold a real intellectual
-            # conversation, so it sits last here — and the resident
-            # shortcut in step 1 is skipped for deep turns, so a
-            # resident 3B can never steal a deep question from an
-            # installed 8B. Quality wins over a one-time model load.
-            candidates = list(DEEP_CHAT_MODELS)
-        elif signals.get("casual"):
-            # Greeting / casual check-in: the 8B chat model leads
-            # (Dec 16, 2026). The fast 3B proved too weak for casual
-            # chat — it echoed the system-prompt rules verbatim, said
-            # "I don't know" to a plain "hey", and recited its identity
-            # instead of answering "tell me something new". llama3.1:8b
-            # is a far better instruction follower; llama3.2:3b is the
-            # fallback when 8B is not installed. dolphin3 is deliberately
-            # excluded — it answers greetings with third-person meta
-            # essays instead of answering.
-            candidates = ["llama3.1:8b", "llama3.2:3b", "phi4-mini", "gemma3:4b"]
-        elif complexity == TaskComplexity.TRIVIAL:
-            # Quick chat: the 8B chat model leads (Dec 16, 2026) — same
-            # reason as the casual branch. A code model must never be
-            # picked for plain conversation. llama3.2:3b is the fallback
-            # when 8B is not installed; dolphin3 stays only as a late
-            # fallback for non-greeting trivial questions — greetings
-            # never reach it (see the casual branch).
-            candidates = ["llama3.1:8b", "llama3.2:3b", "dolphin3", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
-        else:
-            # Open-ended general chat / reasoning: the uncensored model
-            # leads, like the Telegram bot — straight answers, no
-            # refusals, grounded in web search when the question is
-            # factual (see _handle_grounded_research_query). The
-            # first-person and honesty rules still apply to dolphin3
-            # (appended last in the assembled prompt). Fast 3B and 8B
-            # chat models are the fallbacks when dolphin3 is not
-            # installed. Casual questions never reach this branch — the
-            # greeting classifier sends them to the fast casual branch.
-            candidates = ["dolphin3", "llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "phi4-mini", "mistral:7b"]
-
-        # 1. Prefer candidate already resident in VRAM — except on deep,
-        # casual, and trivial turns, where quality wins: the resident
-        # shortcut is skipped so a resident 3B can never steal a chat
-        # question from an installed 8B (the 8B loads once and then holds
-        # the thread). Same rule as deep turns, extended to chat.
-        if signals.get("prefer_resident", False) and loaded_models and not signals.get("deep") and not signals.get("casual") and complexity != TaskComplexity.TRIVIAL:
-            for cand in candidates:
-                for loaded in loaded_models:
-                    if cand in loaded and any(cand in inst for inst in installed_models):
-                        for inst in installed_models:
-                            if cand in inst:
-                                return inst
-
-        # 2. Match candidate against installed local models
-        for cand in candidates:
-            for inst in installed_models:
-                if cand in inst or inst.startswith(cand):
-                    return inst
-
-        # 3. If a resident model is already loaded and no candidate matched, prefer resident
-        if signals.get("prefer_resident", False) and loaded_models:
-            for loaded in loaded_models:
-                if loaded in installed_models:
-                    return loaded
-
-        # 4. Fallback to default baseline
-        if default_model in installed_models:
-            return default_model
-        return installed_models[0]
-
     def select_model_with_reason(
         self,
         signals: dict,
@@ -418,36 +319,72 @@ class IntentRouter:
             primary_intent = "document processing"
         elif signals.get("deep"):
             # Deep intellectual conversation: the 8B thinking partner
-            # only (see select_model_with_signals for why).
+            # ONLY (DEEP_CHAT_MODELS leads with llama3.1:8b). The fast
+            # 3B is too small to hold a real intellectual conversation,
+            # so it sits last — and the resident shortcut in step 1 is
+            # skipped for deep turns, so a resident 3B can never steal
+            # a deep question from an installed 8B. Quality wins over a
+            # one-time model load.
             candidates = list(DEEP_CHAT_MODELS)
             primary_intent = "deep conversation"
         elif signals.get("casual"):
             # Greeting / casual check-in: the 8B chat model leads
-            # (Dec 16, 2026) — the fast 3B proved too weak for casual
-            # chat (see select_model_with_signals for why). No dolphin3.
+            # (Dec 16, 2026). The fast 3B proved too weak for casual
+            # chat — it echoed the system-prompt rules verbatim, said
+            # "I don't know" to a plain "hey", and recited its identity
+            # instead of answering "tell me something new". llama3.1:8b
+            # is a far better instruction follower; llama3.2:3b is the
+            # fallback when 8B is not installed. dolphin3 is deliberately
+            # excluded — it answers greetings with third-person meta
+            # essays instead of answering.
             candidates = ["llama3.1:8b", "llama3.2:3b", "phi4-mini", "gemma3:4b"]
             primary_intent = "casual chat"
         elif complexity == TaskComplexity.TRIVIAL:
-            # Quick chat: the 8B chat model leads (see
-            # select_model_with_signals).
+            # Quick chat: the 8B chat model leads (Dec 16, 2026) — same
+            # reason as the casual branch. A code model must never be
+            # picked for plain conversation. llama3.2:3b is the fallback
+            # when 8B is not installed; dolphin3 stays only as a late
+            # fallback for non-greeting trivial questions — greetings
+            # never reach it (see the casual branch).
             candidates = ["llama3.1:8b", "llama3.2:3b", "dolphin3", "phi4-mini", "gemma3:4b", "qwen2.5:7b"]
             primary_intent = "fast response"
         else:
             # Open-ended general chat / reasoning: the uncensored model
-            # leads (see select_model_with_signals for why).
+            # leads, like the Telegram bot — straight answers, no
+            # refusals, grounded in web search when the question is
+            # factual (see _handle_grounded_research_query). The
+            # first-person and honesty rules still apply to dolphin3
+            # (appended last in the assembled prompt). Fast 3B and 8B
+            # chat models are the fallbacks when dolphin3 is not
+            # installed. Casual questions never reach this branch — the
+            # greeting classifier sends them to the fast casual branch.
             candidates = ["dolphin3", "llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "phi4-mini", "mistral:7b"]
             primary_intent = "general reasoning"
 
         preferred_cand = candidates[0] if candidates else default_model
 
         # 1. Prefer candidate already resident in VRAM — except on deep,
-        # casual, and trivial turns (see select_model_with_signals).
+        # casual, and trivial turns, where quality wins: the resident
+        # shortcut is skipped so a resident 3B can never steal a chat
+        # question from an installed 8B (the 8B loads once and then
+        # holds the thread).
         if signals.get("prefer_resident", False) and loaded_models and not signals.get("deep") and not signals.get("casual") and complexity != TaskComplexity.TRIVIAL:
+            # The installed match for the PREFERRED candidate: when
+            # the resident pick is a lesser candidate, the reason must
+            # say so in a disclosable shape (Dec 27, 2026 deep audit)
+            # — "resident in VRAM" alone read as normal routing and
+            # the agent's note gate let the swap pass silently.
+            preferred_inst = next(
+                (inst for inst in installed_models
+                 if preferred_cand in inst or inst.startswith(preferred_cand)),
+                None)
             for cand in candidates:
                 for loaded in loaded_models:
                     if cand in loaded and any(cand in inst for inst in installed_models):
                         for inst in installed_models:
                             if cand in inst:
+                                if preferred_inst is not None and inst != preferred_inst:
+                                    return inst, f"preferred {preferred_cand} not resident → fallback {inst} (resident in VRAM)"
                                 return inst, f"{primary_intent} → {inst} (resident in VRAM)"
 
         # 2. Match candidate against installed local models
@@ -460,15 +397,23 @@ class IntentRouter:
                         return inst, f"preferred {preferred_cand} missing → fallback {inst}"
 
         # 3. If a resident model is already loaded and no candidate matched, prefer resident
+        # 4. Fallback to default baseline / first installed model.
+        # Steps 3-4 (Dec 27, 2026 deep audit): these reasons used to
+        # read "fallback to resident model X" / "fallback to default
+        # baseline X" — shapes the agent's disclosure gate
+        # (_note_router_fallback) rejects, so the swap happened
+        # SILENTLY. Every fallback past the candidate match now
+        # carries the same disclosable shape as step 2 ("preferred
+        # <name> missing → fallback …"), naming the preferred model
+        # that was NOT used, so the note always fires.
         if signals.get("prefer_resident", False) and loaded_models:
             for loaded in loaded_models:
                 if loaded in installed_models:
-                    return loaded, f"fallback to resident model {loaded}"
+                    return loaded, f"preferred {preferred_cand} missing → fallback to resident model {loaded}"
 
-        # 4. Fallback to default baseline
         if default_model in installed_models:
-            return default_model, f"fallback to default baseline {default_model}"
-        return installed_models[0], f"fallback to installed model {installed_models[0]}"
+            return default_model, f"preferred {preferred_cand} missing → fallback to default baseline {default_model}"
+        return installed_models[0], f"preferred {preferred_cand} missing → fallback to installed model {installed_models[0]}"
 
     def clean_input(self, user_input: str) -> str:
         """Strip input artifacts like 'You:', '[User]:' etc and trailing punctuation."""
@@ -933,13 +878,24 @@ class IntentRouter:
                         return True
 
         # Document / File analysis & summarize intents
+        # C2 (Dec 27, 2026 re-audit): style phrases ("like a baby",
+        # "eli5") are NOT document intent by themselves — "explain
+        # the water cycle like I'm five" is a general question. They
+        # only count alongside an actual document noun. The directly
+        # anchored phrases ("summarize this", "read this pdf") stand
+        # on their own.
         simple_doc_phrases = (
-            "like a baby", "like i'm a baby", "like i am a baby", "like i'm 5", "like i'm five",
-            "like a 5 year old", "eli5", "important parts simply", "read the whole thing",
+            "important parts simply", "read the whole thing",
             "tell me the important parts", "summarize this", "summarize pdf", "read this pdf",
             "explain this pdf", "what does this pdf say", "explain this document"
         )
-        if any(sp in low for sp in simple_doc_phrases) and any(w in low for w in ("summarize", "read", "explain", "tell", "pdf", "doc", "document", "file", "thing", "baby", "5", "parts")):
+        if any(sp in low for sp in simple_doc_phrases):
+            return True
+        eli5_style_phrases = (
+            "like a baby", "like i'm a baby", "like i am a baby", "like i'm 5", "like i'm five",
+            "like a 5 year old", "eli5",
+        )
+        if any(sp in low for sp in eli5_style_phrases) and any(w in low for w in ("pdf", "doc", "document", "file", "spreadsheet", "sheet", "paper", "article", "report")):
             return True
 
         if any(kw in low for kw in (
@@ -952,7 +908,13 @@ class IntentRouter:
             "the spreadsheet", "the excel", "in the spreadsheet", "in the sheet", "from the spreadsheet"
         )):
             return True
-        if ("summarize" in low or "analyze" in low or "read" in low or "explain" in low or "list" in low) and any(w in low for w in ("document", "documents", "file", "files", "pdf", "docx", "xlsx", "xls", "spreadsheet", "sheet", "uploaded", "attachment", "attached file", "this", "it", "whole thing")):
+        # C2 (Dec 27, 2026 re-audit): bare pronouns ("this", "it") no
+        # longer count as the file half of this combination — "explain
+        # it like I'm five" is a general question, not a file task.
+        # Explicit anchored phrases ("summarize this", "read this",
+        # "read the whole thing") are covered by the phrase lists
+        # above; a verb plus an actual file noun is what remains here.
+        if ("summarize" in low or "analyze" in low or "read" in low or "explain" in low or "list" in low) and any(w in low for w in ("document", "documents", "file", "files", "pdf", "docx", "xlsx", "xls", "spreadsheet", "sheet", "uploaded", "attachment", "attached file")):
             return True
         if re.search(r"\b(?:remind\s+me|set\s+(?:a\s+)?reminder|schedule)\b", low):
             return True
@@ -1149,7 +1111,7 @@ class IntentRouter:
                 _provider_aliases = {
                     "gemini": "gemini", "chatgpt": "openai",
                     "openai": "openai", "claude": "anthropic",
-                    "anthropic": "anthropic",
+                    "anthropic": "anthropic", "deepseek": "deepseek",
                 }
                 _cloud_provider = None
                 if _tl.startswith("cloud_brain:"):
@@ -1159,9 +1121,9 @@ class IntentRouter:
                 elif _tl in _provider_aliases:
                     _cloud_provider = _provider_aliases[_tl]
                 if _cloud_provider is not None:
-                    if _cloud_provider and _cloud_provider not in ("gemini", "openai", "anthropic"):
+                    if _cloud_provider and _cloud_provider not in ("gemini", "openai", "anthropic", "deepseek"):
                         return (f"'{target_model}' isn't a cloud provider I know — "
-                                "pick Gemini, ChatGPT or Claude, or a local model name.")
+                                "pick Gemini, ChatGPT, Claude or DeepSeek, or a local model name.")
                     self.agent.force_model = (
                         f"cloud_brain:{_cloud_provider}" if _cloud_provider else "cloud_brain"
                     )
@@ -1173,7 +1135,8 @@ class IntentRouter:
                     else:
                         _prov, _mdl = (_cloud_provider or "gemini"), ""
                     _disp = {"gemini": "Gemini", "openai": "ChatGPT",
-                             "anthropic": "Claude"}.get(_prov, "Gemini")
+                             "anthropic": "Claude",
+                             "deepseek": "DeepSeek"}.get(_prov, "Gemini")
                     return (f"Model locked to Cloud Brain ({_disp} {_mdl}). "
                             f"Conversational questions go to {_disp} when online; "
                             "tasks that need local tools stay local, and if the "

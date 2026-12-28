@@ -209,7 +209,13 @@ class TestHardwareClassRouting(unittest.TestCase):
             img_pdf_path = f.name
 
         no_text_out = agent._analyze_pdf(img_pdf_path, max_pages=5)
-        self.assertIn("No extractable text found", no_text_out)
+        # F7 contract (Dec 27, 2026 re-audit): the pipeline's honest
+        # error stands alone — no invented "Total Pages: 1", no
+        # scanned/encrypted guess appended under it (the pipeline
+        # here explicitly says the file is NOT a scanned document).
+        self.assertIn("couldn't read this PDF", no_text_out)
+        self.assertNotIn("Total Pages", no_text_out)
+        self.assertNotIn("scanned, or encrypted", no_text_out)
 
 
 if __name__ == "__main__":

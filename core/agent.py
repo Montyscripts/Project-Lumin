@@ -42,7 +42,7 @@ except ImportError:
 from llm.client import OllamaClient
 from llm.providers import get_provider, OllamaProvider, BaseModelProvider
 from memory.manager import MemoryManager, query_references_code_or_files
-from tools.registry import ToolRegistry, ToolResult
+from tools.registry import ToolRegistry, ToolResult, is_vision_unavailable, normalize_image_for_vision, vision_unavailable_text, PRACTICE_MODE_MESSAGE, pick_vision_model
 from core.results import AgentResult, _tool_result_to_display
 from audio.tts_cache import TTSCacheManager
 from utils.helpers import print_line, print_empty, format_terminal_box_header, format_terminal_box_footer, flush_stdout
@@ -57,6 +57,7 @@ from core.speech_stream import (
     clean_for_speech,
     emit_speech_done,
     emit_speech_sentence,
+    rescue_speech_notes,
     split_sentences,
 )
 from core.profile import (
@@ -253,6 +254,24 @@ class LuminAgent:
     Integrates direct command interceptors, local-first Ollama routing,
     robust fallback voice inputs (STT), and audio capabilities.
     """
+
+    @property
+    def current_model(self) -> str:
+        """The model actually selected for the current turn.
+
+        Two synthesis paths (search-answer synthesis, analyze-and-
+        write point extraction) read `self.current_model` — an
+        attribute nothing ever set, so getattr always fell back to
+        llama3.2:3b and the 3B wrote those answers no matter what was
+        routed/locked (Dec 27, 2026 deep audit). It is now a live
+        alias of active_model, the attribute routing actually
+        maintains; assigning current_model updates active_model."""
+        return getattr(self, "active_model", None) or "llama3.2:3b"
+
+    @current_model.setter
+    def current_model(self, value) -> None:
+        self.active_model = value
+
     def __init__(self, memory_file=None):
         # memory_file is None in production (the repo's agent_memory.json).
         # Tests pass a tmp path so a test run never writes turns or
@@ -275,6 +294,10 @@ class LuminAgent:
         self.api_key = None
         self._cloud_brain_note = None
         self._routing_note = None
+        self._pending_speech_note = None
+        self._last_regen_model = None
+        self._last_weather_place = None
+        self._last_weather_place_at = None
         self.base_dir = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
         self.router_learning_path = os.path.join(self.base_dir, "router_learning.json")
@@ -309,6 +332,14 @@ class LuminAgent:
         self.resource_governor = ResourceGovernor(config=self.config)
         self.provider.resource_governor = self.resource_governor
         self.ollama_client.resource_governor = self.resource_governor
+        # The tool door must be governed in production too (Crew 2's
+        # describe_image unification reads tool_registry.resource_governor
+        # or the pipeline's) — wire it here, not only in tests.
+        self.tool_registry.resource_governor = self.resource_governor
+        # One offline truth for the whole tool layer (Dec 27, 2026
+        # re-audit C9): the registry's central gate asks the agent,
+        # whose per-turn config refresh keeps the answer current.
+        self.tool_registry.offline_checker = self._offline_mode_enabled
         self.capabilities = CapabilityRegistry(self.config, resource_governor=self.resource_governor)
 
         # Wire modular architecture components
@@ -317,7 +348,7 @@ class LuminAgent:
         self.writing_automation = WritingAutomationEngine(config=self.config, writing_generator=self.writing_generator, tool_registry=self.tool_registry)
         self.tool_registry.writing_automation = self.writing_automation
         from core.upload_pipeline import UploadPipeline
-        self.upload_pipeline = UploadPipeline(config=self.config, tool_registry=self.tool_registry)
+        self.upload_pipeline = UploadPipeline(config=self.config, tool_registry=self.tool_registry, resource_governor=self.resource_governor)
         self.tool_registry.upload_pipeline = self.upload_pipeline
         from core.web_automation import WebAutomationEngine
         self.web_automation = WebAutomationEngine(tool_registry=self.tool_registry, ollama_client=self.ollama_client)
@@ -334,7 +365,6 @@ class LuminAgent:
         self.input_mode = "type"  # Default to typing mode
         self.tts_enabled = self.config.get("tts_enabled", True)
         self.force_model = self.config.get("force_model", None)
-        self.router_suggestions = self.config.get("router_suggestions", True)
         self.enable_mcp = self.config.get("enable_mcp", False)
         self.user_system_prompt = self.config.get("user_system_prompt", "")
         self.assistant_name = sanitize_assistant_name(self.config.get("assistant_name"))
@@ -389,9 +419,20 @@ class LuminAgent:
             self._init_mcp_server()
 
     def cancel_task(self):
-        """Flags current agent task for cancellation."""
+        """Flags current agent task for cancellation AND stops speech.
+
+        Dec 27, 2026 deep audit: a hang-up mid-generation used to
+        stop nothing on the agent side — generation ran on and the
+        reply still played aloud after the user hung up. Cancelling
+        now (a) sets the flag the ReAct loop and the speech-stream
+        generator check between steps/chunks, and (b) terminates any
+        active speech playback immediately."""
         self.cancellation_requested = True
         logger.info("[LUMIN AGENT] Task cancellation requested.")
+        try:
+            self._terminate_active_speech_subprocesses()
+        except Exception:
+            pass
 
     def reset_cancellation(self):
         """Resets cancellation flag for new task execution."""
@@ -481,7 +522,10 @@ class LuminAgent:
         self._ollama_reachable = False
         for host in hosts:
             try:
-                r = requests.get(f"{host}/api/tags", timeout=0.5)
+                # 2s, not 0.5s (Dec 27, 2026 audit F1): the old window
+                # made slow low-end machines report "no models
+                # installed" while Ollama was up with models present.
+                r = requests.get(f"{host}/api/tags", timeout=2.0)
                 if r.status_code == 200:
                     self._ollama_reachable = True
                     models = [m["name"] for m in r.json().get("models", []) if m.get("name")]
@@ -490,6 +534,24 @@ class LuminAgent:
             except Exception as e:
                 logger.debug(f"Ollama tags endpoint connection warning for {host}: {e}")
         return []
+
+    def _no_local_models_message(self) -> str:
+        """User-facing text for an empty local model list.
+
+        The list is empty for two very different reasons (Dec 27, 2026
+        audit F1): Ollama answered but has zero models installed, or
+        Ollama could not be reached at all (down, still starting, or
+        slower than the list window on a busy low-end machine). The old
+        text always claimed the first, sending users to `ollama pull`
+        when the real fix was starting Ollama. _fetch_local_models
+        records which case in self._ollama_reachable on every call.
+        """
+        if getattr(self, "_ollama_reachable", False):
+            return "Ollama is running, but no models are installed yet. Run: ollama pull llama3.2:3b"
+        return (
+            "Can't reach Ollama — it doesn't look like it's running. "
+            "Start Ollama, give it a few seconds, then try again."
+        )
 
     def auto_pull_model(self, model_name: str = "llama3.2:3b", is_starter: bool = False) -> bool:
         """Attempts to pull an Ollama model locally with live progress logging."""
@@ -502,6 +564,13 @@ class LuminAgent:
                 f"auto_pull_model called with a Cloud Brain lock ({model_name!r}); "
                 "cloud providers are never pulled from Ollama. Ignoring."
             )
+            return False
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026 deep audit): every pull path
+            # funnels through here, so the gate lives here — no model
+            # download starts while the mode is on.
+            print(f"Offline Mode is on — not downloading {model_name}. Turn Offline Mode off to pull models.")
+            flush_stdout()
             return False
         ollama_bin = shutil.which("ollama") or "ollama"
 
@@ -550,7 +619,7 @@ class LuminAgent:
                 return True
             else:
                 if is_starter:
-                    print("Could not auto-pull llama3.2:3b. Offline mode active. Fix: ensure Ollama is running and internet is available, then restart.")
+                    print(self._starter_pull_failure_message(cause="pull_failed"))
                     flush_stdout()
                 else:
                     print(f"Couldn't download {model_name} — check the name and your connection, then try again.")
@@ -559,9 +628,36 @@ class LuminAgent:
         except Exception as e:
             logger.debug(f"Error pulling model {model_name}: {e}")
             if is_starter:
-                print("Could not auto-pull llama3.2:3b. Offline mode active. Fix: ensure Ollama is running and internet is available, then restart.")
+                print(self._starter_pull_failure_message(cause="unreachable"))
                 flush_stdout()
             return False
+
+    def _starter_pull_failure_message(self, cause: str = "unreachable") -> str:
+        """The honest first-run starter-pull failure line (Dec 27,
+        2026 deep audit, routed from the installer/first-run lane):
+        every failure site used to print "Offline mode active" —
+        blaming Offline Mode when the real cause was Ollama not
+        running / not installed, or the download itself failing.
+        Offline Mode is named ONLY when it is actually on (and with
+        it on, auto_pull_model's offline gate refuses the pull
+        before any of these sites is reached anyway)."""
+        if self._offline_mode_enabled():
+            return (
+                "Could not auto-pull llama3.2:3b: Offline Mode is on, "
+                "so model downloads are off. Turn Offline Mode off "
+                "and restart, and I'll grab the starter model."
+            )
+        if cause == "pull_failed":
+            return (
+                "Could not auto-pull llama3.2:3b — the download "
+                "didn't finish. Check that Ollama is still running "
+                "and you're online, then restart and I'll try again."
+            )
+        return (
+            "Could not auto-pull llama3.2:3b — Ollama isn't running "
+            "or wasn't found. Start Ollama and restart, and I'll "
+            "grab the starter model automatically."
+        )
 
     def _ensure_starter_model(self) -> bool:
         """Auto-pulls starter model llama3.2-3b if Ollama is reachable but 0 models are installed."""
@@ -573,18 +669,18 @@ class LuminAgent:
         self.has_attempted_starter_pull = True
 
         if not REQUESTS_OK or not getattr(self, "_ollama_reachable", True):
-            print("Could not auto-pull llama3.2:3b. Offline mode active. Fix: ensure Ollama is running and internet is available, then restart.")
+            print(self._starter_pull_failure_message(cause="unreachable"))
             flush_stdout()
             return False
 
         try:
-            r = requests.get("http://localhost:11434/api/tags", timeout=0.5)
+            r = requests.get("http://localhost:11434/api/tags", timeout=2.0)
             if r.status_code == 200:
                 return self.auto_pull_model("llama3.2:3b", is_starter=True)
         except Exception:
             pass
 
-        print("Could not auto-pull llama3.2:3b. Offline mode active. Fix: ensure Ollama is running and internet is available, then restart.")
+        print(self._starter_pull_failure_message(cause="unreachable"))
         flush_stdout()
         return False
 
@@ -605,14 +701,97 @@ class LuminAgent:
                     cfg = json.load(f)
                     self.config = cfg
                     self.tts_enabled = cfg.get("tts_enabled", True)
-                    self.router_suggestions = cfg.get("router_suggestions", True)
                     self.force_model = cfg.get("force_model", None)
                     self.enable_mcp = cfg.get("enable_mcp", False)
                     self.user_system_prompt = cfg.get("user_system_prompt", "")
                     self.assistant_name = sanitize_assistant_name(cfg.get("assistant_name"))
                     self.cloud_brain_config = self._read_cloud_brain_config(cfg)
+                    self.offline_mode = bool(cfg.get("offline_mode", False))
             except Exception as e:
                 logger.error(f"Error loading agent config: {e}")
+
+    _OFFLINE_MODE_NOTE = (
+        "*(Offline Mode is on, so I answered locally — the cloud brain "
+        "wasn't called.)*"
+    )
+
+    def _offline_mode_enabled(self) -> bool:
+        """True when agent_config.json sets "offline_mode": true.
+
+        The Settings toggle (Dec 27, 2026) used to only switch the TTS
+        engine while claiming to disable all external requests. The
+        agent now honors the key for real: cloud brain turns are
+        skipped, grounded research answers with the offline honesty
+        line instead of searching, and weather reports offline. The
+        value is refreshed from disk at the top of every turn (see
+        _refresh_offline_mode_from_config), so toggling it in the UI
+        takes effect on the next message — no restart. Reads both the
+        refreshed attribute and the loaded config dict; the per-turn
+        refresh keeps the two in sync with the file."""
+        if getattr(self, "offline_mode", False):
+            return True
+        cfg = getattr(self, "config", None) or {}
+        return bool(cfg.get("offline_mode", False))
+
+    # -- Practice (dry-run) mode (Dec 27, 2026 deep audit C11) --
+    # The "dryrun" config key was written by the chat command for
+    # years and read by NOTHING: practice mode was decorative and
+    # deletions really happened. The key name is the contract — the
+    # tool registry (tools/registry.py) gates on the same key with
+    # the same message shape. Every destructive path the AGENT itself
+    # dispatches (ReAct tool calls, direct-command file writes, mass
+    # delete, run-file) checks here first and touches nothing.
+    _PRACTICE_DESTRUCTIVE_TOOLS = (
+        "write_file", "delete_file", "move_file", "rename_file",
+        "write_csv", "write_report", "write_docx", "run_powershell",
+        "execute_query", "run_file", "launch_application",
+        "close_application", "write_text_to_active_window",
+    )
+
+    # Tools whose execution inherently leaves the machine — the ReAct
+    # offline gate's blocklist (Dec 27, 2026 deep audit): with
+    # Offline Mode on, ReAct must not call web/search connectors, MCP
+    # servers, or any network tool; local tools stay available.
+    _REACT_NETWORK_TOOLS = (
+        "web_search", "open_url", "browser_navigate", "fetch_reddit",
+        "search_youtube", "mcp_call_tool", "describe_image",
+    )
+
+    def _practice_mode_enabled(self) -> bool:
+        """True when the "dryrun" config key is on — read live from
+        the shared config (the same source the chat command writes),
+        so toggling it takes effect without a restart."""
+        try:
+            cfg = self.tool_registry._get_config()
+            if isinstance(cfg, dict) and cfg.get("dryrun"):
+                return True
+        except Exception:
+            pass
+        cfg = getattr(self, "config", None) or {}
+        return bool(cfg.get("dryrun", False))
+
+    @staticmethod
+    def _practice_mode_refusal(action: str = "that") -> str:
+        """The one practice-mode refusal: the registry's shared
+        PRACTICE_MODE_MESSAGE verbatim (both doors speak identically),
+        plus how to get the action done for real."""
+        return (
+            f"{PRACTICE_MODE_MESSAGE} Turn practice mode off and ask "
+            f"again if you want me to {action} for real."
+        )
+
+    def _refresh_offline_mode_from_config(self):
+        """Re-reads offline_mode from agent_config.json so the UI
+        toggle applies on the next turn without restarting the agent."""
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                self.offline_mode = bool(cfg.get("offline_mode", False))
+                if isinstance(getattr(self, "config", None), dict):
+                    self.config["offline_mode"] = self.offline_mode
+            except Exception as e:
+                logger.error(f"Error refreshing offline_mode from config: {e}")
 
     def _refresh_force_model_from_config(self):
         """Re-reads force_model from agent_config.json so UI/server locks stay in sync with the agent process."""
@@ -632,7 +811,6 @@ class LuminAgent:
                 with open(self.config_path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
             cfg["tts_enabled"] = self.tts_enabled
-            cfg["router_suggestions"] = self.router_suggestions
             cfg["force_model"] = self.force_model
             cfg["enable_mcp"] = self.enable_mcp
             cfg["user_system_prompt"] = self.user_system_prompt
@@ -720,6 +898,18 @@ class LuminAgent:
         r"\b(in|from|of|on) the (spreadsheet|sheet|file|document|archive|dataset)\b",
         # media follow-up tied to an uploaded file: "transcribe it"
         r"\btranscrib(?:e|ing|ed)\s+(this|that|these|those|it|the)\b",
+    )
+
+    # Code-shape indicators for _classify_query_task (Dec 27, 2026
+    # deep audit): word boundaries and code syntax shapes only — a
+    # bare "from " / "let " substring is ordinary English, not code.
+    _CODING_INDICATOR_RE = re.compile(
+        r"(?:\bdef\s+\w+\s*\(|\bclass\s+\w+|\bimport\s+[\w.]+"
+        r"|\bfrom\s+[\w.]+\s+import\b|\bfunction\b"
+        r"|\b(?:const|let|var)\s+\w+\s*=|\basync\s+(?:def|function|\w+\s*\()"
+        r"|\brefactor\w*|\bbug\b|\btraceback\b|\bpytest\b|\bunittest\b"
+        r"|\bunit[\s-]?tests?\b|\bjavascript\b|\btypescript\b|\bgolang\b"
+        r"|\bc\+\+\b|\balgorithm\b|\bregex\b|\blambda\b)"
     )
 
     def _query_references_uploaded_file(self, query: str) -> bool:
@@ -810,7 +1000,7 @@ class LuminAgent:
         format_terminal_box_footer()
         
         if not self.local_models:
-            print("\n  ⚠️  No Ollama models installed. Run: ollama pull llama3.2:3b\n")
+            print(f"\n  ⚠️  {self._no_local_models_message()}\n")
         
         # Print Capability Summary Report
         if hasattr(self, "capabilities") and self.capabilities:
@@ -1029,12 +1219,14 @@ class LuminAgent:
         # Check if session uploads are available (e.g. spreadsheet, PDF, docx in upload pipeline)
         has_session_uploads = bool(hasattr(self, "upload_pipeline") and self.upload_pipeline and (self.upload_pipeline.metadata_store or getattr(self, "last_analyzed_file", None)))
 
-        # Code files and coding indicators check
-        coding_indicators = (
-            "def ", "class ", "import ", "from ", "function", "const ", "let ", "var ",
-            "async ", "refactor", "bug", "traceback", "```", "pytest", "unit-test", "unittest",
-            "javascript", "typescript", "golang", "rust", "c++", "algorithm", "regex", "lambda "
-        )
+        # Code files and coding indicators check. Word-boundary /
+        # code-SHAPE matching (Dec 27, 2026 deep audit): the old list
+        # matched bare substrings, and "from " is in half the English
+        # language — "how far is it from Tulsa to Dallas" and "a
+        # letter from Denver" classified as CODING. An indicator now
+        # has to look like code: "def name(", "from x import y",
+        # "const x =", a code keyword standing as its own word.
+        has_coding_indicator = bool(self._CODING_INDICATOR_RE.search(low)) or "```" in low
         has_code_ext = any(ext in low for ext in (".py", ".js", ".ts", ".tsx", ".html", ".css", ".java", ".cpp", ".c", ".go", ".rs", ".sh", ".bat"))
         # Creative writing beats the loose coding indicators below
         # (Dec 17, 2026): the indicator check matches bare substrings —
@@ -1061,7 +1253,7 @@ class LuminAgent:
                 r"\b(?:function|script|code|program|class|method|algorithm)\b", _head
             ):
                 return "writing"
-        if is_explicit_code_req or has_code_ext or any(k in low for k in coding_indicators) or (not has_session_uploads and any(w in low for w in ("debug", "refactor", "compile", "javascript", "python", "typescript"))):
+        if is_explicit_code_req or has_code_ext or has_coding_indicator or (not has_session_uploads and any(w in low for w in ("debug", "refactor", "compile", "javascript", "python", "typescript"))):
             return "coding"
 
                 # Image or video analysis (minicpm-v:8b prioritized)
@@ -1124,17 +1316,21 @@ class LuminAgent:
             ".txt", ".json", ".md"
         ))
 
-        spreadsheet_doc_terms = (
-            "spreadsheet", "excel", "sheet", "sheets", "table", "data",
-            "rows", "columns", "column", "row",
-            "employee", "employees", "salary", "salaries",
-            "department", "departments", "record", "records",
-            "entry", "entries", "values",
-            "presentation", "presentations", "powerpoint",
-            "slides", "slide", "deck", "topic", "topics"
-        )
-        
-        if any(kw in low for kw in doc_analysis_phrases) or (has_doc_ext and any(w in low for w in ("summarize", "analyze", "read", "explain", "compare", "what", "overview", "file", "document", "archive", "contents"))) or (has_session_uploads and (any(term in low for term in spreadsheet_doc_terms) or any(w in low for w in ("archive", "documents", "document", "files", "file", "text", "inside", "contents", "say", "says", "list", "show", "who", "which", "how many", "count", "average", "total", "highest", "lowest", "filter")))):
+
+        # Session uploads change NOTHING by themselves (Dec 27, 2026
+        # deep audit C2): the old third disjunct routed to
+        # document_analysis whenever ANY upload existed and the turn
+        # contained a generic word — "who", "which", "how many",
+        # "list", "show", "say", "data", "table" — so one stale
+        # upload hijacked every who/which/how-many question for the
+        # rest of the session. Document routing now requires the
+        # question to actually REFER to a document: an explicit
+        # document phrase, a document extension in the turn, or a
+        # file-anchored reference (_query_references_uploaded_file).
+        # A spreadsheet-content word ("salary", "rows") only counts
+        # alongside such a reference ("highest salary in the
+        # spreadsheet"), never on its own.
+        if any(kw in low for kw in doc_analysis_phrases) or (has_doc_ext and any(w in low for w in ("summarize", "analyze", "read", "explain", "compare", "what", "overview", "file", "document", "archive", "contents"))) or (has_session_uploads and self._query_references_uploaded_file(query)):
             return "document_analysis"  # note: conversation-summary already filtered earlier
 
         # Creative writing guard (Dec 16, 2026): a story / poem /
@@ -1183,7 +1379,10 @@ class LuminAgent:
         if any(w in low for w in ("plan", "itinerary", "schedule", "trip")):
             return "planning"
         if any(w in low for w in ("file", "folder", "delete", "list", "move", "copy", "rename")):
-            if has_session_uploads and any(w in low for w in ("list", "show", "who", "which", "how many", "employees", "salaries", "department", "rows", "columns", "table", "sheet", "data")):
+            # Same C2 rule as the main document branch above: uploads
+            # alone never make a turn document_analysis — the turn
+            # must refer to the document.
+            if has_session_uploads and self._query_references_uploaded_file(query):
                 return "document_analysis"
             return "file_ops"
         if any(w in low for w in ("browser", "navigate", "click", "youtube", "amazon")):
@@ -1204,33 +1403,177 @@ class LuminAgent:
             return "complex"
         return "moderate"
 
+    def _vision_permitted_by_governor(self) -> bool:
+        """The ONE governor decision every vision path honors
+        (Dec 27, 2026 audit R2). Chat routing checked
+        is_feature_permitted("vision") before picking a vision model,
+        but the file/image analyzer called _get_best_vision_model
+        directly and bypassed the governor — the same image got a
+        vision model or not depending on which door it came through.
+        The check now lives in _get_best_vision_model itself, so all
+        callers share this decision."""
+        if hasattr(self, "resource_governor") and self.resource_governor:
+            permitted, _reason = self.resource_governor.is_feature_permitted("vision")
+            return permitted
+        return True
+
     def _get_best_vision_model(self) -> str | None:
-        """Finds any available vision-capable local model in Ollama, prioritizing MiniCPM-V, then Gemma 4, then other vision models."""
+        """Finds any available vision-capable local model in Ollama, prioritizing MiniCPM-V, then Gemma 4, then other vision models.
+        Returns None when the Resource Governor forbids vision on this
+        machine — callers then degrade to the text image-description
+        path, exactly as governor-denied chat routing does."""
+        if not self._vision_permitted_by_governor():
+            return None
         models = self.local_models if hasattr(self, "local_models") and self.local_models else self._fetch_local_models()
         self.local_models = models
-        
-        # 1. Exact priority for MiniCPM-V and vision models (MiniCPM-V first, then Gemma 4, then others)
-        vision_priority = [
-            "minicpm-v:8b", "minicpm-v",
-            "gemma4:e4b", "gemma4:12b", "gemma4",
-            "qwen2.5vl:7b", "llava:7b", "bakllava", "llava", "qwen2.5vl",
-            "llama3.2-vision", "moondream", "mllama", "cogvlm"
-        ]
-        for v_mod in vision_priority:
-            if v_mod in models:
-                return v_mod
+        # ONE shared strict matcher (Dec 27, 2026 re-audit M10):
+        # tools.registry.pick_vision_model owns the candidate list
+        # for every vision door. This method used to keep its own
+        # copy whose step-3 keyword list still contained bare "vl" —
+        # a junk or text-only model with "vl" in its name could be
+        # handed a picture here while the tool door refused it.
+        # Size-awareness (M9): the governor predicate makes the
+        # picker skip a priority model that exceeds the machine's
+        # size cap and try the next installed vision model (e.g.
+        # moondream) before giving up.
+        governor = getattr(self, "resource_governor", None)
 
-        # 2. Check for any other installed gemma4:* tag
-        for m in models:
-            if "gemma4" in m.lower():
-                return m
+        def _within_governor_cap(model_name: str) -> bool:
+            if governor is None:
+                return True
+            try:
+                ok, _reason = governor.is_model_allowed(model_name)
+                return bool(ok)
+            except Exception:
+                return True
 
-        # 3. Check for any other vision model keywords
-        for m in models:
-            low_m = m.lower()
-            if any(kw in low_m for kw in ("minicpm", "llava", "qwen2.5vl", "bakllava", "vision", "vl", "moondream", "mllama")):
-                return m
+        return pick_vision_model(models, is_allowed=_within_governor_cap)
+
+    _VISION_PULL_SIZES = {"qwen2.5vl:7b": "about 6 GB", "moondream": "about 2 GB"}
+
+    def _vision_pull_model_choice(self) -> str:
+        """Which vision model to auto-grab when none is installed.
+        Governor-aware: low-resource machines get the small moondream;
+        everything else gets qwen2.5vl:7b, the strong small seer."""
+        try:
+            gov = getattr(self, "resource_governor", None)
+            if gov is not None and gov.classify_system_class() == "Laptop / Low-Resource Class":
+                return "moondream"
+        except Exception:
+            pass
+        return "qwen2.5vl:7b"
+
+    def _ensure_vision_capability(self) -> str | None:
+        """Make sure a vision-capable model is available, downloading
+        one automatically when none is installed (Dec 27, 2026 — the
+        owner's rule: the user must never have to know what a vision
+        model is; they attach a picture and it just works).
+
+        Returns the vision model name when one is usable, else None.
+        Never pulls when a vision model is already installed, never
+        pulls twice (one attempt per model per session), never pulls
+        when the governor forbids vision or Offline Mode is on — those
+        cases answer with the plain no-vision admission instead.
+        Acquiring vision is NOT a chat-model swap: the active/locked
+        chat model is untouched; only the image gets routed to the
+        vision model, with the standard heads-up when a text model is
+        locked (see _describe_image_for_turn)."""
+        existing = self._get_best_vision_model()
+        if existing:
+            return existing
+        if not self._vision_permitted_by_governor():
+            print(">>> [VISION AUTO-PULL]: The resource governor has vision turned off on this machine — not downloading a vision model.")
+            flush_stdout()
+            return None
+        if self._offline_mode_enabled():
+            print(">>> [VISION AUTO-PULL]: Offline Mode is on — not downloading a vision model.")
+            flush_stdout()
+            return None
+        attempted = getattr(self, "_vision_pull_attempted", None)
+        if attempted is None:
+            attempted = set()
+            self._vision_pull_attempted = attempted
+        model = self._vision_pull_model_choice()
+        if model in attempted:
+            return None
+        attempted.add(model)
+        size = self._VISION_PULL_SIZES.get(model, "a few GB")
+        print(f">>> [VISION AUTO-PULL]: First picture you've shown me — I'm grabbing the eyes for it: a one-time download of {model} ({size}). This can take a few minutes; hang tight…")
+        flush_stdout()
+        result_line = ""
+        try:
+            result_line = self._pull_model_background(model) or ""
+        except Exception as e:
+            logger.warning(f"Vision auto-pull of {model} raised: {e}")
+        try:
+            self.local_models = self._fetch_local_models()
+        except Exception:
+            pass
+        now = self._get_best_vision_model()
+        if now:
+            print(f">>> [VISION AUTO-PULL]: {now} is in — looking at your picture now.")
+            flush_stdout()
+            return now
+        if result_line:
+            print(f">>> [VISION AUTO-PULL]: {result_line}")
+            flush_stdout()
         return None
+
+    def _describe_image_for_turn(self, image_path: str, query: str = "") -> str:
+        """Describe an image for the current turn, self-healing first:
+        auto-pull a vision model when none is installed, then describe.
+        When no vision model can be had (pull failed, offline, governor
+        denial), the result is the plain no-vision admission — never an
+        invented description. When a text model is LOCKED and a vision
+        model answers the image instead, the standard heads-up is
+        attached so the user always knows who actually looked."""
+        vision_model = self._ensure_vision_capability()
+        raw = self.tool_registry.execute_tool("describe_image", image_path, query=query)
+        text = _tool_result_to_display(raw).strip() if raw is not None else ""
+        if not text:
+            return vision_unavailable_text(os.path.basename(image_path))
+        if vision_model and not is_vision_unavailable(text):
+            locked = getattr(self, "force_model", None)
+            if locked and not _is_cloud_lock_value(locked) and locked != vision_model:
+                text += f"\n\n*(Heads-up: {locked} can't see pictures, so {vision_model} looked at this one.)*"
+        return text
+
+    def _heal_image_attachment(self, image_path: str, records) -> None:
+        """Attachment-time counterpart of _describe_image_for_turn.
+        Upload parsing runs BEFORE the user's question, so when no
+        vision model was installed at parse time the stored content is
+        the no-vision admission. Once this turn's image is known, make
+        sure vision capability exists (auto-pull) and, if it now does,
+        replace the stored admission with the real description so every
+        downstream path (grounded answers, attachment context, memory
+        handoff) works from what the picture actually shows."""
+        meta = next((r for r in records if getattr(r, "file_path", None) == image_path), None)
+        current = (getattr(meta, "parsed_content", "") or "") if meta is not None else ""
+        if current and not is_vision_unavailable(current):
+            return  # a vision model already described it during upload parsing
+        vision_model = self._ensure_vision_capability()
+        if not vision_model or not hasattr(self, "tool_registry"):
+            return
+        try:
+            raw = self.tool_registry.execute_tool("describe_image", image_path, query="")
+        except Exception as e:
+            logger.warning(f"Image re-description after vision auto-pull failed: {e}")
+            return
+        fresh = _tool_result_to_display(raw).strip() if raw is not None else ""
+        if not fresh or is_vision_unavailable(fresh):
+            return
+        if meta is not None:
+            meta.parsed_content = fresh
+            meta.parsed_summary = f"Image Asset: {os.path.basename(image_path)} (Visual Content Analyzed)"
+        self.last_analyzed_image = image_path
+        self.last_analyzed_image_description = fresh
+        if hasattr(self, "upload_pipeline") and self.upload_pipeline:
+            try:
+                self.upload_pipeline.index_document_chunks(
+                    getattr(meta, "original_name", None) or os.path.basename(image_path),
+                    image_path, fresh)
+            except Exception:
+                pass
 
     def _get_best_document_model(self) -> str | None:
         """Finds preferred document / text analysis model in Ollama (e.g. phi4-mini, qwen2.5:7b, llama3.2)."""
@@ -1468,7 +1811,15 @@ class LuminAgent:
         return res
 
     _IDENTITY_QUESTION_RE = re.compile(
-        r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself)\b")
+        r"\b(who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what's\s+your\s+name|tell\s+me\s+about\s+yourself|introduce\s+yourself"
+        # Maker / nature questions (Dec 27, 2026 deep audit): "who
+        # made you?" and "are you human?" are identity questions too —
+        # the detector missed them, so the identity-blurb guard could
+        # treat a legitimate identity answer as a blurb (and, worse,
+        # a blurb-shaped answer to them was never recognized as
+        # on-topic).
+        r"|who\s+(made|created|built|developed|designed|programmed)\s+you"
+        r"|are\s+you\s+(a\s+)?(human|real|an?\s+ai|a\s+robot|a\s+bot|a\s+machine|conscious|alive|sentient))\b")
 
     def _is_identity_question(self, query: str) -> bool:
         """True when the user actually asked who/what the agent is —
@@ -1534,6 +1885,7 @@ class LuminAgent:
                 text = self._clean_response_text(str(text or ""))
                 if text and not self._looks_like_identity_blurb(text):
                     logger.info(f"Identity-blurb guard recovered the turn with model '{model}'.")
+                    self._last_regen_model = model
                     return text
             logger.warning("Identity-blurb guard could not recover the turn; keeping the original response.")
         except Exception as e:
@@ -1548,6 +1900,8 @@ class LuminAgent:
     # signature; a real story never carries them.
     _META_SUMMARY_MARKERS = (
         "conversational update",
+        "conversation summary",
+        "summary update",
         "story summary",
         "conversational next steps",
         "open questions",
@@ -1560,11 +1914,27 @@ class LuminAgent:
         report about a story or the conversation — rather than the
         piece itself. Requires at least two distinct header markers
         so a story that merely mentions one phrase in passing never
-        qualifies."""
+        qualifies.
+
+        Tightened (Dec 27, 2026 deep audit): markers used to count
+        ANYWHERE in the text, so a good answer that discussed "the
+        current state of…" in one paragraph and "open questions" in
+        another was discarded as a summary dump. The failure shape is
+        a DOCUMENT — its markers are section headers. A marker now
+        counts only at the start of a line, optionally bolded or
+        #-headed, the way both real dumps present them."""
         if not text:
             return False
         low = str(text).lower()
-        return sum(1 for m in self._META_SUMMARY_MARKERS if m in low) >= 2
+        hits = 0
+        for marker in self._META_SUMMARY_MARKERS:
+            if re.search(
+                r"(?m)^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*"
+                + re.escape(marker) + r"\b",
+                low,
+            ):
+                hits += 1
+        return hits >= 2
 
     def _regenerate_after_meta_summary(self, query: str, task: str, persona: str = None) -> str | None:
         """One recovery attempt when a creative/persona turn was
@@ -1617,10 +1987,64 @@ class LuminAgent:
                 text = self._clean_response_text(str(text or ""))
                 if text:
                     logger.info(f"Meta-summary guard recovered the turn with model '{model}'.")
+                    self._last_regen_model = model
                     return text
             logger.warning("Meta-summary guard could not recover the turn; keeping the original response.")
         except Exception as e:
             logger.warning(f"Meta-summary regeneration failed: {e}")
+        return None
+
+    def _regenerate_after_meta_summary_general(self, query: str, active_model: str = None) -> str | None:
+        """One recovery attempt when a NON-writing turn (deep talk,
+        general chat) was answered with a meta-summary document — a
+        report ABOUT the conversation — instead of an answer
+        (Dec 27, 2026: a meaning-of-life question carried by the 3B
+        came back as a "CONVERSATION SUMMARY UPDATE" complete with
+        invented "open questions" about things never discussed).
+        Re-asks the ORIGINAL question on the active model (a user
+        lock still wins) with an explicit correction: answer the
+        question directly, no summary document. Returns the recovered
+        response text, or None when every attempt failed or came
+        back empty."""
+        try:
+            models = self.local_models or self._fetch_local_models()
+            candidates = []
+            if self.force_model and not _is_cloud_lock_value(self.force_model):
+                candidates.append(self.force_model)
+            if active_model and active_model not in candidates:
+                candidates.append(active_model)
+            for pref in ("llama3.1:8b", "dolphin3", "llama3.2:3b"):
+                if pref not in candidates:
+                    candidates.append(pref)
+            correction = (
+                "CORRECTION: your previous answer was a summary ABOUT the "
+                "conversation, not an answer to the question — that is a "
+                "failure. Now answer the user's question directly, in the "
+                "first person, with your own actual response. No summary, "
+                "no report, no section headers about the conversation, no "
+                "'open questions' list, and no mention of 'the user' or "
+                "'the AI'. Just answer the question."
+            )
+            tried = set()
+            for model in candidates:
+                if not model or model in tried:
+                    continue
+                if models and model not in models and not any(m.startswith(model) for m in models):
+                    continue
+                tried.add(model)
+                text = self.ollama_client.generate_content(
+                    prompt=f"User Input Query: {query}\nGenerate response:",
+                    system_instruction=correction,
+                    model=model,
+                )
+                text = self._clean_response_text(str(text or ""))
+                if text:
+                    logger.info(f"Meta-summary guard (general) recovered the turn with model '{model}'.")
+                    self._last_regen_model = model
+                    return text
+            logger.warning("Meta-summary guard (general) could not recover the turn; keeping the original response.")
+        except Exception as e:
+            logger.warning(f"Meta-summary regeneration (general) failed: {e}")
         return None
 
     # Storybook openings that hand a persona turn to an outside
@@ -1737,11 +2161,177 @@ class LuminAgent:
                 text = self._clean_response_text(str(text or ""))
                 if text:
                     logger.info(f"Persona guard recovered the turn with model '{model}'.")
+                    self._last_regen_model = model
                     return text
             logger.warning("Persona guard could not recover the turn; keeping the original response.")
         except Exception as e:
             logger.warning(f"Persona-displacement regeneration failed: {e}")
         return None
+
+    # R-N3 (Dec 27, 2026 re-audit): the summary guard FAILS CLOSED.
+    # When a dump is detected and the one regeneration yields nothing
+    # usable (empty, or itself dump-shaped), the answer is this short
+    # honest failure line — never the dump itself. A dump delivered
+    # "because the retry failed too" is still a dump.
+    _SUMMARY_GUARD_FAILURE_LINE = (
+        "I tried to answer that, but my reply came out as a summary of "
+        "our conversation instead of an actual answer, and the retry "
+        "didn't produce a usable answer either. Ask me again and I'll "
+        "take another run at it."
+    )
+
+    def _guard_summary_dump(self, text: str, query: str, active_model: str = None) -> str:
+        """The meta-summary guard for the NON-main lanes (Dec 27,
+        2026 deep audit): the guard used to cover only the main
+        generation lane, so a summary-dump produced by the grounded
+        research lane, the cloud-synthesis lane, or a direct
+        early-return lane sailed through. Any lane's model-written
+        answer passes through here: a dump-shaped answer is
+        regenerated once with the direct-answer correction. Turns
+        where the user actually asked for a summary/outline are
+        untouched.
+
+        Attribution happens HERE, at the choke point (Dec 27, 2026
+        re-audit C4): the first fix round left adoption to each
+        caller, and the early-return lanes (grounded research, cloud
+        turns) returned without adopting — the note never fired, the
+        pill named the discarded draft's model, and _last_regen_model
+        went stale into the NEXT turn. The guard now adopts its own
+        regeneration via _adopt_regenerated_answer before returning,
+        so the note + active_model always name the true writer on
+        every lane, and _last_regen_model is always consumed here."""
+        if not text:
+            return text
+        if any(w in (query or "").lower()
+               for w in ("summarize", "summary", "outline")):
+            return text
+        if not self._looks_like_meta_summary(text):
+            return text
+        print(">>> [SUMMARY GUARD]: Lane answer was a summary about the conversation, not an answer — regenerating once.")
+        flush_stdout()
+        recovered = self._regenerate_after_meta_summary_general(
+            query, active_model)
+        if recovered and not self._looks_like_meta_summary(recovered):
+            if active_model:
+                self._adopt_regenerated_answer(active_model)
+            else:
+                # No attribution context on this lane — still consume
+                # the regen marker so it can never leak into a later
+                # turn's adoption.
+                self._last_regen_model = None
+            return recovered
+        # Fail closed (R-N3): never hand back the dump.
+        self._last_regen_model = None
+        return self._SUMMARY_GUARD_FAILURE_LINE
+
+    def _note_router_fallback(self, reason: str, chosen: str) -> None:
+        """Disclose a router fallback in the answer (Dec 27, 2026
+        audit B2: NO SILENT MODEL SWAPS). When the signals router's
+        reason says the preferred model for the turn is missing and a
+        different model was picked instead, the user is told plainly
+        via the routing note — the same _append_cloud_note channel the
+        locked-model-missing case already uses. Reasons that are not
+        a missing-preferred fallback (resident picks, direct matches,
+        baseline defaults) stay silent: they are normal routing, not
+        a swap."""
+        if not reason or "fallback" not in reason:
+            return
+        m = re.search(r"preferred\s+(\S+)\s+missing", reason)
+        if m:
+            self._routing_note = (
+                f"Heads-up: {m.group(1)} isn't installed, so {chosen} answered instead."
+            )
+            return
+        # Resident fallback (Dec 27, 2026 deep audit): the preferred
+        # model IS installed but wasn't loaded, and an already-resident
+        # lesser model took the turn — a swap the old gate let pass
+        # silently because the reason never said "missing".
+        m = re.search(r"preferred\s+(\S+)\s+not resident", reason)
+        if m:
+            self._routing_note = (
+                f"Heads-up: {m.group(1)} wasn't loaded, so {chosen} — "
+                f"already in memory — answered instead."
+            )
+            return
+        # Error fallback (Dec 27, 2026 deep audit C7): the ReAct loop
+        # routes its mid-loop model error through this same channel —
+        # "model <name> error → fallback <other>" — instead of swapping
+        # with only a stdout line.
+        m = re.search(r"model\s+(\S+)\s+error", reason)
+        if m:
+            self._routing_note = (
+                f"Heads-up: {m.group(1)} hit an error, so {chosen} answered instead."
+            )
+            return
+        # Unavailable-preferred fallback (Dec 27, 2026 re-audit M-N1):
+        # the hybrid router's own baseline fallbacks (the task's
+        # candidate list matched nothing, so the default baseline or
+        # the first allowed model answered) — "preferred X
+        # unavailable" covers both not-installed and governor-filtered
+        # without claiming either.
+        m = re.search(r"preferred\s+(\S+)\s+unavailable", reason)
+        if m:
+            self._routing_note = (
+                f"Heads-up: {m.group(1)} wasn't available, so {chosen} answered instead."
+            )
+            return
+
+    def _adopt_regenerated_answer(self, active_model: str) -> str:
+        """Attribute a quality-guard regeneration honestly (Dec 27,
+        2026 deep audit C4). The guards (_regenerate_after_*) retry a
+        failed answer on a DIFFERENT model — dolphin3 for a story,
+        the 8B for a blurb — but the turn's attribution stayed with
+        the model that wrote the DISCARDED draft, so the per-message
+        pill named a model that did not write the answer shown, and
+        no note disclosed the swap. When the regenerating model (in
+        _last_regen_model, set by every guard) differs from the
+        turn's model, the routing note discloses it and the turn's
+        model becomes the one that actually wrote the final text.
+        Returns the model the turn should be attributed to."""
+        regen_model = getattr(self, "_last_regen_model", None)
+        self._last_regen_model = None
+        if regen_model and active_model and regen_model != active_model:
+            self._routing_note = (
+                f"Heads-up: the first answer from {active_model} didn't "
+                f"pass a quality check, so {regen_model} re-answered instead."
+            )
+            self.active_model = regen_model
+            # Pill signal (Dec 27, 2026 re-audit #2, C4 third act):
+            # the web per-message model pill learns who answered ONLY
+            # from the router's stdout print and agent_thinking
+            # statuses — guard regenerations emitted neither, so the
+            # pill kept naming the discarded draft's model even though
+            # the note and active_model were right. Adoption is the
+            # choke point every guard lane shares, so announce the
+            # adopted model here, through BOTH channels the normal
+            # routing path uses, in the router's exact format. Fires
+            # only when the answering model actually changed — a
+            # same-model regeneration stays silent, so the pill is
+            # never re-announced a model it already names.
+            print(f">>> [LLM ROUTER]: Selected model '{regen_model}' (quality-guard regeneration — re-answered after a quality check).")
+            flush_stdout()
+            self._emit_progress_event({
+                "type": "agent_thinking",
+                "status": "thinking",
+                "model": regen_model,
+                "message": f"Thinking with {regen_model}...",
+            })
+            return regen_model
+        return active_model
+
+    def _note_model_override(self, old_model, new_model, why: str) -> None:
+        """Disclose a POST-router model override (Dec 27, 2026 deep
+        audit): several turn-pipeline stages (audio routing, vision
+        override, document routing, scanned-PDF routing) used to swap
+        active_model after the router ran with only a stdout print —
+        the answer never said a different model wrote it. Every such
+        change now goes through this note, the same disclosure
+        channel as router fallbacks."""
+        if new_model and old_model and new_model != old_model:
+            self._routing_note = (
+                f"Heads-up: this turn was re-routed to {new_model} "
+                f"({why}) instead of {old_model}."
+            )
 
     def _route_hybrid_model(self, task: str, query: str = "") -> tuple[str, str]:
         """Routes task queries to local Ollama models with explainable reasoning, resource constraints, and complexity heuristics."""
@@ -1796,6 +2386,11 @@ class LuminAgent:
         if task == "image_analysis":
             if vision_ok:
                 v_mod = self._get_best_vision_model()
+                if not v_mod:
+                    # No vision model installed: grab one automatically
+                    # instead of handing the picture to a blind text
+                    # model (Dec 27, 2026 — vision just works).
+                    v_mod = self._ensure_vision_capability()
                 if v_mod:
                     ok, _ = self.resource_governor.is_model_allowed(v_mod) if hasattr(self, "resource_governor") and self.resource_governor else (True, "")
                     if ok:
@@ -1882,6 +2477,7 @@ class LuminAgent:
                 if chosen:
                     self.active_model = chosen
                     self.active_model_reason = chosen_reason
+                    self._note_router_fallback(chosen_reason, chosen)
                     print(f">>> [LLM ROUTER]: Selected model '{chosen}' ({chosen_reason}).")
                     return "ollama", chosen
 
@@ -1900,15 +2496,29 @@ class LuminAgent:
                     print(f">>> [LLM ROUTER]: Selected model '{c}' ({reason} -> Task candidate match).")
                     return "ollama", c
 
+            # M-N1 (Dec 27, 2026 re-audit): these two baseline
+            # fallbacks used to set active_model with NO disclosure —
+            # the task's preferred candidates matched nothing and a
+            # different model quietly answered. Route them through
+            # the same note gate as every other fallback.
+            _preferred = candidates[0] if candidates else None
             if "llama3.2:3b" in allowed_all:
                 self.active_model = "llama3.2:3b"
                 self.active_model_reason = "fallback to default baseline llama3.2:3b"
+                if _preferred and _preferred != "llama3.2:3b":
+                    self._note_router_fallback(
+                        f"preferred {_preferred} unavailable → fallback to default baseline llama3.2:3b",
+                        "llama3.2:3b")
                 print(f">>> [LLM ROUTER]: Selected model 'llama3.2:3b' ({reason} -> Preferred baseline).")
                 return "ollama", "llama3.2:3b"
             if allowed_all:
                 selected = allowed_all[0]
                 self.active_model = selected
                 self.active_model_reason = f"fallback to installed model {selected}"
+                if _preferred and _preferred != selected:
+                    self._note_router_fallback(
+                        f"preferred {_preferred} unavailable → fallback to installed model {selected}",
+                        selected)
                 print(f">>> [LLM ROUTER]: Selected model '{selected}' ({reason} -> Resource-governed model).")
                 return "ollama", selected
 
@@ -2143,6 +2753,16 @@ class LuminAgent:
                             model=fallback_model,
                             image_path=image_path if step == 1 else None
                         )
+                        # No silent swaps (Dec 27, 2026 deep audit
+                        # C7): the ReAct loop used to swap models here
+                        # with only this stdout line. The swap now goes
+                        # through the same _note_router_fallback
+                        # disclosure as the main lane, so the finished
+                        # answer names the model that actually wrote it.
+                        self._note_router_fallback(
+                            f"model {active_model} error → fallback {fallback_model}",
+                            fallback_model,
+                        )
                         active_model = fallback_model
                     except Exception as fb_ex:
                         logger.error(f"Fallback model '{fallback_model}' generation failed: {fb_ex}")
@@ -2240,6 +2860,32 @@ class LuminAgent:
                     obs_err = str(val_err)
                     failed_steps.append(f"Step {step} ({tool_name}): Validation error - {val_err}")
                     print(f"  [VALIDATION GUARD]: {val_err}")
+                    flush_stdout()
+                elif self._practice_mode_enabled() and tool_name in self._PRACTICE_DESTRUCTIVE_TOOLS:
+                    # Practice mode (C11): a destructive tool call in
+                    # the ReAct loop is refused before dispatch — the
+                    # registry gates its own door too, but the agent
+                    # never even sends it.
+                    obs = self._practice_mode_refusal(f"run {tool_name}")
+                    failed_steps.append(f"Step {step} ({tool_name}): Practice mode — not executed.")
+                    print(f"  [PRACTICE GUARD]: {obs}")
+                    flush_stdout()
+                elif self._offline_mode_enabled() and (
+                    tool_name in self._REACT_NETWORK_TOOLS
+                    or tool_name not in self.tool_registry.tools
+                ):
+                    # Offline Mode (deep audit, Models/Offline): ReAct
+                    # tool/connector/MCP calls used to bypass every
+                    # offline gate. A tool that is not a local
+                    # registered tool resolves to MCP — also network.
+                    # Local tools still run; the refusal is plain.
+                    obs = (
+                        f"Offline Mode is on, so I didn't call '{tool_name}' — "
+                        "it needs the network. Local tools still work; turn "
+                        "Offline Mode off for web, connector, or MCP tools."
+                    )
+                    failed_steps.append(f"Step {step} ({tool_name}): Offline Mode — network tool not called.")
+                    print(f"  [OFFLINE GUARD]: {obs}")
                     flush_stdout()
                 else:
                     try:
@@ -2597,6 +3243,21 @@ class LuminAgent:
             return ""
         q = str(query).strip()
 
+        # 0. Polite-request scaffolding (Dec 27, 2026 re-audit R7):
+        # "can you tell me who the mayor of tulsa is" is a search
+        # request wearing a question's clothes. The old extractor
+        # never stripped the "can you tell me" frame — worse, its
+        # postfix rules then ate "tell me who…" as an instructional
+        # tail and returned the frame itself: "can you". Strip the
+        # frame here so the actual question leads.
+        q = re.sub(
+            r"^(?:please\s+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?"
+            r"(?:tell|show|give)\s+me\s+",
+            "", q, flags=re.IGNORECASE).strip('"\': ')
+        q = re.sub(
+            r"^(?:please\s+)?(?:tell|show|give)\s+me\s+",
+            "", q, flags=re.IGNORECASE).strip('"\': ')
+
         # 1. Strip conversational/search command prefixes
         prefix_pattern = (
             r"^(?:please\s+)?(?:"
@@ -2615,6 +3276,30 @@ class LuminAgent:
             r")\s*"
         )
         q = re.sub(prefix_pattern, "", q, flags=re.IGNORECASE).strip('"\': ')
+        # Compound commands (Dec 27, 2026 deep audit): "search the web
+        # AND find out how tall…", "google AND search for…" — a second
+        # command verb hides behind the conjunction. Strip a leading
+        # "and " and re-apply the prefix rules until the subject
+        # leads. Without this, the postfix rules below mistook the
+        # second verb's clause for an instructional tail and reduced
+        # the whole query to the word "and".
+        for _ in range(3):
+            m_and = re.match(
+                r"^and\s+(?=(?:search|find|look\s+up|google|browse|list|print|show|display|tell|give)\b)",
+                q, flags=re.IGNORECASE)
+            if not m_and:
+                break
+            q = q[m_and.end():].strip('"\': ')
+            # "search and tell me who…" — the second verb is a
+            # tell-me frame; drop it so the question leads (R7).
+            q = re.sub(
+                r"^(?:tell|show|give)\s+me\s+",
+                "", q, flags=re.IGNORECASE).strip('"\': ')
+            q = re.sub(
+                r"^(?:please\s+)?(?:list|print|show|display)\s+"
+                r"(?:the\s+)?(?:results?|answers?)\s+(?:for\s+)?",
+                "", q, flags=re.IGNORECASE).strip('"\': ')
+            q = re.sub(prefix_pattern, "", q, flags=re.IGNORECASE).strip('"\': ')
 
         # 2. Strip trailing search engine qualifications
         q = re.sub(
@@ -2622,7 +3307,11 @@ class LuminAgent:
             "", q, flags=re.IGNORECASE
         ).strip('"\': ')
 
-        # 3. Strip trailing instructional / conversational clauses
+        # 3. Strip trailing instructional / conversational clauses —
+        # but NEVER at the cost of the subject: a postfix only strips
+        # when a real subject (not a bare conjunction) survives in
+        # front of it. "find out how tall the Eiffel Tower is" IS the
+        # subject of "search the web and find out…", not a tail.
         instructional_postfixes = [
             r"\s+(?:and\s+)?(?:give|tell|show|bring|get|send|provide|fetch)\s+(?:me\s+)?(?:the\s+)?(?:most\s+recent|latest|current|accurate|best|newest)?\s*(?:estimate|number|figure|data|result|results|answer|statistics|stats|info|information|details|summary|count|overview)?.*$",
             r"\s+(?:and\s+)?(?:summarize|summarise|explain|describe|analyze|report\s+on)\s+(?:it|the\s+results|them|the\s+findings|the\s+data)?.*$",
@@ -2630,8 +3319,23 @@ class LuminAgent:
             r"\s+(?:and\s+)?(?:what\s+is\s+it|what\s+is\s+the\s+answer|what\s+are\s+they).*$",
             r"\s+(?:and\s+)?(?:display|print|list|output)\s+(?:the\s+)?(?:results?|answers?|summary|details?).*$"
         ]
+        # A head only "survives" if it carries a real content word —
+        # scaffolding heads ("can you", "and", "the", "for") mean the
+        # postfix matched the whole query, and stripping would leave
+        # the frame as the search (R7's 'can you' failure).
+        _scaffold_words = {
+            "and", "the", "for", "can", "could", "would", "will",
+            "you", "please", "tell", "me", "show", "give", "find",
+            "search", "look", "up", "what", "is", "it", "a", "an",
+        }
         for post_pat in instructional_postfixes:
-            q = re.sub(post_pat, "", q, flags=re.IGNORECASE).strip('"\': ')
+            m_post = re.search(post_pat, q, flags=re.IGNORECASE)
+            if not m_post:
+                continue
+            head = q[:m_post.start()].strip('"\': ')
+            head_words = re.findall(r"[a-z0-9]+", head.lower())
+            if head and any(w not in _scaffold_words for w in head_words):
+                q = head
 
         if q.lower().startswith("the "):
             q = q[4:].strip()
@@ -2684,7 +3388,15 @@ class LuminAgent:
                     model=active_model
                 )
                 if model_resp and len(model_resp.strip()) > 30:
-                    return f"{self._clean_response_text(model_resp.strip())}{browser_info}"
+                    # R9 (Dec 27, 2026 re-audit): this synthesis is a
+                    # model-written answer on a direct-command lane —
+                    # it passes through the summary guard like every
+                    # other lane (the guard lives here, in the shared
+                    # synthesizer, so all three call sites are covered).
+                    guarded = self._guard_summary_dump(
+                        self._clean_response_text(model_resp.strip()),
+                        original_query, active_model)
+                    return f"{guarded}{browser_info}"
             except Exception as e:
                 logger.debug(f"LLM search synthesis unavailable: {e}")
 
@@ -2709,9 +3421,11 @@ class LuminAgent:
                 ans_lines.append(f"Based on recent demographic estimates, the population of **{city_name}** is:")
                 primary_fig = pop_estimates[0]
                 ans_lines.append(f"• **Current Estimate**: **{primary_fig}**" + (f" (recent reports indicate {', '.join(pop_estimates[:3])})" if len(pop_estimates) > 1 else ""))
-                if "tokyo" in city_name.lower():
-                    ans_lines.append("• **Tokyo Metropolis / Prefectural**: ~**14.2 million** (14,195,730 - 14,264,798 according to recent demographic census estimates).")
-                    ans_lines.append("• **Greater Tokyo Area**: Approximately **37.4 million** inhabitants, making it the world's most populous metropolitan area.")
+                # No hard-coded city figures (Dec 27, 2026 deep audit):
+                # this branch used to append invented "census" numbers
+                # for Tokyo (14.2M / 37.4M literals) that came from no
+                # search result. Every figure shown now comes from the
+                # retrieved snippets above, with their sources.
             else:
                 ans_lines.append(f"Recent demographic data for **{city_name}** indicates:")
                 for it in parsed_items[:2]:
@@ -2943,6 +3657,312 @@ class LuminAgent:
 
         return target_path
 
+    # -- Arithmetic & currency (Dec 27, 2026 deep audit) --
+    # "What is 23 * 7?" and "convert 100 USD to EUR" used to fall to
+    # a guessing model: arithmetic was never computed and currency
+    # had no live rate. Arithmetic is now computed deterministically
+    # (safe AST eval, never eval()); currency fetches a LIVE rate
+    # through the existing web-search machinery and shows its
+    # source — and says so plainly when no rate can be fetched.
+    # A number is never invented.
+    _CURRENCY_NAMES = {
+        "usd": "USD", "dollar": "USD", "dollars": "USD",
+        "eur": "EUR", "euro": "EUR", "euros": "EUR",
+        "gbp": "GBP", "pound": "GBP", "pounds": "GBP",
+        "jpy": "JPY", "yen": "JPY",
+        "chf": "CHF", "franc": "CHF", "francs": "CHF",
+        "cad": "CAD", "aud": "AUD", "cny": "CNY", "yuan": "CNY",
+        "inr": "INR", "rupee": "INR", "rupees": "INR",
+        "mxn": "MXN", "peso": "MXN", "pesos": "MXN",
+    }
+
+    @staticmethod
+    def _safe_eval_arithmetic(expr: str):
+        """Evaluate a pure arithmetic expression via AST — only
+        numbers and + - * / % ** ( ) unary minus. Returns None for
+        anything else."""
+        import ast as _ast
+        try:
+            tree = _ast.parse(expr, mode="eval")
+        except Exception:
+            return None
+        allowed_ops = {
+            _ast.Add: lambda a, b: a + b,
+            _ast.Sub: lambda a, b: a - b,
+            _ast.Mult: lambda a, b: a * b,
+            _ast.Div: lambda a, b: a / b,
+            _ast.Mod: lambda a, b: a % b,
+            _ast.FloorDiv: lambda a, b: a // b,
+        }
+
+        def _ev(node):
+            if isinstance(node, _ast.Expression):
+                return _ev(node.body)
+            if isinstance(node, _ast.Constant):
+                if isinstance(node.value, (int, float)):
+                    return node.value
+                raise ValueError("non-numeric constant")
+            if isinstance(node, _ast.BinOp):
+                if isinstance(node.op, _ast.Pow):
+                    base, exp = _ev(node.left), _ev(node.right)
+                    if abs(exp) > 12 or abs(base) > 10 ** 6:
+                        raise ValueError("power too large")
+                    return base ** exp
+                fn = allowed_ops.get(type(node.op))
+                if fn is None:
+                    raise ValueError("op not allowed")
+                return fn(_ev(node.left), _ev(node.right))
+            if isinstance(node, _ast.UnaryOp) and isinstance(
+                    node.op, (_ast.USub, _ast.UAdd)):
+                val = _ev(node.operand)
+                return -val if isinstance(node.op, _ast.USub) else val
+            raise ValueError("node not allowed")
+
+        try:
+            result = _ev(tree)
+        except Exception:
+            return None
+        if isinstance(result, float) and (result != result or result in (float("inf"), float("-inf"))):
+            return None
+        return result
+
+    @staticmethod
+    def _format_number(value) -> str:
+        if isinstance(value, float):
+            if value == int(value) and abs(value) < 1e15:
+                return f"{int(value):,}"
+            return f"{value:,.6f}".rstrip("0").rstrip(".")
+        return f"{value:,}"
+
+    def _extract_arithmetic_expression(self, query: str) -> str | None:
+        """The arithmetic expression inside a math question, or None
+        when the turn is not a concrete computation. Deliberately
+        strict: after stripping the question frame and translating
+        number-words, ONLY digits/operators may remain — "calculate
+        the price of 3 notebooks at 2 dollars each" keeps its words
+        and is not treated as an expression."""
+        low = str(query or "").strip().lower().rstrip("?.! ")
+        low = re.sub(
+            r"^(?:please\s+)?(?:what\s+is|what's|calculate|compute|solve|"
+            r"how\s+much\s+is|evaluate|work\s+out)\s+",
+            "", low)
+        m_pct = re.fullmatch(
+            r"(\d[\d,]*(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d[\d,]*(?:\.\d+)?)",
+            low)
+        if m_pct:
+            pct = m_pct.group(1).replace(",", "")
+            base = m_pct.group(2).replace(",", "")
+            return f"({pct} / 100) * {base}"
+        expr = low
+        expr = re.sub(r"\bdivided\s+by\b", "/", expr)
+        expr = re.sub(r"\bmultiplied\s+by\b", "*", expr)
+        expr = re.sub(r"\bplus\b", "+", expr)
+        expr = re.sub(r"\bminus\b", "-", expr)
+        expr = re.sub(r"\btimes\b", "*", expr)
+        expr = expr.replace("x", "*") if re.fullmatch(
+            r"[\d\s]*x[\d\s+\-*/().]*", expr) else expr
+        expr = expr.replace(",", "")
+        if not re.fullmatch(r"[\d\s+\-*/().%]+", expr or ""):
+            return None
+        if not re.search(r"\d", expr) or not re.search(r"[+\-*/%]", expr):
+            return None
+        if len(expr) > 120:
+            return None
+        return expr.strip()
+
+    def _try_currency_conversion(self, query: str) -> str | None:
+        """Live currency conversion via web search, with source.
+        Returns None when the turn is not a conversion request; a
+        plain can't-fetch message (never an invented rate) when it
+        is one but no rate could be retrieved."""
+        low = str(query or "").strip().lower()
+        m = re.search(
+            r"(\d[\d,]*(?:\.\d+)?)\s*"
+            r"(usd|eur|gbp|jpy|chf|cad|aud|cny|inr|mxn|dollars?|euros?|"
+            r"pounds?|yen|francs?|yuan|rupees?|pesos?)\s+"
+            r"(?:to|in|into|=)\s+"
+            r"(usd|eur|gbp|jpy|chf|cad|aud|cny|inr|mxn|dollars?|euros?|"
+            r"pounds?|yen|francs?|yuan|rupees?|pesos?)\b",
+            low)
+        if not m:
+            return None
+        amount = float(m.group(1).replace(",", ""))
+        from_code = self._CURRENCY_NAMES.get(m.group(2))
+        to_code = self._CURRENCY_NAMES.get(m.group(3))
+        if not from_code or not to_code or from_code == to_code:
+            return None
+        if self._offline_mode_enabled():
+            return (
+                f"Offline Mode is on, so I can't fetch a live exchange "
+                f"rate for {from_code} → {to_code} — and I won't invent "
+                f"one. Turn Offline Mode off and ask again."
+            )
+        search_q = f"{from_code} to {to_code} exchange rate"
+        try:
+            res = self.tool_registry.execute_tool("web_search", search_q)
+        except Exception as e:
+            logger.warning(f"Currency rate search failed: {e}")
+            res = None
+        text = ""
+        if res is not None:
+            text = getattr(res, "succeeded", "") or getattr(res, "output", "") or ""
+        rate = None
+        source = ""
+        if text:
+            rm = re.search(
+                rf"1\s*{from_code}\s*=\s*([0-9][0-9,]*\.?[0-9]*)\s*{to_code}",
+                text, re.IGNORECASE)
+            if rm:
+                rate = float(rm.group(1).replace(",", ""))
+            else:
+                rm2 = re.search(
+                    rf"\b([0-9][0-9,]*\.?[0-9]*)\s*{to_code}\b",
+                    text, re.IGNORECASE)
+                if rm2:
+                    rate = float(rm2.group(1).replace(",", ""))
+            sm = re.search(r"\*\*Source\*\*:\s*(\S+)", text)
+            if sm:
+                source = sm.group(1)
+        if rate is None:
+            return (
+                f"I tried to fetch a live {from_code} → {to_code} "
+                f"exchange rate but couldn't get one from the search "
+                f"results, so I won't guess at a conversion. Try "
+                f"again in a bit, or check a converter site directly."
+            )
+        converted = amount * rate
+        src_part = f" — source: {source}" if source else ""
+        return (
+            f"{self._format_number(amount)} {from_code} = "
+            f"**{self._format_number(round(converted, 2))} {to_code}** "
+            f"(live rate: 1 {from_code} = {rate} {to_code}, via web "
+            f"search{src_part})."
+        )
+
+    def _handle_math_query(self, query: str) -> str | None:
+        """Deterministic arithmetic + currency lane for
+        _execute_single_intent. Returns None when the turn is not a
+        concrete computation/conversion."""
+        converted = self._try_currency_conversion(query)
+        if converted is not None:
+            return converted
+        tip = self._try_tip_calculation(query)
+        if tip is not None:
+            return tip
+        solved = self._try_solve_linear(query)
+        if solved is not None:
+            return solved
+        expr = self._extract_arithmetic_expression(query)
+        if expr is None:
+            return None
+        value = self._safe_eval_arithmetic(expr)
+        if value is None:
+            return None
+        return f"{expr.strip()} = **{self._format_number(value)}**"
+
+    def _try_tip_calculation(self, query: str) -> str | None:
+        """Tip math, computed — never model-generated (Dec 27, 2026
+        re-audit R6): "20% tip on $50" used to fall through to the
+        model, which did the arithmetic in prose and could get it
+        wrong. Both word orders are recognized; anything else
+        returns None."""
+        low = str(query or "").strip().lower()
+        pct = amount = None
+        m = re.search(
+            r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+tip\s+on\s+"
+            r"\$?\s*(\d[\d,]*(?:\.\d+)?)",
+            low)
+        if m:
+            pct, amount = float(m.group(1)), float(m.group(2).replace(",", ""))
+        else:
+            m = re.search(
+                r"tip\s+on\s+\$?\s*(\d[\d,]*(?:\.\d+)?)\s+"
+                r"(?:at|of)\s+(\d+(?:\.\d+)?)\s*(?:%|percent)",
+                low)
+            if m:
+                amount = float(m.group(1).replace(",", ""))
+                pct = float(m.group(2))
+        if pct is None or amount is None:
+            return None
+        tip = round(amount * pct / 100.0, 2)
+        total = round(amount + tip, 2)
+        return (
+            f"A {self._format_number(pct)}% tip on "
+            f"${self._format_number(amount)} is "
+            f"**${self._format_number(tip)}** "
+            f"(total ${self._format_number(total)})."
+        )
+
+    def _try_solve_linear(self, query: str) -> str | None:
+        """Solve a one-variable LINEAR equation for x, exactly
+        (Dec 27, 2026 re-audit R6): "solve for x: 2x + 3 = 7" used
+        to fall to model generation. Only the strict linear shape is
+        handled — anything richer returns None for the normal lanes.
+        """
+        low = str(query or "").strip().lower().rstrip("?.! ")
+        low = re.sub(
+            r"^(?:please\s+)?(?:solve\s+(?:for\s+x\s*)?|find\s+x\s*[:.,]?\s*|"
+            r"what\s+is\s+x\s+(?:if|when)\s+|what\s+is\s+x\s*[:.,]?\s*)",
+            "", low).lstrip(":., ").strip()
+        if low.count("=") != 1 or "x" not in low:
+            return None
+        if not re.fullmatch(r"[0-9x\s+\-*/().=]+", low):
+            return None
+        lhs, rhs = low.split("=")
+
+        def _parse_side(side: str):
+            """(x_coefficient, constant) for one side, or None."""
+            side = side.replace(" ", "")
+            if not side:
+                return None
+            # Normalize explicit multiplication of constants into x.
+            side = side.replace("*x", "x")
+            terms = re.findall(r"[+-]?[^+-]+", side)
+            if not terms or "".join(terms) != side:
+                return None
+            coef = 0.0
+            const = 0.0
+            for term in terms:
+                sign = 1.0
+                if term.startswith("+"):
+                    term = term[1:]
+                elif term.startswith("-"):
+                    sign = -1.0
+                    term = term[1:]
+                if not term:
+                    return None
+                if term.endswith("x"):
+                    num = term[:-1]
+                    if num in ("",):
+                        c = 1.0
+                    else:
+                        v = self._safe_eval_arithmetic(num)
+                        if v is None:
+                            return None
+                        c = float(v)
+                    coef += sign * c
+                elif "x" in term:
+                    return None
+                else:
+                    v = self._safe_eval_arithmetic(term)
+                    if v is None:
+                        return None
+                    const += sign * float(v)
+            return coef, const
+
+        left = _parse_side(lhs)
+        right = _parse_side(rhs)
+        if left is None or right is None:
+            return None
+        a = left[0] - right[0]
+        b = right[1] - left[1]
+        if a == 0:
+            return None
+        x = b / a
+        if x == int(x) and abs(x) < 1e15:
+            x = int(x)
+        return f"x = **{self._format_number(x)}**"
+
     def _execute_single_intent(self, query: str) -> str | None:
         """Processes a single natural language intent mapping to desktop tools."""
         low = query.lower().strip()
@@ -2955,6 +3975,12 @@ class LuminAgent:
                 "(e.g., recursive deletion of system directories like 'C:\\Windows', 'System32', 'Program Files', or entire drives) "
                 "is strictly prohibited while Protected Mode is active."
             )
+
+        # Arithmetic & currency: computed / live-fetched, never
+        # guessed by a model (Dec 27, 2026 deep audit).
+        math_answer = self._handle_math_query(query)
+        if math_answer is not None:
+            return math_answer
 
         # Check for TTS / Voice Mode natural language commands.
         # Question forms are answered, not executed (Dec 17, 2026):
@@ -3008,17 +4034,22 @@ class LuminAgent:
             if not app_match:
                 run_target = self._extract_run_file_target(query)
                 if run_target:
+                    if self._practice_mode_enabled():
+                        return self._practice_mode_refusal(f"run {run_target}")
                     return _tool_result_to_display(self.tool_registry.execute_tool("run_file", run_target))
 
         # 1. MCP Voice and Direct Commands. Question forms are
         # answered, not executed (Dec 17, 2026): "what is an API key?"
         # must not enable MCP or write config.
-        if not self._looks_like_question(low) and any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "gemini key", "cloud brain", "set runway", "set elevenlabs", "set google", "set gemini"]):
-            if not getattr(self, "enable_mcp", False):
-                self.enable_mcp = True
-                self._save_config()
-                self._init_mcp_server()
-
+        # MCP follows its setting (Dec 27, 2026 deep audit): this
+        # branch used to FORCE-ENABLE MCP — flipping enable_mcp on,
+        # saving config, and starting the server — whenever a turn
+        # merely mentioned a keyword like "api key". That silent
+        # force-enable is gone: MCP natural language is handled only
+        # when MCP is already enabled, and enabling happens only via
+        # the explicit "enable mcp" command below (which says so in
+        # its reply) or the Settings toggle.
+        if getattr(self, "enable_mcp", False) and not self._looks_like_question(low) and any(kw in low for kw in ["connect mcp", "add mcp", "disconnect mcp", "remove mcp", "list mcp", "mcp connections", "mcp servers", "use mcp", "api key", "runway key", "elevenlabs key", "google key", "gemini key", "cloud brain", "set runway", "set elevenlabs", "set google", "set gemini"]):
             if hasattr(self.tool_registry, "mcp_client") and self.tool_registry.mcp_client:
                 mcp_res = self.tool_registry.mcp_client.handle_natural_language(query)
                 if mcp_res:
@@ -3124,7 +4155,8 @@ class LuminAgent:
             _parts = []
             for _name, _ in _topics:
                 if _name == "time":
-                    _parts.append(f"The current time is {self.runtime_context_manager.get_current_time()}.")
+                    _place_time = self._time_in_place_answer(query)
+                    _parts.append(_place_time if _place_time is not None else f"The current time is {self.runtime_context_manager.get_current_time()}.")
                 elif _name == "date":
                     _parts.append(f"Today's date is {self.runtime_context_manager.get_current_date()}.")
                 elif _name == "weather":
@@ -3135,6 +4167,9 @@ class LuminAgent:
             return f"Today's date is {self.runtime_context_manager.get_current_date()}."
 
         if re.search(_time_re, low):
+            _place_time = self._time_in_place_answer(query)
+            if _place_time is not None:
+                return _place_time
             return f"The current time is {self.runtime_context_manager.get_current_time()}."
 
         if re.search(r"\b(what\s+model\s+(are\s+you\s+using|is\s+active|is\s+running)|active\s+model|current\s+model|which\s+model)\b", low):
@@ -3181,6 +4216,19 @@ class LuminAgent:
                 "summarize everything we have talked about", "summarize the conversation",
                 "summarize this conversation", "4 short bullets", "short bullets only"
             )):
+                # Image documents (Dec 27, 2026): never serve a stored
+                # "description" as a grounded summary — that is how the
+                # fabricated pixel-sampler overview got quoted back as
+                # extracted fact. Re-describe for THIS question (the
+                # helper auto-pulls a vision model when none is
+                # installed); when no vision model can be had, its
+                # return IS the plain admission, served as-is.
+                if recent:
+                    _cand = recent[0]
+                    _cand_path = str(getattr(_cand, "file_path", "") or "")
+                    if getattr(_cand, "file_type", "") == "image" or _cand_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")):
+                        if _cand_path and os.path.exists(_cand_path):
+                            return self._describe_image_for_turn(_cand_path, query)
                 content = getattr(self, "last_analyzed_content", None)
                 if not content and recent:
                     try:
@@ -3336,6 +4384,12 @@ class LuminAgent:
         # search — it asks how.
         is_search_cmd = not is_repo_task and not ("youtube" in low or "you tube" in low) and not self._looks_like_question(low) and (bool(re.search(r"\b(?:search|google|look\s+up|find)\b", low)) or low.startswith("search") or "search for" in low)
         if is_search_cmd and not ("notepad" in low or "create a word document" in low or "set a reminder" in low):
+            if self._offline_mode_enabled():
+                # Offline Mode (audit): direct search/open commands are
+                # network egress too — refuse plainly, open nothing.
+                return ("Offline Mode is on, so I can't search the web or "
+                        "open pages right now. Turn Offline Mode off and "
+                        "ask again.")
             search_query = self._extract_search_query(query)
             if "expedia" in low:
                 expedia_url = f"https://www.expedia.com/Hotel-Search?destination={urllib.parse.quote(search_query)}"
@@ -3357,6 +4411,9 @@ class LuminAgent:
         url_match = re.search(r"\b(?:open|go\s+to|navigate\s+to)\s+(https?://\S+|www\.\S+|[a-zA-Z0-9_\-]+\.(?:com|org|net|io|co|edu|gov)\S*)\b", low)
         if url_match and not self._looks_like_question(low):
             raw_url = url_match.group(1)
+            if self._offline_mode_enabled():
+                return ("Offline Mode is on, so I can't open pages right "
+                        "now. Turn Offline Mode off and ask again.")
             return self.tool_registry.execute_tool("open_url", raw_url)
 
         # Check if query is document/file analysis or summarize request
@@ -3386,6 +4443,11 @@ class LuminAgent:
         # about deleting must not even reach the confirmation gate.
         is_mass_delete = bool(re.search(r"\b(?:delete\s+(?:everything|all\s+files|all)|empty|wipe|clear\s+out)\s+(?:in|from|inside)?\s*(?:my\s+)?(downloads|desktop|documents|pictures|videos|music|workspace|folder|directory)?\b", low))
         if is_mass_delete and not self._looks_like_question(low):
+            if self._practice_mode_enabled():
+                # Practice mode (C11): the agent performs this delete
+                # itself (os.remove below), so the gate lives here —
+                # before the confirmation gate, before any backup copy.
+                return self._practice_mode_refusal("empty that folder")
             target_name = None
             for shortcut in ("downloads", "desktop", "documents", "pictures", "videos", "music", "workspace"):
                 if shortcut in low:
@@ -3420,6 +4482,10 @@ class LuminAgent:
             or any(ext in low for ext in [".docx", ".txt", ".csv", ".md", ".py", ".html", ".json"])
         )
         if is_file_create:
+            if self._practice_mode_enabled():
+                # Practice mode (C11): file creation dispatched from
+                # the agent is a write — refused before any tool runs.
+                return self._practice_mode_refusal("create that file")
             filename = None
             fn_match = re.search(r"\b(?:called|named|file|as)\s+[\"']?([a-zA-Z0-9_\-\.]+\.[a-zA-Z0-9]+)[\"']?", query, re.IGNORECASE)
             if fn_match:
@@ -3524,7 +4590,7 @@ class LuminAgent:
                 path_match = re.search(r"saved:\s*(.+?\.png)", shot, re.IGNORECASE)
                 if path_match:
                     spath = path_match.group(1).strip()
-                    desc = self.tool_registry.execute_tool("describe_image", spath)
+                    desc = self._describe_image_for_turn(spath)
                     return f"{shot}\n\nVision Description:\n{desc}"
             return shot
 
@@ -3585,6 +4651,10 @@ class LuminAgent:
         close_match = re.search(r"\b(?:close|quit|stop|terminate|kill)\s+(chrome|firefox|edge|notepad|calculator|calc|cmd|powershell|word|excel|vscode|code|paint|spotify)\b", low)
         if close_match and not self._looks_like_question(low):
             app = close_match.group(1)
+            if self._practice_mode_enabled():
+                # Practice mode (C11): closing an app can discard
+                # unsaved work — a destructive op dispatched here.
+                return self._practice_mode_refusal(f"close {app}")
             return self.tool_registry.execute_tool("close_application", app)
 
         # 13. Direct Explorer Open Folders
@@ -4038,6 +5108,10 @@ class LuminAgent:
         4. Calls write_file tool to atomically write the file to the target path.
         5. Returns confirmation including extracted points and the full absolute path of the created file.
         """
+        if self._practice_mode_enabled():
+            # Practice mode (C11): this workflow's whole point is a
+            # file write — refused at the door, nothing is written.
+            return self._practice_mode_refusal("write that file")
         clean_q = query.strip()
         low = clean_q.lower()
 
@@ -4514,7 +5588,7 @@ class LuminAgent:
                     break
 
         if target_img and os.path.exists(target_img) and (is_vision_kw or hasattr(self, "last_analyzed_image")):
-            v_res = self.tool_registry.execute_tool("describe_image", target_img, query=query)
+            v_res = self._describe_image_for_turn(target_img, query)
             return self._clean_response_text(v_res)
 
         # Check for combined document analysis + file write intent
@@ -4539,15 +5613,26 @@ class LuminAgent:
         elif is_creative_request:
             is_doc_analysis = False
         else:
+            # C2 (Dec 27, 2026 re-audit): session uploads change NOTHING
+            # by themselves in this lane either. The old expression
+            # routed to the deterministic document summary whenever ANY
+            # upload existed and the turn contained a bare substring —
+            # "who", "which", "how many", "list", "show", "total" — so
+            # "who is the president of France?" after one upload was
+            # answered with a summary of the stale file. Spreadsheet
+            # content words ("salary", "employees", "sheet") were also
+            # standalone triggers. Document handling here now requires
+            # what every other lane requires: an explicit document
+            # phrase, or a file-anchored reference
+            # (_query_references_uploaded_file).
             is_doc_analysis = bool(target_local_file) or self.intent_router._is_file_task(low, query) or any(kw in low for kw in (
             "summarize", "summary", "analyze file", "analyze document", "what does this say",
             "what does it say", "what's in", "what is in", "compare files", "compare documents",
             "compare these", "explain file", "explain document", "document analysis", "file analysis",
             "archive", "this archive", "the archive", "uploaded archive", "inside this", "inside the archive",
             "what's inside", "what is inside", "what files are inside", "what do the text documents say",
-            "what do the files say", "what do the documents say", "documents say", "files say", "list the contents",
-            "spreadsheet", "excel", "sheet", "sheets", "salary", "salaries", "employee", "employees", "department", "departments"
-        )) or (has_session_uploads and any(k in low for k in ("list", "show", "who", "which", "how many", "what", "find", "get", "tell", "count", "average", "total", "highest", "lowest", "salary", "salaries", "employees", "employee", "department", "sheet", "table", "data", "rows", "columns"))) or ((any(k in low for k in ("summarize", "analyze", "read", "explain", "what", "tell", "list", "show", "say"))) and any(w in low for w in ("document", "documents", "file", "files", "text", "pdf", "docx", "archive", "upload", "attachment", "this", "it", "inside")))
+            "what do the files say", "what do the documents say", "documents say", "files say", "list the contents"
+        )) or (has_session_uploads and self._query_references_uploaded_file(query)) or ((any(k in low for k in ("summarize", "analyze", "read", "explain", "compare"))) and any(w in low for w in ("document", "documents", "file", "files", "pdf", "docx", "archive", "upload", "attachment", "spreadsheet")))
 
         if is_doc_analysis:
             return self._generate_deterministic_summary(query=query)
@@ -4922,14 +6007,19 @@ class LuminAgent:
 
         succeeded_text = ""
         has_snippets = False
-        try:
-            search_result = self.tool_registry.execute_tool("web_search", search_query)
-            search_status = getattr(search_result, "status", "failed")
-            succeeded_text = getattr(search_result, "succeeded", "") or getattr(search_result, "output", "") or ""
-            has_snippets = bool(search_status == "success" and succeeded_text and "Retrieved" in succeeded_text)
-        except Exception as e:
-            logger.warning(f"Web search tool execution failed for temporal research: {e}")
+        if self._offline_mode_enabled():
+            # Offline re-check (audit Medium): don't egress even if this
+            # handler was entered before Offline Mode was switched on.
             has_snippets = False
+        else:
+            try:
+                search_result = self.tool_registry.execute_tool("web_search", search_query)
+                search_status = getattr(search_result, "status", "failed")
+                succeeded_text = getattr(search_result, "succeeded", "") or getattr(search_result, "output", "") or ""
+                has_snippets = bool(search_status == "success" and succeeded_text and "Retrieved" in succeeded_text)
+            except Exception as e:
+                logger.warning(f"Web search tool execution failed for temporal research: {e}")
+                has_snippets = False
 
         # Determine if target LLM is available and installed
         is_model_available = False
@@ -4978,7 +6068,13 @@ class LuminAgent:
                         model=target_model
                     )
                     if model_synth and len(model_synth.strip()) > 30:
-                        return self._clean_response_text(model_synth.strip())
+                        # R9 (Dec 27, 2026 re-audit #2): this synthesis
+                        # is a model-written answer — it passes through
+                        # the summary guard like every other lane, so a
+                        # summary-dump can never be delivered verbatim.
+                        return self._guard_summary_dump(
+                            self._clean_response_text(model_synth.strip()),
+                            query, target_model)
                 except Exception as e:
                     logger.warning(f"Temporal research model synthesis failed: {e}")
 
@@ -5031,7 +6127,12 @@ class LuminAgent:
                     model=target_model
                 )
                 if model_synth and len(model_synth.strip()) > 30:
-                    return self._clean_response_text(model_synth.strip())
+                    # R9 (Dec 27, 2026 re-audit #2): same guard as the
+                    # search-grounded branch above — no model-written
+                    # return in this handler bypasses the summary guard.
+                    return self._guard_summary_dump(
+                        self._clean_response_text(model_synth.strip()),
+                        query, target_model)
             except Exception as e:
                 logger.warning(f"Offline historical knowledge generation failed: {e}")
 
@@ -5093,13 +6194,41 @@ class LuminAgent:
         "flight", "airport", "airfare", "airline",
     )
 
+    # Present-tense markers that keep a question "live" even when it
+    # also names a year (see _has_live_info_signal).
+    _PRESENT_LIVE_MARKERS = (
+        "today", "latest", "current", "right now", "this week",
+        "this year", "news", "breaking", "recent",
+    )
+
+    def _has_live_info_signal(self, low: str) -> bool:
+        """Word-boundary live-info check (Dec 27, 2026 deep audit):
+        the old substring scan marked "what happened in 1066?" LIVE
+        because it contains "what happened", and would mark
+        "flightless birds" live for containing "flight". Signals now
+        match on word boundaries, and a question framed about a
+        specific PAST year with no present-tense marker is history,
+        not live info."""
+        if not low:
+            return False
+        if not any(
+            re.search(r"\b" + re.escape(sig) + r"\b", low)
+            for sig in self.LIVE_INFO_SIGNALS
+        ):
+            return False
+        year_m = re.search(r"\b(1\d{3}|20\d{2})\b", low)
+        if year_m and int(year_m.group(1)) < datetime.datetime.now().year:
+            if not any(mk in low for mk in self._PRESENT_LIVE_MARKERS):
+                return False
+        return True
+
     def _needs_live_info(self, query: str) -> bool:
         """True when a question needs current / external information that
         only a live lookup can provide (news, weather, prices, flights,
         'latest', 'today', ...). Offline, these must be refused honestly,
         never answered from memory."""
         low = str(query or "").strip().lower()
-        return any(sig in low for sig in self.LIVE_INFO_SIGNALS)
+        return self._has_live_info_signal(low)
 
     def _needs_factual_search(self, query: str, task: str) -> bool:
         """True when a question should be grounded in a live web search
@@ -5134,9 +6263,30 @@ class LuminAgent:
             "what's your opinion", "what is your opinion",
         )):
             return False
-        if any(sig in low for sig in self.LIVE_INFO_SIGNALS):
+        if self._has_live_info_signal(low):
             return True
         if re.match(r"^(what|who|when|where|which|whom|whose)\b", low):
+            return True
+        # Factual yes/no and past-tense questions (Dec 27, 2026 deep
+        # audit): "did X happen?", "is the Eiffel Tower in Paris?",
+        # "was Lincoln the 16th president?" never reached search —
+        # only wh- questions did — so the model guessed. A leading
+        # did/is/are/was/were/does/do in a question-shaped turn is a
+        # factual lookup too.
+        if low.endswith("?") and re.match(
+            r"^(did|is|are|was|were|does|do|has|have|can)\b", low
+        ):
+            return True
+        # Bare lookups (Dec 27, 2026 deep audit): "define serendipity",
+        # "mayor of tulsa", "population of france" carry no question
+        # word at all, but they are plain fact requests.
+        if re.match(r"^define\s+\w+", low):
+            return True
+        if re.match(
+            r"^(?:the\s+)?(mayor|capital|population|president|governor|"
+            r"ceo|founder|author|leader|king|queen|prime minister)\s+of\b",
+            low,
+        ):
             return True
         if re.match(r"^how\s+(many|much|long|old|far)\b", low):
             return True
@@ -5154,6 +6304,37 @@ class LuminAgent:
         "in depth", "in-depth", "deep dive", "break down",
         "what do you think", "do you think", "your opinion",
     )
+
+    # Markers that mark the turn as analysis wherever they appear:
+    # opinion asks and depth asks are never plain lookups.
+    _ANALYSIS_ANYWHERE_MARKERS = (
+        "pros and cons", "teach me", "walk me through", "step by step",
+        "in depth", "in-depth", "deep dive",
+        "what do you think", "do you think", "your opinion",
+    )
+
+    def _is_analysis_request(self, low: str) -> bool:
+        """True when the turn's PRIMARY request is analysis/teaching
+        (Dec 27, 2026 deep audit: a single incidental "explain"
+        anywhere in the sentence used to veto search-first entirely —
+        "what is the capital of France, explain?" stopped being a
+        lookup). A marker vetoes a lookup only when it LEADS the turn
+        ("explain how X works"), is an opinion/depth marker anywhere,
+        or heads an explain-why/how clause."""
+        if not low:
+            return False
+        lead = re.sub(r"^(please\s+|can you\s+|could you\s+)", "", low)
+        if any(lead.startswith(marker) for marker in self._ANALYSIS_MARKERS):
+            return True
+        if any(marker in low for marker in self._ANALYSIS_ANYWHERE_MARKERS):
+            return True
+        if re.search(
+            r"\b(explain|analyze|analyse|compare|contrast|break down)\b"
+            r"[^.?!]{0,50}\b(why|how|difference|pros|cons)\b",
+            low,
+        ):
+            return True
+        return False
 
     def _is_info_lookup(self, query: str, task: str) -> bool:
         """True when a turn is a plain INFORMATION LOOKUP: a factual
@@ -5197,7 +6378,7 @@ class LuminAgent:
         # Reasoning over material the user provided stays with a model.
         if self._query_references_uploaded_file(query):
             return False
-        if any(marker in low for marker in self._ANALYSIS_MARKERS):
+        if self._is_analysis_request(low):
             return False
         # A leading "why" asks for an explanation, not a fact to fetch.
         if low.startswith("why "):
@@ -5222,12 +6403,11 @@ class LuminAgent:
         if task in ("planning", "math"):
             question_shaped = bool(re.match(
                 r"^(what|who|when|where|which|whom|whose|"
+                r"did|is|are|was|were|does|"
                 r"how\s+(many|much|long|old|far))\b",
                 low,
             ))
-            if question_shaped and any(
-                sig in low for sig in self.LIVE_INFO_SIGNALS
-            ):
+            if question_shaped and self._has_live_info_signal(low):
                 return self._check_internet_available()
         return False
 
@@ -5237,6 +6417,12 @@ class LuminAgent:
         after a web search has already failed, so the failure message can
         be honest. Sends no user data — a plain request to a search
         provider homepage. Returns False on any error (offline)."""
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026 deep audit C8): the probe
+            # itself is egress — with the mode on it must NEVER fire,
+            # not even during classification. The mode means "no
+            # internet", so the honest answer is simply False.
+            return False
         now = time.time()
         cached = getattr(self, "_internet_available_cache", None)
         if cached and now - cached[0] < 60:
@@ -5355,9 +6541,97 @@ class LuminAgent:
         # Hardware temperatures are not weather ("what's my CPU temp").
         if any(w in low for w in ("cpu", "gpu", "processor", "computer", "laptop", "pc temp")):
             return False
+        # Metaphorical "weather" is not a weather question (Dec 27,
+        # 2026): the market-commentary form ("what's the weather like
+        # in the markets today") and the idiom ("weather the storm")
+        # must stay on the generic path — the connector cannot answer
+        # them and a geocoder lookup of "the markets" is nonsense.
+        # The market noun must END the place phrase (a time word or
+        # the end of the query follows), so a real place like "the
+        # market square" is not caught.
+        if re.search(r"\bweather\w*\s+(?:the|this|that)\s+storm\b", low):
+            return False
+        if re.search(
+            r"\bweather\b[^.?!]*\bin\s+the\s+(?:markets?|stock\s+market|economy)\b"
+            r"(?=\s+(?:today|tonight|tomorrow|right now|this week)\b|\s*$|\s*[?.!])",
+            low,
+        ):
+            return False
+        # Bare search-style form (Dec 27, 2026): the WHOLE query is
+        # the weather command — "weather in tulsa", "weather in
+        # tulsa today" — with no question word and no "?", so the
+        # is_question test below misses it and the turn fell through
+        # to generic web_search. A statement that merely starts this
+        # way ("the weather in tulsa is nice today") is excluded by
+        # the copula check on the place span.
+        _bare = re.match(
+            r"^(?:the\s+)?weather\s+(?:like\s+)?(?:in|for|at)\s+(.+?)\s*\??\s*$",
+            low,
+        )
+        if _bare:
+            _span = re.sub(
+                r"\s+(?:today|tonight|tomorrow|right now|this week)$",
+                "", _bare.group(1),
+            )
+            if _span and not re.search(
+                r"\b(?:is|was|are|were|seems|looks|feels)\b", _span
+            ):
+                return True
+        # Time word between "weather" and the place (Dec 27, 2026
+        # re-audit R2): "weather tomorrow in denver" named the place
+        # and the day but matched NO detection shape — the bare form
+        # demands the preposition right after "weather" — and fell to
+        # generic search.
+        _bare_timed = re.match(
+            r"^(?:the\s+)?weather\s+(?:today|tomorrow|tonight|this weekend|next week|this week)\s+"
+            r"(?:in|for|at)\s+(.+?)\s*\??\s*$",
+            low,
+        )
+        if _bare_timed and not re.search(
+            r"\b(?:is|was|are|were|seems|looks|feels)\b", _bare_timed.group(1)
+        ):
+            return True
+        # Bare command word orders (Dec 27, 2026 deep audit): the
+        # common forms "tulsa weather", "forecast for tulsa" and
+        # "temperature in tulsa" never reached the weather path at
+        # all — no question word, no "?", so is_question below failed
+        # and the turn fell to generic search. A short command-shaped
+        # turn built from a weather noun IS a weather request; a
+        # statement span (copula verbs: "temperature in tulsa is
+        # rising") is not.
+        _cmd = re.match(
+            r"^(?:forecast|temperature)\s+(?:for|in|at)\s+(.+?)\s*\??\s*$",
+            low,
+        )
+        if _cmd and not re.search(
+            r"\b(?:is|was|are|were|seems|looks|feels|says)\b", _cmd.group(1)
+        ):
+            return True
+        _cmd2 = re.match(
+            r"^([a-z][a-z .'-]{0,40}?)\s+(?:weather|forecast)\s*\??\s*$",
+            low,
+        )
+        if _cmd2 and not re.search(
+            r"\b(?:the|is|was|are|were|seems|looks|feels)\b", _cmd2.group(1)
+        ):
+            return True
+        # Short follow-up with session context (Dec 27, 2026 deep
+        # audit): "and tomorrow?" / "what about this weekend?" right
+        # after a weather answer carries the last weather place —
+        # with no remembered place it is not a weather question.
+        if self._remembered_weather_place() and re.match(
+            r"^(?:and\s+|what about\s+|how about\s+)?"
+            r"(?:tomorrow|tonight|this weekend|next week|this week|today)"
+            r"\s*\??\s*$",
+            low,
+        ):
+            return True
         is_question = (
             "?" in low
-            or re.match(r"^[\s,.;:!?'\"]*(what|how|is|will|does|do|can|could|show|tell|open|give|get|check|look)\b", low)
+            # "hows" (no apostrophe) is a question start too (R2):
+            # "hows the weather in tulsa" matched nothing because the
+            # \b after "how" fails against the trailing "s".
+            or re.match(r"^[\s,.;:!?'\"]*(what|how|hows|is|will|does|do|can|could|show|tell|open|give|get|check|look)\b", low)
             or "like outside" in low
         )
         if any(w in low for w in self._WEATHER_STRONG_WORDS):
@@ -5375,12 +6649,29 @@ class LuminAgent:
         # real conditions.
         return self._is_weather_dependent_query(query)
 
+    # Weekday names a forecast can target ("weather on saturday").
+    _WEEKDAY_INDEX = {
+        "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+        "friday": 4, "saturday": 5, "sunday": 6,
+    }
+
     def _is_forecast_query(self, query: str) -> bool:
         """True when a weather question wants the days ahead, not now."""
         low = str(query or "").strip().lower()
         if "forecast" in low or "this week" in low or "7-day" in low or "7 day" in low:
             return True
         if "tomorrow" in low:
+            return True
+        # Weekend / next-week / named-weekday framings are forecasts
+        # (Dec 27, 2026 re-audit R3): "weather in tulsa on saturday"
+        # used to miss every check and was answered with CURRENT
+        # conditions.
+        if "this weekend" in low or "next week" in low or "weekend" in low:
+            return True
+        if re.search(
+            r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+            low,
+        ):
             return True
         m = re.search(r"\bnext\s+(\d+)\s+days?\b", low)
         return bool(m)
@@ -5395,11 +6686,113 @@ class LuminAgent:
                 pass
         if "7-day" in low or "7 day" in low or "this week" in low:
             return 7
+        if "next week" in low:
+            return 7
+        # A named weekday: cover through that day (today counts when
+        # the named day IS today).
+        today = datetime.date.today()
+        for name, idx in self._WEEKDAY_INDEX.items():
+            if re.search(rf"\b{name}\b", low):
+                delta = (idx - today.weekday()) % 7
+                return max(2, min(7, delta + 1))
+        if "weekend" in low:
+            delta = (5 - today.weekday()) % 7  # days until Saturday
+            return max(2, min(7, delta + 2))
         if "tomorrow" in low:
             return 2
         return 3
 
+    # Trailing filler that glues itself to a place name ("tulsa
+    # please", "denver thanks") — trimmed before geocoding (Dec 27,
+    # 2026 deep audit: the glued form geocoded nothing and the error
+    # then blamed the user's spelling).
+    _WEATHER_PLACE_FILLER = (
+        "please", "thanks", "thank you", "today", "tonight",
+        "tomorrow", "right now", "now", "outside", "anymore",
+        # Trailing time phrases (Dec 27, 2026 re-audit R3): these
+        # glued onto the place ("tulsa this weekend", "tulsa on
+        # saturday") and the glued form geocoded nothing. Longest
+        # first in _clean_weather_place so "on saturday" is tried
+        # before bare "saturday".
+        "this weekend", "next week", "this week",
+        "on monday", "on tuesday", "on wednesday", "on thursday",
+        "on friday", "on saturday", "on sunday",
+        "monday", "tuesday", "wednesday", "thursday",
+        "friday", "saturday", "sunday",
+    )
+
+    @classmethod
+    def _clean_weather_place(cls, place: str) -> str:
+        """Trim trailing politeness/filler words and punctuation
+        from an extracted place name."""
+        place = (place or "").strip().strip(",").strip()
+        changed = True
+        while changed and place:
+            changed = False
+            low = place.lower()
+            for filler in sorted(cls._WEATHER_PLACE_FILLER, key=len, reverse=True):
+                if low == filler:
+                    return ""
+                if low.endswith(" " + filler):
+                    place = place[: -(len(filler) + 1)].strip().strip(",").strip()
+                    changed = True
+                    break
+        return place
+
     def _extract_weather_place(self, query: str) -> str:
+        """Pull a place name out of a weather question, with filler
+        trimming and a lowercase-tolerant fallback (Dec 27, 2026 deep
+        audit: "how hot is it in phoenix" extracted NOTHING — every
+        pattern demanded a Capitalized name or the word "weather"
+        before the preposition — so the handler silently answered
+        with the profile default place and never said so)."""
+        place = self._extract_weather_place_raw(query)
+        if place:
+            return self._clean_weather_place(place)
+        # "<place> weather" / "<place> forecast" command order
+        # (Dec 27, 2026 re-audit R-N1): detection accepted "tulsa
+        # weather" but extraction returned '' — the preposition
+        # patterns have nothing to bite on — and the handler then
+        # answered for the PROFILE DEFAULT city, a different city
+        # than the user named. The place LEADS in this shape.
+        q = str(query or "").strip()
+        m = re.match(
+            r"^([A-Za-z][A-Za-z .,'-]*?)(?:'s)?\s+(?:weather|forecast)"
+            r"(?:\s+(?:today|tomorrow|tonight|this weekend|next week|this week)"
+            r"|\s+on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+            r"|\s+for\s+(?:today|tomorrow|tonight|this weekend|next week|this week))?"
+            r"\s*[?.!]?$",
+            q, re.IGNORECASE,
+        )
+        if m:
+            cand = self._clean_weather_place(m.group(1))
+            first = cand.split()[0].lower().strip(",'").split("'")[0] if cand else ""
+            if cand and first not in (
+                "what", "how", "hows", "is", "will", "does", "do",
+                "can", "could", "show", "tell", "give", "get", "check",
+                "the", "a", "an",
+            ):
+                return cand
+        # Lowercase fallback: "<verb> in/for/at <place>" at the end of
+        # a weather question, any case, for questions that never say
+        # the word "weather" ("how hot is it in phoenix", "is it
+        # raining in tulsa").
+        q = str(query or "").strip()
+        m = re.search(
+            r"\b(?:in|for|at)\s+([A-Za-z][A-Za-z]+(?:\s+[A-Za-z][A-Za-z]+)?"
+            r"(?:,\s*[A-Za-z][A-Za-z]+(?:\s+[A-Za-z][A-Za-z]+)?)?)"
+            r"\s*(?:today|tomorrow|tonight|right now|please)?\s*[?.!]?$",
+            q,
+        )
+        if m:
+            cand = self._clean_weather_place(m.group(1))
+            if cand and cand.split()[0].lower() not in (
+                "the", "a", "an", "my", "your", "this", "that",
+            ):
+                return cand
+        return ""
+
+    def _extract_weather_place_raw(self, query: str) -> str:
         """Pull a place name out of a weather question, e.g. "Denver, CO"
         from "What's the weather like in Denver, CO right now?" or "Denver"
         from "Open up Denver's weather." Returns "" when no place is named
@@ -5416,9 +6809,22 @@ class LuminAgent:
         # question clause ("... and should I wear a coat"), or
         # punctuation. Without the clause stop, the compound ask
         # extracted "Denver Colorado and should I wear a coat" as the
-        # place name (Dec 17, 2026).
+        # place name (Dec 17, 2026). The optional "like" covers the
+        # "weather like in <place>" construction (Dec 27, 2026: "what
+        # is todays weather like in tulsa" extracted NO place — "like"
+        # broke this pattern and the capitalized-name fallback below
+        # missed the all-lowercase city, so the handler asked "Which
+        # place do you mean?" about a city the user had just named).
+        # The capture class includes the comma so "City, State" and
+        # "City, Country" survive in ANY case mix (Dec 27, 2026, later
+        # live failure: "what is the weather like in cairo, egypt" and
+        # "...like In Cairo, Egypt" both extracted NO place — the
+        # comma blocked this pattern and the fallback below required a
+        # lowercase preposition and a Capitalized name). A comma that
+        # instead opens a follow-up clause ("...in Denver, should I
+        # wear a coat?") is a stop, not part of the place.
         m = re.search(
-            r"\bweather\s+(?:in|for|at)\s+([A-Za-z][A-Za-z .'-]*?)(?:\s+(?:right now|today|tomorrow|this week|tonight)\b|\s+(?:and|but)\s+(?:should|do|does|can|could|will|would|is|are|what|if)\b|[?.!]\s*$|$)",
+            r"\bweather\s+(?:like\s+)?(?:in|for|at)\s+([A-Za-z][A-Za-z .,'-]*?)(?:\s+(?:right now|today|tomorrow|this week|tonight)\b|\s+(?:and|but)\s+(?:should|do|does|can|could|will|would|is|are|what|if)\b|,\s+(?:should|do|does|can|could|will|would|is|are|what|if)\b|[?.!]\s*$|$)",
             q,
             re.IGNORECASE,
         )
@@ -5426,13 +6832,95 @@ class LuminAgent:
             place = m.group(1).strip().strip(",").strip()
             if place:
                 return place
+        # Fallback for weather questions that name the place without
+        # the word "weather" before the preposition ("Is it raining in
+        # Denver?"). The preposition matches in any case (autocorrect
+        # capitalizes "In" mid-sentence) and the name may carry a
+        # ", State" / ", Country" suffix in any case mix.
         m = re.search(
-            r"\b(?:in|for|at)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Z]{2})?)\b",
+            r"\b(?i:in|for|at)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?(?:,\s*[A-Za-z][A-Za-z]+(?:\s+[A-Za-z][A-Za-z]+)?)?)\b",
             q,
         )
         if m:
             return m.group(1).strip()
         return ""
+
+    def _extract_time_place(self, query: str) -> str:
+        """The place a TIME question names ("what time is it in
+        London?" -> "London"), or "" when it names none."""
+        q = str(query or "").strip()
+        m = re.search(
+            r"\btime\s+(?:is\s+it\s+|is\s+|now\s+)?(?:in|at)\s+"
+            r"([A-Za-z][A-Za-z .,'-]*?)(?:\s+(?:right now|now|today)\b|[?.!]|$)",
+            q, re.IGNORECASE,
+        )
+        if m:
+            place = m.group(1).strip().strip(",").strip()
+            return "" if place.lower() in self._TIME_PLACE_STOP else place
+        m = re.search(
+            r"\bwhat\s+time\s+is\s+it\s+in\s+"
+            r"([A-Za-z][A-Za-z .,'-]*?)(?:\s+(?:right now|now|today)\b|[?.!]|$)",
+            q, re.IGNORECASE,
+        )
+        if m:
+            place = m.group(1).strip().strip(",").strip()
+            return "" if place.lower() in self._TIME_PLACE_STOP else place
+        return ""
+
+    # Captures after "time in …" that are times of day, not places.
+    _TIME_PLACE_STOP = (
+        "the morning", "the afternoon", "the evening", "the night",
+        "morning", "afternoon", "evening", "night", "the world",
+        "america", "the us", "the usa", "the united states",
+    )
+
+    def _time_in_place_answer(self, query: str) -> str | None:
+        """Answer "what time is it in <place>?" with THAT place's
+        local time (Dec 27, 2026 deep audit C3): the old time branch
+        ignored the place entirely and answered with the user's own
+        local time. The place's IANA timezone comes from the weather
+        connector's geocoder (geocode_place returns `timezone`), and
+        the time is computed with zoneinfo — never guessed. Returns
+        None when the question names no place (the caller answers
+        with local time, correctly). When a place IS named but its
+        time can't be determined, the answer says so plainly instead
+        of silently substituting local time."""
+        place = self._extract_time_place(query)
+        if not place:
+            return None
+        if self._offline_mode_enabled():
+            return (
+                f"Offline Mode is on, so I can't look up the time in "
+                f"**{place}** — and I won't guess at another city's "
+                f"time zone. Your local time is "
+                f"{self.runtime_context_manager.get_current_time()}."
+            )
+        geo = self._call_weather_tool("geocode_place", {"place": place})
+        data = (geo or {}).get("data") or {}
+        tz_name = data.get("timezone") or (geo or {}).get("timezone")
+        display = data.get("place") or place
+        if not geo or not geo.get("success") or not tz_name:
+            return (
+                f"I couldn't get the local time for **{place}** — the "
+                f"place lookup didn't return its time zone, and I won't "
+                f"guess at it. Your local time is "
+                f"{self.runtime_context_manager.get_current_time()}."
+            )
+        try:
+            from zoneinfo import ZoneInfo
+            there = datetime.datetime.now(ZoneInfo(str(tz_name)))
+        except Exception as e:
+            logger.warning(f"ZoneInfo lookup failed for {tz_name}: {e}")
+            return (
+                f"I couldn't get the local time for **{display}** — "
+                f"its time zone ({tz_name}) isn't available here, and "
+                f"I won't guess at it."
+            )
+        return (
+            f"The current time in {display} is "
+            f"{there.strftime('%I:%M %p')} on "
+            f"{there.strftime('%A, %B %d, %Y')}."
+        )
 
     def _get_connector_registry(self):
         """Lazily build the connector registry (weather, news, notes, ...).
@@ -5493,12 +6981,171 @@ class LuminAgent:
         never used for weather. When offline, the honest-offline rule
         applies: say it can't be verified, never invent a forecast.
         """
-        place = self._extract_weather_place(query) or self._default_weather_place()
+        # Past weather (Dec 27, 2026 deep audit): "what was the
+        # weather like yesterday?" used to be answered with CURRENT
+        # conditions. The connector serves now + the days ahead only,
+        # so a past-framed question gets an honest answer, never
+        # today's readings dressed up as yesterday's.
+        if self._is_past_weather_query(query):
+            return (
+                "I can only pull the weather as it is now and the "
+                "forecast for the days ahead — I don't have past "
+                "weather records, so I won't dress up today's "
+                "conditions as yesterday's. Ask me about right now or "
+                "the days ahead and I'll get the real numbers."
+            )
+        place = self._extract_weather_place(query)
+        used_default = False
+        used_followup = False
+        if not place and self._remembered_weather_place() \
+                and self._is_weather_followup_query(query):
+            # Follow-up ("and tomorrow?"): same place as the last
+            # weather answer, disclosed below (Dec 27, 2026 audit).
+            place = self._remembered_weather_place()
+            used_followup = True
+        if not place and self._query_names_weather_place(query):
+            # Hard rule (Dec 27, 2026 re-audit R-N1): the user NAMED
+            # a place but extraction couldn't make it out. Ask —
+            # never silently answer for the profile default city,
+            # which is a DIFFERENT city than the one asked about.
+            return (
+                "I couldn't make out which place you mean in that "
+                "question. Name the city plainly — \"weather in "
+                "Tulsa\", say — and I'll pull its weather."
+            )
+        if not place:
+            place = self._default_weather_place()
+            used_default = bool(place)
         if not place:
             return (
                 "Which place do you mean? Name a city and I'll pull its "
                 "weather — or add a **Location** line to your profile "
                 "(USER.md) and I'll use that as your default."
+            )
+        # Multi-place (Dec 27, 2026 deep audit): "weather in Tulsa
+        # and Denver" used to be geocoded as ONE fake place called
+        # "Tulsa and Denver". Two named places get two real answers.
+        parts = self._split_weather_places(place)
+        if len(parts) > 1:
+            return "\n\n".join(
+                self._handle_weather_query_for_place(query, part)
+                for part in parts
+            )
+        return self._handle_weather_query_for_place(
+            query, place, used_default=used_default,
+            used_followup=used_followup)
+
+    # Past-weather framing: the connector has no historical data.
+    _PAST_WEATHER_RE = re.compile(
+        r"\byesterday\b|\blast\s+(?:night|week|monday|tuesday|wednesday|"
+        r"thursday|friday|saturday|sunday)\b"
+        r"|\bwas\s+it\s+(?:raining|snowing|hot|cold|warm|sunny|cloudy)\b"
+        r"|\bdid\s+it\s+(?:rain|snow)\b",
+        re.IGNORECASE,
+    )
+
+    def _is_past_weather_query(self, query: str) -> bool:
+        return bool(self._PAST_WEATHER_RE.search(str(query or "")))
+
+    # Remnants after a preposition that are NOT place names — a
+    # question containing one of these named no place at all.
+    _WEATHER_PLACE_NON_NAMES = (
+        "the", "a", "an", "my", "your", "this", "that", "here",
+        "there", "outside", "the morning", "the afternoon",
+        "the evening", "the night", "morning", "afternoon",
+        "evening", "night",
+    )
+
+    def _query_names_weather_place(self, query: str) -> bool:
+        """True when the question carries a place-shaped remnant —
+        a preposition phrase or a "<place> weather" command shape —
+        whether or not extraction succeeded. Used by the R-N1 hard
+        rule: named-but-unextracted means ASK, never substitute."""
+        low = str(query or "").strip().lower()
+        if not low:
+            return False
+        m = re.search(r"\b(?:in|for|at)\s+([a-z][a-z .,'-]*)", low)
+        if m:
+            span = m.group(1).strip().strip(",").strip()
+            span = self._clean_weather_place(span)
+            if span and span.lower() not in self._WEATHER_PLACE_NON_NAMES:
+                return True
+        if re.match(r"^[a-z][a-z .,'-]*?(?:'s)?\s+(?:weather|forecast)\b", low):
+            head = re.split(r"(?:'s)?\s+(?:weather|forecast)\b", low)[0]
+            first = head.strip().split()[0].split("'")[0] if head.strip() else ""
+            if first and first not in (
+                "what", "how", "hows", "is", "will", "does", "do",
+                "can", "could", "show", "tell", "give", "get", "check",
+                "the", "a", "an",
+            ):
+                return True
+        return False
+
+    # How long a remembered weather place stays usable for
+    # follow-ups (Dec 27, 2026 re-audit R-N2): the memory used to
+    # live forever, so "and tomorrow?" hours later — or in a new
+    # conversation — silently reused a stale city. Ten minutes, and
+    # process_query clears it the moment the topic changes.
+    _WEATHER_PLACE_TTL_SECONDS = 600
+
+    def _remembered_weather_place(self) -> str:
+        """The last weather place, if it is still fresh — else ""."""
+        place = getattr(self, "_last_weather_place", None)
+        if not place:
+            return ""
+        at = getattr(self, "_last_weather_place_at", None)
+        if at is None:
+            return ""
+        if (time.monotonic() - at) > self._WEATHER_PLACE_TTL_SECONDS:
+            self._last_weather_place = None
+            self._last_weather_place_at = None
+            return ""
+        return place
+
+    @staticmethod
+    def _is_weather_followup_query(query: str) -> bool:
+        """Short follow-up shapes that carry the previous weather
+        place ("and tomorrow?", "what about this weekend?")."""
+        low = str(query or "").strip().lower()
+        return bool(re.match(
+            r"^(?:and\s+|what about\s+|how about\s+)?"
+            r"(?:tomorrow|tonight|this weekend|next week|this week|today)"
+            r"\s*\??\s*$",
+            low,
+        ))
+
+    @staticmethod
+    def _split_weather_places(place: str) -> list:
+        """Split "Tulsa and Denver" into ["Tulsa", "Denver"] when the
+        extracted place is really two places joined by "and" — each
+        side a plausible place name (1-3 words, no digits). Anything
+        else stays one place."""
+        parts = [p.strip() for p in re.split(r"\s+and\s+", place or "") if p.strip()]
+        if len(parts) != 2:
+            return [place] if place else []
+        for part in parts:
+            words = part.replace(",", " ").split()
+            if not (1 <= len(words) <= 3) or any(ch.isdigit() for ch in part):
+                return [place]
+        return parts
+
+    def _handle_weather_query_for_place(self, query: str, place: str,
+                                        used_default: bool = False,
+                                        used_followup: bool = False) -> str:
+        """The single-place weather answer (the body _handle_weather_
+        query delegates to after place resolution, multi-place
+        splitting, and the past-weather check)."""
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026): weather needs the internet,
+            # so the mode reports offline — same honesty rule as a
+            # genuinely offline machine, naming the mode as the reason.
+            return (
+                "### I can't verify this offline\n\n"
+                f"Offline Mode is on, so I didn't look up the weather "
+                f"for **{place}** — the weather service needs the "
+                f"internet, and I won't guess at a forecast. Turn "
+                f"Offline Mode off and ask me again and I'll give you "
+                f"the real conditions."
             )
         is_forecast = self._is_forecast_query(query)
 
@@ -5513,9 +7160,14 @@ class LuminAgent:
         else:
             if not self._check_internet_available():
                 return self._weather_offline_message(place)
+            # The error copy never blames the user's spelling
+            # (Dec 27, 2026 deep audit): a glued or unusual place
+            # name is the extractor's problem, not the user's.
             return (
-                f"I couldn't find a place called **{place}** — check the "
-                f"spelling and ask me again. I didn't guess at any weather."
+                f"I couldn't find a place called **{place}** in the "
+                f"weather service. It may list it under a different "
+                f"name — try the nearest bigger town. I didn't guess "
+                f"at any weather."
             )
 
         if is_forecast:
@@ -5540,8 +7192,23 @@ class LuminAgent:
                 f"I won't guess at a forecast — try again in a bit."
             )
 
+        # Remember the place for follow-ups ("and tomorrow?") —
+        # with a timestamp: the memory expires (R-N2).
+        self._last_weather_place = display_place
+        self._last_weather_place_at = time.monotonic()
+        disclosure = ""
+        if used_default:
+            disclosure = (
+                f"\n\n*(That's the location in your profile — name "
+                f"any place and I'll use that instead.)*"
+            )
+        elif used_followup:
+            disclosure = (
+                f"\n\n*(Still {display_place}, from your last "
+                f"weather question.)*"
+            )
         if is_forecast:
-            return res.get("message", "")
+            return res.get("message", "") + disclosure
         cur = (res.get("data") or {}).get("current") or {}
         temp = cur.get("temperature_2m")
         feels = cur.get("apparent_temperature")
@@ -5566,7 +7233,7 @@ class LuminAgent:
             advice = self._weather_gear_advice(query, cur, conditions)
             if advice:
                 answer = f"{answer} {advice}"
-        return answer
+        return answer + disclosure
 
     # -- Cloud Brain (frontier cloud LLM when online) --
     # Dec 16, 2026: Lumin is local/offline by design, but when the user
@@ -5578,21 +7245,28 @@ class LuminAgent:
     # touch them). Offline, or on any cloud failure, the local model
     # answers and says so plainly — never a fake cloud answer.
     _CLOUD_BRAIN_DEFAULT_MODEL = "gemini-3.8-flash"
-    _CLOUD_BRAIN_KNOWN_PROVIDERS = ("gemini", "openai", "anthropic")
+    # DeepSeek added Dec 27, 2026: it must land in EVERY table below
+    # (and in connectors/cloud_brain.py) together — a provider missing
+    # from any one copy is silently coerced to Gemini by
+    # _read_cloud_brain_config or mislabeled by the note builders.
+    _CLOUD_BRAIN_KNOWN_PROVIDERS = ("gemini", "openai", "anthropic", "deepseek")
     _CLOUD_BRAIN_PROVIDER_LABELS = {
         "gemini": "Gemini", "openai": "ChatGPT", "anthropic": "Claude",
+        "deepseek": "DeepSeek",
     }
     _CLOUD_BRAIN_PROVIDER_ORGS = {
         "gemini": "Google", "openai": "OpenAI", "anthropic": "Anthropic",
+        "deepseek": "DeepSeek",
     }
     _CLOUD_BRAIN_PROVIDER_MODELS = {
         "gemini": "gemini-3.8-flash", "openai": "gpt-6.2-sol",
-        "anthropic": "claude-sonnet-5-5",
+        "anthropic": "claude-sonnet-5-5", "deepseek": "deepseek-chat",
     }
     _CLOUD_BRAIN_KEY_HINTS = {
         "gemini": "get one free at Google AI Studio (aistudio.google.com/apikey)",
         "openai": "get one at platform.openai.com/api-keys",
         "anthropic": "get one at console.anthropic.com",
+        "deepseek": "get one at platform.deepseek.com/api_keys",
     }
     _CLOUD_BRAIN_OFFLINE_NOTE = (
         "*(You're offline, so your local model answered. Go online and "
@@ -6239,6 +7913,25 @@ class LuminAgent:
         or None when the file states neither."""
         return self._profile_service().user_profile().identity_facts()
 
+    def _personal_name_unknown_clause(self) -> str:
+        """The anti-invention clause for personal-lane turns when the
+        profile states no user name (Dec 27, 2026 deep audit: on a
+        fresh install, "what's my name?" reached the model lane,
+        which invented one). Returns "" when a name IS stated."""
+        facts = None
+        try:
+            facts = self._user_identity_facts()
+        except Exception:
+            facts = None
+        if facts and facts[0]:
+            return ""
+        return (
+            "The user's profile does NOT state their name: if they "
+            "ask their name, say plainly that you don't know it yet "
+            "and that adding a Name line to USER.md fixes it — never "
+            "invent or guess a name."
+        )
+
     def _personal_identity_facts_answer(self, query: str):
         """The deterministic answer for the standard personal-fact
         families (name, location, job, schedule, pets), built from
@@ -6669,9 +8362,9 @@ class LuminAgent:
             return f"*(The cloud brain didn't answer: {hint})*"
         if "certificate" in low:
             hint = (f"I couldn't reach {disp} — {org}'s security certificate "
-                    "couldn't be verified. Update Python's certificates "
-                    "(pip install -U certifi) or check for antivirus TLS "
-                    "interception, and ask again.")
+                    "couldn't be verified, so the secure connection was "
+                    "refused. A filter or antivirus web shield may be "
+                    "intercepting the connection; check that and ask again.")
             return f"*(The cloud brain didn't answer: {hint})*"
         if "proxy" in low:
             hint = (f"I couldn't reach {disp} — a proxy blocked the "
@@ -6687,6 +8380,19 @@ class LuminAgent:
             hint = (f"I couldn't reach {disp}. Check your internet connection "
                     "and ask again.")
             return f"*(The cloud brain didn't answer: {hint})*"
+        # Balance / permission causes (Dec 27, 2026 re-audit M11):
+        # the connector already names these truthfully — a 402 is an
+        # empty balance and a 403 is a key that authenticated but
+        # lacks permission. The catch-all below appended "Check the
+        # key…" to BOTH, contradicting the connector and sending the
+        # user to re-paste a working key. These branches pass the
+        # connector's own explanation through with NO key advice.
+        if "402" in low or "out of balance" in low or "insufficient balance" in low or "insufficient_balance" in low:
+            short = msg if len(msg) <= 220 else msg[:217] + "…"
+            return f"*(The cloud brain didn't answer: {short})*"
+        if "403" in low or "forbidden" in low or "permission" in low:
+            short = msg if len(msg) <= 220 else msg[:217] + "…"
+            return f"*(The cloud brain didn't answer: {short})*"
         if msg:
             short = msg if len(msg) <= 180 else msg[:177] + "…"
             return (f"*(The cloud brain didn't answer: {short} "
@@ -6736,6 +8442,16 @@ class LuminAgent:
           (off, no key, casual question, local-tool task) — the caller
           just uses the local model, no note.
         """
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026): the cloud brain is never
+            # called. A turn that would have gone to the cloud earns
+            # the plain mode note on the local answer; any other turn
+            # is a silent local turn, exactly as with the brain off.
+            if not self._is_cloud_brain_question(query, task, is_deep):
+                return None, None
+            if self._locked_cloud_provider() is not None or self._cloud_brain_wanted():
+                return None, self._OFFLINE_MODE_NOTE
+            return None, None
         locked_provider = self._locked_cloud_provider()
         if locked_provider is not None:
             # Selector lock: the user picked this brain on purpose. A
@@ -6785,12 +8501,21 @@ class LuminAgent:
         note = getattr(self, "_cloud_brain_note", None)
         routing = getattr(self, "_routing_note", None)
         parts = [text]
+        appended = []
         if note:
             self._cloud_brain_note = None
             parts.append(note)
+            appended.append(note)
         if routing:
             self._routing_note = None
             parts.append(f"*({routing})*")
+            appended.append(f"*({routing})*")
+        if appended:
+            # V-N1 (Dec 27, 2026 re-audit): remember what was appended
+            # so a STREAMED turn can speak the note after the body —
+            # streamed sentences are emitted during generation, before
+            # this note exists, and the note was silently never spoken.
+            self._pending_speech_note = "\n\n".join(appended)
         return "\n\n".join(parts)
 
     # -- Background tasks (talk while Lumin works) --
@@ -6926,6 +8651,12 @@ class LuminAgent:
         if _is_cloud_lock_value(model_name):
             # Cloud providers are not downloadable models — never pull.
             return f"{model_name} is a cloud provider, not a downloadable model — nothing to pull."
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026 deep audit): a model pull is a
+            # multi-GB network download — with the mode on it is
+            # refused/deferred with a plain note, never started.
+            return (f"Offline Mode is on, so I didn't download {model_name}. "
+                    f"Turn Offline Mode off and ask again and I'll pull it.")
         import urllib.request
         host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
         body = json.dumps({"name": model_name, "stream": False}).encode("utf-8")
@@ -6953,13 +8684,25 @@ class LuminAgent:
                 f"download. Check the name and try again.")
 
     def _search_results_relevant(self, results_text: str, query: str) -> bool:
-        """True when at least one retrieved snippet is actually about the
-        query (shares a content word with it). Result blocks all start
-        with "•"; the header line — which quotes the query back — is
-        ignored, so a page of junk can't pass by echoing the question.
-        When relevance can't be judged (no content words in the query,
-        or an unrecognized result format), the search counts as relevant:
-        the gate only blocks pages that are demonstrably off-topic.
+        """True when the retrieved snippets are actually about the query.
+        Result blocks all start with "•"; the header line — which quotes
+        the query back — is ignored, so a page of junk can't pass by
+        echoing the question. When relevance can't be judged (no content
+        words in the query, or an unrecognized result format), the search
+        counts as relevant: the gate only blocks pages that are
+        demonstrably off-topic.
+
+        A single-term query passes on that term, as before. A MULTI-term
+        query must do better (Dec 27, 2026): the page as a whole has to
+        cover at least two of the query's content words AND at least
+        half of them. One shared word proves nothing — Bing answered
+        "What's the price of a flight to Tokyo?" with Price Chopper
+        supermarkets, Price Industries and a dictionary entry for
+        "price": every block shared the generic word "price", none
+        mentioned flights or Tokyo, and the old any-one-word rule waved
+        the page through, so the key-terms retry never fired. The
+        distinctive terms (flight, Tokyo) have to show up, not just a
+        generic one.
         """
         try:
             from tools.registry import _search_content_words
@@ -6972,16 +8715,43 @@ class LuminAgent:
                   if b.strip().startswith("•")]
         if not blocks:
             return True
+        covered = set()
+        best_block_cover = 0
         for block in blocks:
             hay = set(re.findall(r"[a-z0-9]+", block.lower()))
-            if wanted & hay:
-                return True
-        return False
+            block_cover = wanted & hay
+            covered |= block_cover
+            best_block_cover = max(best_block_cover, len(block_cover))
+        if len(wanted) == 1:
+            return bool(covered)
+        # False-accept fix (Dec 27, 2026 deep audit): the aggregate
+        # union let a page pass when its words were scattered — one
+        # block about "flight" (an attendant story) and another about
+        # "Tokyo" (a drift-racing page) together "covered" a
+        # flights-to-Tokyo query without any single result being
+        # about it. At least ONE block must now cover two or more of
+        # the wanted terms by itself, on top of the aggregate rule.
+        return (
+            len(covered) >= 2
+            and len(covered) * 2 >= len(wanted)
+            and best_block_cover >= 2
+        )
+
+    # Generic fact-words: they name the KIND of fact wanted, never the
+    # topic. An engine treats a leading "price" as an entity (Price
+    # Chopper, Price Industries) and ignores the actual topic — live
+    # Bing, Dec 27, 2026: "price flight tokyo" returned supermarket and
+    # dictionary pages, "flight tokyo price" returned airlines. In a
+    # key-terms query these words are kept, but moved to the end.
+    _GENERIC_FACT_WORDS = ("price", "cost")
 
     def _search_key_terms(self, query: str) -> str:
         """Bare key-terms version of a question, for a retry search:
         content words only, in the order asked ("What's the capital of
-        Australia?" -> "capital australia")."""
+        Australia?" -> "capital australia") — except generic fact-words
+        ("price", "cost"), which move to the end so they can't poison
+        the query by leading it ("What's the price of a flight to
+        Tokyo?" -> "flight tokyo price")."""
         try:
             from tools.registry import _search_content_words
             wanted = _search_content_words(query)
@@ -6991,7 +8761,29 @@ class LuminAgent:
         for word in re.findall(r"[a-z0-9]+", str(query or "").lower()):
             if word in wanted and word not in terms:
                 terms.append(word)
-        return " ".join(terms)
+        head = [t for t in terms if t not in self._GENERIC_FACT_WORDS]
+        tail = [t for t in terms if t in self._GENERIC_FACT_WORDS]
+        return " ".join(head + tail)
+
+    @staticmethod
+    def _is_flight_search_intent(text: str) -> bool:
+        """True only for REAL flight-search intent (Dec 27, 2026 deep
+        audit): any sentence merely containing the word "flight" used
+        to become a flight search ("the flight of the bumblebee",
+        "flight attendant salary"). A flight word (word-boundaried)
+        must come with an intent signal — price/booking/ticket, a
+        from/to route, a search verb, or a route arrow."""
+        low = str(text or "").lower()
+        if not re.search(r"\b(?:flights?|airfare|airlines?|airport)\b", low):
+            return False
+        if "→" in low or "->" in low:
+            return True
+        return bool(re.search(
+            r"\b(?:price|cost|cheap|cheapest|book|booking|tickets?|fares?|"
+            r"from|search|find|show|get|buy|schedule|depart|departure|"
+            r"arrive|arrival|fly|nonstop|round\s*trip|one\s*way|research)\b",
+            low,
+        ))
 
     def _handle_grounded_research_query(self, query: str, active_model: str) -> str:
         """
@@ -7013,6 +8805,20 @@ class LuminAgent:
         if self._is_weather_query(query):
             return self._handle_weather_query(query)
 
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026): no web search runs at all —
+            # the plain offline honesty line, exactly as a genuinely
+            # offline machine answers, naming the mode as the reason.
+            return (
+                f"### I can't verify this offline\n\n"
+                f"Offline Mode is on, so I didn't run a web search for "
+                f"**'{query}'** and I won't guess at an answer — facts, "
+                f"dates, and prices are exactly the kind of thing I get "
+                f"wrong when I make them up.\n\n"
+                f"Turn Offline Mode off and ask me again and I'll search "
+                f"for it and cite the sources."
+            )
+
         if self._is_temporal_historical_query(str(query).lower(), str(query)):
             return self._handle_temporal_historical_research_query(query, active_model)
 
@@ -7020,10 +8826,7 @@ class LuminAgent:
         # Detect flight intent BEFORE the research/flight prefix is
         # stripped, so "Flight research Denver → Tokyo" still counts as a
         # flight query after "flight research" is removed.
-        is_flight_query = bool(re.search(
-            r"\bflight(s)?\b|\bairport\b|\bairfare\b|\bairline\b",
-            clean_search_q, re.IGNORECASE,
-        ))
+        is_flight_query = self._is_flight_search_intent(clean_search_q)
         clean_search_q = re.sub(r"^(?:please\s+)?(?:flight\s+research|research|search|find|look\s+up)\s+(?:for\s+)?", "", clean_search_q, flags=re.IGNORECASE).strip()
         clean_search_q = clean_search_q.replace("→", " to ").replace("->", " to ").replace("=>", " to ")
         clean_search_q = re.sub(r"\s+", " ", clean_search_q).strip()
@@ -7045,6 +8848,16 @@ class LuminAgent:
 
         if is_flight_query and "flight" not in clean_search_q.lower():
             clean_search_q = f"flights from {clean_search_q}"
+
+        # Offline Mode can be switched on MID-research (Medium, audit):
+        # re-check before every egress instead of trusting the entry
+        # check, and stop searching the moment it is on.
+        if self._offline_mode_enabled():
+            print(">>> [OFFLINE MODE]: Research stopped — Offline Mode was switched on.")
+            flush_stdout()
+            return ("Offline Mode is on, so I can't search the web right now. "
+                    "Turn Offline Mode off and ask again, or ask me something "
+                    "I can answer from what I already know.")
 
         print(f">>> [RESEARCH PIPELINE]: Executing grounded search retrieval for query: '{clean_search_q}'...")
         flush_stdout()
@@ -7070,7 +8883,7 @@ class LuminAgent:
         if search_status == "success" and succeeded_text and "Retrieved" in succeeded_text:
             if not self._search_results_relevant(succeeded_text, query):
                 retry_q = self._search_key_terms(query)
-                if retry_q and retry_q.lower() != clean_search_q.lower():
+                if retry_q and retry_q.lower() != clean_search_q.lower() and not self._offline_mode_enabled():
                     print(f">>> [RESEARCH PIPELINE]: First results were off-topic; retrying with key terms: '{retry_q}'...")
                     flush_stdout()
                     try:
@@ -7130,8 +8943,10 @@ class LuminAgent:
                 else:
                     cloud_text, cloud_err = self._call_cloud_brain(grounded_prompt, effective_system)
                     if cloud_text:
+                        cloud_text = self._guard_summary_dump(
+                            self._clean_response_text(cloud_text), query, active_model)
                         return self._append_cloud_note(
-                            f"{self._clean_response_text(cloud_text)}\n\n{self._cloud_brain_label()}"
+                            f"{cloud_text}\n\n{self._cloud_brain_label()}"
                         )
                     self._cloud_brain_note = self._cloud_brain_failed_note(cloud_err)
             try:
@@ -7142,7 +8957,8 @@ class LuminAgent:
                         model=active_model
                     )
                     if model_synth and len(model_synth.strip()) > 30:
-                        return self._append_cloud_note(self._clean_response_text(model_synth.strip()))
+                        return self._append_cloud_note(self._guard_summary_dump(
+                            self._clean_response_text(model_synth.strip()), query, active_model))
             except Exception as e:
                 logger.warning(f"Grounded research model synthesis failed: {e}")
 
@@ -7223,8 +9039,8 @@ class LuminAgent:
                             "*Note: I couldn't reach the web for this one, so this is from my own knowledge — "
                             "not a live lookup. If you need a verified answer with sources, go online and ask me again.*"
                         )
-                    return (
-                        f"{self._clean_response_text(knowledge_answer.strip())}\n\n"
+                    return self._append_cloud_note(
+                        f"{self._guard_summary_dump(self._clean_response_text(knowledge_answer.strip()), query, active_model)}\n\n"
                         f"{knowledge_note}"
                     )
         except Exception as e:
@@ -7235,7 +9051,7 @@ class LuminAgent:
             "the search results that came back were about something else entirely"
             if search_irrelevant else "no search results came back"
         )
-        return (
+        return self._append_cloud_note(
             f"### I don't know — and I won't guess\n\n"
             f"I couldn't look up **'{clean_search_q}'** ({lookup_note}) and I don't have a reliable answer from my own knowledge either.\n\n"
             f"Go online and ask me again and I'll search for it and cite the sources."
@@ -7631,7 +9447,6 @@ class LuminAgent:
                 f"  GPU / VRAM:              {gpu_str}\n"
                 f"  Active locked model:     {self._model_lock_display()}\n"
                 f"  Custom System Prompt:    {sys_prompt_st}\n"
-                f"  Router suggestions:      {self.router_suggestions}\n"
                 f"  Auto-approve tasks:      {cfg.get('auto_approve', False)}\n"
                 f"  Auto-destructive tasks:  {cfg.get('auto_approve_destructive', False)}\n"
                 f"  Unrestricted sandboxing: {cfg.get('unrestricted_mode', False)}\n"
@@ -7763,6 +9578,16 @@ class LuminAgent:
             return f"Current TTS Mode: {getattr(self, 'tts_mode', 'full').upper()} (TTS Enabled: {self.tts_enabled}). Options: 'tts full', 'tts short', 'tts off'."
 
         if low == "voice list":
+            if self._offline_mode_enabled():
+                # Offline Mode (Dec 27, 2026 deep audit): the voice
+                # list comes from Microsoft's servers — listing voices
+                # is egress, so with the mode on it is not fetched.
+                return (
+                    "Offline Mode is on, so I didn't fetch the voice list — "
+                    "it comes from Microsoft's Edge-TTS servers. Your local "
+                    "Piper voices still work. Turn Offline Mode off to see "
+                    "the full list."
+                )
             # Programmatically retrieve every single language and TTS audio voice available
             import asyncio
             import edge_tts
@@ -7890,7 +9715,11 @@ class LuminAgent:
                         matched = v
                         break
 
-            if not matched and TTS_AVAILABLE:
+            if not matched and TTS_AVAILABLE and not self._offline_mode_enabled():
+                # The dynamic voice lookup is a network call to
+                # Microsoft — skipped entirely under Offline Mode
+                # (Dec 27, 2026 deep audit); the static map above and
+                # the raw name still apply.
                 try:
                     import asyncio
                     import edge_tts
@@ -8190,7 +10019,22 @@ class LuminAgent:
             
         audio_data = sr.AudioData(samples.tobytes(), 16000, 2)
         recognizer = sr.Recognizer()
-        
+
+        # Google STT disclosure (Dec 27, 2026 re-audit): terminal
+        # voice input is transcribed by GOOGLE's cloud speech
+        # service — the audio leaves this machine. That was never
+        # stated anywhere the user would see it. Say it plainly,
+        # once per session, before the first transcription; and
+        # under Offline Mode don't make the call at all.
+        if self._offline_mode_enabled():
+            print("  [System]: Offline Mode is on, so voice input is paused — the speech-to-text service it uses is online. Type instead, or turn Offline Mode off.")
+            flush_stdout()
+            return ""
+        if not getattr(self, "_google_stt_disclosed", False):
+            self._google_stt_disclosed = True
+            print("  [Voice input]: Heads-up — voice input is transcribed by Google's online speech service, so your voice audio is sent to Google to turn into text. It is not transcribed on this computer.")
+            flush_stdout()
+
         try:
             text = recognizer.recognize_google(audio_data)
             # Collapse an STT-doubled utterance (fragment + full
@@ -8292,6 +10136,12 @@ class LuminAgent:
     def _generate_edge_tts_audio(self, text: str, voice: str, output_path: str) -> bool:
         """Generates audio using edge-tts Python SDK or CLI fallback with preferred voice."""
         if not TTS_AVAILABLE:
+            return False
+        if self._offline_mode_enabled():
+            # Offline Mode (Dec 27, 2026 deep audit C8): Edge-TTS sends
+            # the answer text to Microsoft — with the mode on, this
+            # path is never taken, under any engine setting.
+            logger.debug("Edge-TTS skipped: Offline Mode is on.")
             return False
 
         clean_text = sanitize_text_for_tts(text)
@@ -8434,16 +10284,21 @@ class LuminAgent:
         they would be noise on the console."""
         return os.environ.get("LUMIN_WEB_UI") == "1"
 
-    def _emit_speech_for_text(self, text) -> None:
+    def _emit_speech_for_text(self, text, final: bool = True) -> None:
         """Emits a finished reply's sentences as [SPEECH] events so
         the web UI can synthesize them one at a time. Applies the
         same never-speak-meta gating as play_speech_response; the UI
         makes the final speak/no-speak decision (auto-play, TTS mode)
         exactly as it does for whole-reply playback today. Silent on
         failure — speech is an early preview of the printed answer,
-        never a requirement."""
+        never a requirement. With final=False the sentences are
+        emitted WITHOUT the closing done event — the caller is
+        appending speech to an already-streamed turn (V-N1: the
+        post-generation note tail) and emits done itself."""
         try:
             if not self._speech_events_enabled():
+                return
+            if self.is_cancelled():
                 return
             if not isinstance(text, str):
                 text = _tool_result_to_display(text)
@@ -8459,7 +10314,7 @@ class LuminAgent:
                 if sentence:
                     emit_speech_sentence(sentence)
                     spoken_any = True
-            if spoken_any:
+            if spoken_any and final:
                 emit_speech_done()
         except Exception as e:
             logger.debug(f"Speech sentence emission failed: {e}")
@@ -8505,14 +10360,24 @@ class LuminAgent:
     def _generate_with_speech_stream(self, prompt, system_instruction,
                                      model, image_path=None,
                                      stream_ok=True) -> str:
-        """Streams a main-lane generation, emitting [SPEECH] sentences
-        as they complete, and returns the full response text with
-        placeholder resolution applied — the same contract as
-        generate_content(). If the stream fails before any speech
-        went out, the exception propagates to the caller's existing
-        fallback path; if speech already went out, the accumulated
-        text is the answer (switching brains mid-answer would speak
-        one reply and print another)."""
+        """Streams a main-lane generation and returns the full
+        response text with placeholder resolution applied — the same
+        contract as generate_content().
+
+        Speech is BUFFERED, never live (Dec 27, 2026 deep audit C5):
+        this used to emit each sentence the moment it completed, but
+        the post-generation guards (identity blurb, meta-summary) run
+        AFTER generation and can replace the whole answer — the user
+        HEARD the discarded draft and never heard the corrected one.
+        Sentences now collect in `pending` while the text streams;
+        at end of stream they are released only when the finished
+        text provably passes every guard that could replace it on
+        this lane (the guards use these same detectors, so a pass
+        here is a pass there). Guard-shaped text releases NOTHING:
+        the caller's guard regenerates, and the tail path speaks the
+        final, guard-approved text instead. If the stream fails,
+        nothing was spoken, so the exception propagates to the
+        caller's existing fallback path."""
         splitter = SentenceSplitter()
         pending = []
         accumulated = ""
@@ -8536,18 +10401,6 @@ class LuminAgent:
                 return None
             return text
 
-        def drain_pending(force: bool = False):
-            nonlocal emitted
-            if suppressed:
-                return
-            if not force and self._could_still_be_identity_blurb(accumulated):
-                return
-            while pending:
-                sentence = clean_for_speech(pending.pop(0))
-                if sentence:
-                    emit_speech_sentence(sentence)
-                    emitted = True
-
         try:
             for chunk in self.ollama_client.generate_stream(
                 prompt=prompt,
@@ -8558,6 +10411,13 @@ class LuminAgent:
                 if not chunk:
                     continue
                 accumulated += chunk
+                if self.is_cancelled():
+                    # Hang-up / cancel mid-generation (Dec 27, 2026
+                    # deep audit): stop consuming the stream at once —
+                    # no more text, and nothing buffered is spoken.
+                    suppressed = True
+                    pending = []
+                    break
                 if not stream_ok or suppressed:
                     continue
                 if any(m in accumulated.lower()
@@ -8570,19 +10430,15 @@ class LuminAgent:
                     continue
                 if len(speakable) < fed:
                     # The speakable view shrank (a [RESPONSE] marker
-                    # rewrote the prefix). Restart the splitter when
-                    # nothing was spoken yet; otherwise stop speaking
-                    # for this turn rather than risk a mismatch.
-                    if emitted:
-                        suppressed = True
-                        continue
+                    # rewrote the prefix). Nothing has been spoken
+                    # (speech is buffered), so simply restart the
+                    # splitter on the corrected prefix.
                     splitter = SentenceSplitter()
                     fed = 0
                 new_text = speakable[fed:]
                 fed = len(speakable)
                 if new_text:
                     pending.extend(splitter.feed(new_text))
-                drain_pending()
         except Exception:
             if not emitted:
                 raise
@@ -8592,13 +10448,24 @@ class LuminAgent:
 
         if stream_ok and not suppressed:
             pending.extend(splitter.flush())
-            # The tail is only spoken when the identity-blurb guard
-            # provably cannot fire on the finished text; otherwise the
-            # sentences wait and the tail path speaks the final,
-            # guard-approved text instead.
-            if not self._could_still_be_identity_blurb(accumulated):
-                drain_pending(force=True)
+            # Release the buffer only when the finished text passes
+            # the same detectors the post-generation guards apply —
+            # identity blurb and meta-summary. Guard-shaped text
+            # speaks nothing here; the guard's replacement is spoken
+            # by the tail path from the final text.
+            guard_shaped = (
+                self._looks_like_identity_blurb(accumulated)
+                or self._could_still_be_identity_blurb(accumulated)
+                or self._looks_like_meta_summary(accumulated)
+            )
+            if guard_shaped:
+                pending = []
             else:
+                for sentence in pending:
+                    cleaned_sentence = clean_for_speech(sentence)
+                    if cleaned_sentence:
+                        emit_speech_sentence(cleaned_sentence)
+                        emitted = True
                 pending = []
 
         if emitted:
@@ -8682,6 +10549,10 @@ class LuminAgent:
         # to its display text at this boundary, before the regex work.
         if not isinstance(text, str):
             text = _tool_result_to_display(text)
+        if self.is_cancelled():
+            # Cancelled (hang-up) before speech started: the reply is
+            # never played aloud (Dec 27, 2026 deep audit).
+            return
         cfg = self.tool_registry._get_config()
         tts_mode = cfg.get("tts_mode", getattr(self, "tts_mode", "full"))
         if not getattr(self, "tts_enabled", True) or tts_mode == "off":
@@ -8747,12 +10618,38 @@ class LuminAgent:
                 self.local_tts.config = cfg
                 self.local_tts.engine_type = cfg.get("tts_engine", "auto")
                 self.local_tts.voice = cfg.get("tts_voice", "en_US-lessac-medium")
-                self.local_tts.allow_cloud = cfg.get("tts_allow_cloud_fallback", True)
+                self.local_tts.allow_cloud = cfg.get("tts_allow_cloud_fallback", False)
                 self.local_tts.auto_fallback = cfg.get("tts_auto_fallback", True)
+                if self._offline_mode_enabled():
+                    # Offline Mode (Dec 27, 2026 deep audit C8): the
+                    # agent's own TTS path never selects the cloud
+                    # Edge-TTS engine under "auto" (or "edge") while
+                    # the mode is on — local voices only, no cloud
+                    # fallback. (audio/local_tts.py is gated at its
+                    # own door too; this is the agent-side half.)
+                    self.local_tts.allow_cloud = False
+                    self.local_tts.auto_fallback = False
+                    if str(self.local_tts.engine_type).lower() in ("auto", "edge", "edge-tts", "edge_tts"):
+                        self.local_tts.engine_type = "piper"
 
                 success = self.local_tts.speak_text(cleaned_text, tts_cache=self.tts_cache)
                 if not success:
                     logger.debug("LocalTTSEngine synthesis did not complete or failed.")
+                    # Surface the reason ON SCREEN (Dec 27, 2026
+                    # re-audit V3): the engine records why speech
+                    # failed in get_last_speech_status() precisely so
+                    # a caller shows it — a failed speak used to be
+                    # debug-log only, so a bad config pairing made
+                    # speech silently dead. The terminal user sees
+                    # this line; it is never spoken itself.
+                    try:
+                        _status = self.local_tts.get_last_speech_status()
+                        _reason = (_status or {}).get("reason") or ""
+                    except Exception:
+                        _reason = ""
+                    if _reason:
+                        print(f">>> [SPEECH NOT PLAYED] {_reason}")
+                        flush_stdout()
         except Exception as e:
             logger.error(f"Failed to play speech output: {e}")
         finally:
@@ -9163,6 +11060,7 @@ class LuminAgent:
         """Standard pipeline: retrieve memory context, classify, route, execute, and respond."""
         self._refresh_force_model_from_config()
         self._refresh_cloud_brain_config_from_config()
+        self._refresh_offline_mode_from_config()
         self._refresh_assistant_name_from_config()
         query = query.strip() if isinstance(query, str) else str(query)
         if not query:
@@ -9188,6 +11086,27 @@ class LuminAgent:
         self._active_query = original_user_query
         # Speech streaming state is per-turn (Dec 22, 2026).
         self._turn_speech_streamed = False
+        # Routing/cloud note lifecycle (Dec 27, 2026 deep audit): a
+        # note belongs to the turn that created it, exactly once.
+        # Notes were previously left pending when a turn returned
+        # through a lane that never appended them, then leaked onto
+        # the NEXT turn's answer (or vanished). Any note still
+        # pending at the start of a turn is stale by definition —
+        # clear it here; this turn's routing sets its own.
+        self._routing_note = None
+        self._cloud_brain_note = None
+        self._pending_speech_note = None
+        # Weather place memory ends on topic change (Dec 27, 2026
+        # re-audit R-N2): a turn that is neither a weather question
+        # nor a weather follow-up shape clears the remembered place,
+        # so a later "and tomorrow?" can't silently reuse a city
+        # from an unrelated, finished conversation.
+        if getattr(self, "_last_weather_place", None) \
+                and not self._is_weather_followup_query(original_user_query) \
+                and not self._is_weather_query(original_user_query):
+            self._last_weather_place = None
+            self._last_weather_place_at = None
+        self._last_regen_model = None
 
         # The deterministic matchers' view of this turn (Dec 18,
         # 2026): one pair of wrapping quotes stripped, so a pasted
@@ -9524,7 +11443,7 @@ class LuminAgent:
                 # Fetch routing model for coding/reasoning
                 self.local_models = self._fetch_local_models()
                 if not self.local_models:
-                    print("[Model Warning] No Ollama models installed. Run: ollama pull llama3.2:3b")
+                    print(f"[Model Warning] {self._no_local_models_message()}")
                     flush_stdout()
                     return analysis_result
 
@@ -9629,6 +11548,14 @@ class LuminAgent:
 
                     print(f"[Attachment: {f_name}] Processed")
                     flush_stdout()
+
+            if image_path:
+                # The upload was parsed before this question existed;
+                # if no vision model was installed at parse time, its
+                # stored content is the no-vision admission. Auto-pull
+                # vision capability now and store the real description
+                # before any context is built from the admission.
+                self._heal_image_attachment(image_path, processed_records)
 
             if processed_records:
                 attachments_context = self.upload_pipeline.format_ai_context(processed_records)
@@ -9901,6 +11828,13 @@ class LuminAgent:
                 workspace_files = self.upload_pipeline.search_workspace(query=original_user_query, limit=fetch_limit)
                 if not workspace_files:
                     workspace_files = self.upload_pipeline.get_recent_uploads(limit=fetch_limit)
+                # Only regular FILES are documents: the pipeline's own
+                # workspace subdirectories (e.g. its pdf_renders cache)
+                # must never be treated as an uploaded document.
+                workspace_files = [
+                    wf for wf in workspace_files
+                    if getattr(wf, "file_path", "") and os.path.isfile(wf.file_path)
+                ]
 
             if workspace_files:
                 if len(workspace_files) == 1 and (workspace_files[0].error or workspace_files[0].status in ("error", "corrupted", "rejected", "quarantined")):
@@ -10262,6 +12196,7 @@ class LuminAgent:
                             best_reasoning_model = r_mod
                             break
                     if best_reasoning_model:
+                        self._note_model_override(active_model, best_reasoning_model, "video transcription analysis")
                         active_model = best_reasoning_model
                         client_type = "ollama"
                         print(f">>> [AUDIO ROUTING]: Temporarily switching to reasoning model '{active_model}' for video transcription analysis.")
@@ -10276,9 +12211,14 @@ class LuminAgent:
                         print(f">>> [VISION OVERRIDE]: Keeping user locked model '{self.force_model}' with file '{os.path.basename(self.last_analyzed_file)}'.")
                     flush_stdout()
                 else:
-                    # Vision/Video route: Vision model
+                    # Vision/Video route: Vision model (auto-pulled
+                    # when none is installed — the user just shows a
+                    # picture, they never manage models).
                     best_vision_model = self._get_best_vision_model()
+                    if not best_vision_model:
+                        best_vision_model = self._ensure_vision_capability()
                     if best_vision_model:
+                        self._note_model_override(active_model, best_vision_model, "vision follow-up")
                         active_model = best_vision_model
                         client_type = "ollama"
                         if has_previous_image:
@@ -10287,7 +12227,7 @@ class LuminAgent:
                             print(f">>> [VISION OVERRIDE]: Temporarily switching to best vision model '{active_model}' with file '{os.path.basename(self.last_analyzed_file)}'.")
                         flush_stdout()
                     else:
-                        print(f">>> [VISION DEGRADATION]: Relying on enhanced local image visual analysis engine.")
+                        print(f">>> [VISION DEGRADATION]: No vision model available — the stored image description (or a plain can't-view-it admission) is all this turn has.")
                         flush_stdout()
                 
             elif (has_doc_followup or has_vision_followup) and has_previous_file:
@@ -10304,6 +12244,7 @@ class LuminAgent:
                             break
                     
                     if best_reasoning_model:
+                        self._note_model_override(active_model, best_reasoning_model, "file/document follow-up")
                         active_model = best_reasoning_model
                         client_type = "ollama"
                         print(f">>> [REASONING OVERRIDE]: Temporarily switching to stronger reasoning model '{active_model}' for file/document follow-up.")
@@ -10324,7 +12265,10 @@ class LuminAgent:
                 flush_stdout()
             else:
                 best_vis = self._get_best_vision_model()
+                if not best_vis:
+                    best_vis = self._ensure_vision_capability()
                 if best_vis:
+                    self._note_model_override(active_model, best_vis, "scanned/image-heavy PDF")
                     active_model = best_vis
                     client_type = "ollama"
                     print(f">>> [SCANNED PDF ROUTER]: Scanned/image-heavy PDF detected. Routing to vision model '{active_model}'.")
@@ -10336,6 +12280,7 @@ class LuminAgent:
             else:
                 best_doc = self._get_best_document_model()
                 if best_doc:
+                    self._note_model_override(active_model, best_doc, "document analysis")
                     active_model = best_doc
                     client_type = "ollama"
                     print(f">>> [TEXT PDF ROUTER]: Text-based PDF/document detected. Routing to document model '{active_model}'.")
@@ -10377,6 +12322,15 @@ class LuminAgent:
                 "context above (USER.md). State the facts plainly — "
                 "do NOT narrate, summarize, or describe this "
                 "conversation, and do not repeat earlier answers.")
+            # Fresh-install honesty (Dec 27, 2026 deep audit): when
+            # the profile states NO name, the model lane used to
+            # INVENT one for "what's my name?". The Dec 18 fallthrough
+            # contract keeps the question on the model lane, so the
+            # ban travels with the turn: the model must say it
+            # doesn't know yet — never a guessed name.
+            name_clause = self._personal_name_unknown_clause()
+            if name_clause:
+                personal_directive = f"{personal_directive} {name_clause}"
             if doc_sys_ext:
                 doc_sys_ext = f"{doc_sys_ext}\n\n{personal_directive}"
             else:
@@ -10421,11 +12375,20 @@ class LuminAgent:
                 memories_context, history_context, active_model,
             )
             if cloud_reply is not None:
+                cloud_reply = self._guard_summary_dump(
+                    cloud_reply, original_user_query, active_model)
+                # C4/V-N2 (Dec 27, 2026 re-audit): append any pending
+                # note (the guard's adoption sets one when it re-wrote
+                # the answer) so it reaches THIS answer instead of
+                # leaking into the next turn, and speak through the
+                # note-rescue path — the old raw star-strip deleted
+                # heads-up notes from speech on this lane.
+                cloud_reply = self._append_cloud_note(cloud_reply)
                 print(f"Agent Response: {cloud_reply}")
                 flush_stdout()
                 self._emit_speech_for_text(cloud_reply)
                 self.play_speech_response(
-                    re.sub(r"\*[^*]*\*", "", cloud_reply)
+                    rescue_speech_notes(cloud_reply)
                 )
                 try:
                     self.memory_manager.add_context("user", original_user_query)
@@ -10453,11 +12416,17 @@ class LuminAgent:
                 memories_context, history_context, active_model,
             )
             if cloud_reply is not None:
+                cloud_reply = self._guard_summary_dump(
+                    cloud_reply, original_user_query, active_model)
+                # C4/V-N2 (Dec 27, 2026 re-audit): same note handling
+                # as the deep cloud lane above — append pending notes
+                # to THIS answer, speak through the rescue path.
+                cloud_reply = self._append_cloud_note(cloud_reply)
                 print(f"Agent Response: {cloud_reply}")
                 flush_stdout()
                 self._emit_speech_for_text(cloud_reply)
                 self.play_speech_response(
-                    re.sub(r"\*[^*]*\*", "", cloud_reply)
+                    rescue_speech_notes(cloud_reply)
                 )
                 try:
                     self.memory_manager.add_context("user", original_user_query)
@@ -10467,6 +12436,25 @@ class LuminAgent:
                 return cloud_reply
             if cloud_note:
                 self._cloud_brain_note = cloud_note
+
+        # Governor-denied vision seam (Dec 27, 2026 deep audit): when
+        # the Resource Governor forbids vision on this machine, every
+        # routing path above degrades to a text model — and the image
+        # was still handed to that blind text model, which answered
+        # as if it could see. When the governor denies vision, an
+        # image turn ends here with the honest can't-see admission;
+        # the image is never passed to a text-only model.
+        if image_path and not self._vision_permitted_by_governor():
+            admission = vision_unavailable_text(os.path.basename(image_path))
+            print(f"Agent Response: {admission}")
+            flush_stdout()
+            self.play_speech_response(admission)
+            try:
+                self.memory_manager.add_context("user", original_user_query)
+                self.memory_manager.add_context("ai", str(admission))
+            except Exception:
+                pass
+            return admission
 
         if not self.local_models:
             self.local_models = self._fetch_local_models()
@@ -10514,7 +12502,7 @@ class LuminAgent:
                 response_text = extracted_video_data
                 agent_result = AgentResult(status="success", completed=["Extracted video keyframe analysis"], output=response_text)
             else:
-                print("[Model Warning] No Ollama models installed. Run: ollama pull llama3.2:3b")
+                print(f"[Model Warning] {self._no_local_models_message()}")
                 print("[Action Engine] Routing request directly to Action Engine fallback...")
                 flush_stdout()
                 fb_text = self._handle_general_action_fallback(original_user_query)
@@ -10579,6 +12567,7 @@ class LuminAgent:
                     print(f"[Model Error] Attempting robust auto-recovery fallback to model: '{fallback_model}'...")
                     flush_stdout()
                     try:
+                        picked_model = active_model
                         response_text = self.ollama_client.generate_content(
                             prompt=full_prompt,
                             system_instruction=effective_system,
@@ -10586,6 +12575,13 @@ class LuminAgent:
                             image_path=image_path
                         )
                         active_model = fallback_model
+                        # No silent swaps (Dec 27, 2026 audit B3): the
+                        # picked model errored and a different model
+                        # wrote this answer — the user is told, via the
+                        # same routing-note channel as router fallbacks.
+                        self._routing_note = (
+                            f"Heads-up: {picked_model} hit an error, so {fallback_model} answered instead."
+                        )
                         agent_result = AgentResult(status="success", completed=[f"Generated content using fallback model '{fallback_model}'"], output=response_text)
                     except Exception as fallback_err:
                         logger.error(f"Fallback model '{fallback_model}' generation failed: {fallback_err}")
@@ -10597,7 +12593,7 @@ class LuminAgent:
                         response_text = fb_text
                 else:
                     logger.warning("No alternative Ollama models available for fallback")
-                    print(f"[Model Error] No Ollama models installed. Run: ollama pull llama3.2:3b")
+                    print(f"[Model Error] {self._no_local_models_message()}")
                     print(f"[Action Engine] Routing request to Action Engine fallback...")
                     flush_stdout()
                     fb_text = self._handle_general_action_fallback(original_user_query)
@@ -10706,7 +12702,7 @@ class LuminAgent:
                     agent_result["output"] = response_text
                     agent_result["status"] = "success"
             elif image_path and os.path.exists(image_path) and hasattr(self, "tool_registry"):
-                fallback_desc = self.tool_registry.execute_tool("describe_image", image_path)
+                fallback_desc = self._describe_image_for_turn(image_path)
                 if fallback_desc:
                     response_text = fallback_desc
                     if isinstance(agent_result, AgentResult):
@@ -10742,6 +12738,7 @@ class LuminAgent:
             recovered = self._regenerate_after_identity_blurb(original_user_query, active_model)
             if recovered:
                 response_text = recovered
+                active_model = self._adopt_regenerated_answer(active_model)
                 if isinstance(agent_result, AgentResult):
                     agent_result["output"] = response_text
 
@@ -10753,34 +12750,56 @@ class LuminAgent:
         # retry is always delivered as-is, never re-guarded).
         story_regen_used = False
 
-        # Meta-summary guard (Dec 17, 2026): a creative-writing turn
-        # must be answered with the piece itself, never a report
-        # about it. The installed build's first persona test came
-        # back as a "CONVERSATIONAL UPDATE / STORY SUMMARY" document
-        # — headers and third-person notes on "the user" and "the
-        # AI", no story at all — and TTS read it aloud. Scoped to
-        # creative-writing turns only, and skipped when the user
-        # actually asked for a summary or an outline, so legitimate
-        # summarization features elsewhere are untouched: on a
-        # meta-shaped creative answer, regenerate ONCE on dolphin3
-        # with the reinforced directive and deliver the retry.
-        if response_text and task in ("writing", "uncensored_writing") \
+        # Meta-summary guard (Dec 17, 2026; widened Dec 27, 2026): a
+        # turn must be answered with the answer itself, never a report
+        # about the conversation. The installed build's first persona
+        # test came back as a "CONVERSATIONAL UPDATE / STORY SUMMARY"
+        # document — headers and third-person notes on "the user" and
+        # "the AI", no story at all — and TTS read it aloud. It was
+        # first scoped to creative-writing turns, but on Dec 27 a deep
+        # meaning-of-life question carried by the weak 3B came back as
+        # a "CONVERSATION SUMMARY UPDATE" with invented open questions
+        # — the same failure shape on an 'other' task the writing-only
+        # scope never checked. The guard now covers EVERY generation
+        # task, still skipped when the user actually asked for a
+        # summary or an outline, so legitimate summarization features
+        # are untouched: writing turns regenerate on dolphin3 with the
+        # story directive; other turns regenerate on the active model
+        # with a direct-answer directive. One regeneration per turn,
+        # shared with the persona guard below.
+        if response_text \
                 and not any(w in (original_user_query or "").lower()
                             for w in ("summarize", "summary", "outline")) \
                 and self._looks_like_meta_summary(response_text):
             story_regen_used = True
-            print(">>> [STORY GUARD]: First answer was a summary about the story, not the story itself — regenerating once on dolphin3.")
-            flush_stdout()
-            recovered = self._regenerate_after_meta_summary(
-                original_user_query, task,
-                persona=self._extract_story_persona(original_user_query),
-            )
-            if recovered:
+            if task in ("writing", "uncensored_writing"):
+                print(">>> [STORY GUARD]: First answer was a summary about the story, not the story itself — regenerating once on dolphin3.")
+                flush_stdout()
+                recovered = self._regenerate_after_meta_summary(
+                    original_user_query, task,
+                    persona=self._extract_story_persona(original_user_query),
+                )
+            else:
+                print(">>> [SUMMARY GUARD]: First answer was a summary about the conversation, not an answer — regenerating once.")
+                flush_stdout()
+                recovered = self._regenerate_after_meta_summary_general(
+                    original_user_query, active_model,
+                )
+            if recovered and not self._looks_like_meta_summary(recovered):
                 response_text = recovered
+                active_model = self._adopt_regenerated_answer(active_model)
                 if isinstance(agent_result, AgentResult):
                     agent_result["output"] = response_text
-                if self._looks_like_meta_summary(recovered):
-                    logger.warning("Meta-summary guard: the regeneration also came back summary-shaped; delivering it rather than the original.")
+            else:
+                # Fail closed (Dec 27, 2026 re-audit R-N3): the guard
+                # used to deliver the dump anyway when the retry came
+                # back empty or summary-shaped. A dump is never an
+                # answer — the user gets the honest failure line.
+                logger.warning("Meta-summary guard: regeneration yielded nothing usable; failing closed instead of delivering the dump.")
+                self._last_regen_model = None
+                response_text = self._SUMMARY_GUARD_FAILURE_LINE
+                if isinstance(agent_result, AgentResult):
+                    agent_result["output"] = response_text
 
         # Persona guard (Dec 17, 2026, second retest): a persona
         # turn must be TOLD by the persona, never narrated about
@@ -10805,6 +12824,7 @@ class LuminAgent:
                     original_user_query, task, _persona)
                 if recovered:
                     response_text = recovered
+                    active_model = self._adopt_regenerated_answer(active_model)
                     if isinstance(agent_result, AgentResult):
                         agent_result["output"] = response_text
                     if self._looks_like_persona_displaced(recovered, _persona):
@@ -10824,7 +12844,12 @@ class LuminAgent:
         display_response = self._append_cloud_note(display_response)
 
         # Create vocal response for TTS playback
-        cleaned_response = display_response
+        # Swap/fallback heads-up notes are part of the answer and ARE
+        # spoken (Dec 27, 2026 deep audit C6): the note rides in the
+        # display text as an italic span, and the star-span strip
+        # below used to delete it whole, so spoken answers never
+        # carried the disclosure. Rescue the note's words first.
+        cleaned_response = rescue_speech_notes(display_response)
 
         # Remove visualizer narrations and stage directions
         cleaned_response = re.sub(r'\[Visualizer[^]]*\]', '', cleaned_response, flags=re.IGNORECASE)
@@ -10853,11 +12878,23 @@ class LuminAgent:
         # first sentence instead of after whole-reply synthesis.
         if getattr(self, "_turn_speech_streamed", False):
             if self._speech_events_enabled():
+                # V-N1 (Dec 27, 2026 re-audit): the streamed sentences
+                # were emitted during generation, BEFORE any
+                # post-generation note (swap/fallback heads-up) was
+                # appended to the display text — so on streamed turns
+                # the note was never spoken at all. Speak the rescued
+                # note now, as the tail, then close the stream.
+                pending_note = getattr(self, "_pending_speech_note", None)
+                self._pending_speech_note = None
+                if pending_note:
+                    self._emit_speech_for_text(
+                        rescue_speech_notes(pending_note), final=False)
                 try:
                     emit_speech_done()
                 except Exception:
                     pass
         else:
+            self._pending_speech_note = None
             self._emit_speech_for_text(cleaned_response)
         self.play_speech_response(cleaned_response)
         return agent_result
@@ -10979,166 +13016,116 @@ class LuminAgent:
         finally:
             self.cleanup()
 
-    # ── Universal File Analysis Sub-processors (Helpers) ────────────────────
-    def _extract_pdf_native_text(self, file_path: str, max_pages: int) -> list[tuple[int, str]]:
-        """Native pure-Python PDF stream and text extraction fallback."""
-        try:
-            with open(file_path, "rb") as f:
-                data = f.read()
+    # ── Universal File Analysis (single parsing door) ─────────────────────
+    # CONSOLIDATION (deep audit, High #19): the UploadPipeline is the ONE
+    # parsing door. The agent used to carry private parser copies for
+    # PDF/DOCX/XLSX/PPTX/archives/text/binary that drifted from the
+    # pipeline (and carried stale missing-library claims). Those
+    # copies are deleted; everything below delegates to
+    # self.upload_pipeline.process_file and only FORMATS its output.
 
-            streams = re.findall(rb'stream[\r\n]+(.*?)[\r\n]+endstream', data, re.DOTALL)
-            text_parts = []
-            for s in streams:
-                decompressed = s
-                try:
-                    decompressed = zlib.decompress(s)
-                except Exception:
-                    pass
+    def _get_upload_pipeline(self):
+        """The agent's upload pipeline, lazy-initialized exactly the way
+        __init__ builds it when a bare-constructed agent (tests) lacks
+        one."""
+        pipe = getattr(self, "upload_pipeline", None)
+        if pipe is None:
+            from core.upload_pipeline import UploadPipeline
+            pipe = UploadPipeline(
+                config=getattr(self, "config", {}),
+                tool_registry=getattr(self, "tool_registry", None),
+                resource_governor=getattr(self, "resource_governor", None),
+            )
+            self.upload_pipeline = pipe
+            registry = getattr(self, "tool_registry", None)
+            if registry is not None:
+                registry.upload_pipeline = pipe
+                if getattr(registry, "resource_governor", None) is None:
+                    registry.resource_governor = getattr(
+                        self, "resource_governor", None)
+        return pipe
 
-                tj_matches = re.findall(rb'\((.*?)\)\s*Tj', decompressed)
-                for m in tj_matches:
-                    decoded = m.decode("utf-8", errors="ignore").strip()
-                    if decoded and len(decoded) > 1:
-                        text_parts.append(decoded)
-
-                tj_arr_matches = re.findall(rb'\[(.*?)\]\s*TJ', decompressed, re.DOTALL)
-                for arr in tj_arr_matches:
-                    parts = re.findall(rb'\((.*?)\)', arr)
-                    line = "".join([p.decode("utf-8", errors="ignore") for p in parts if p]).strip()
-                    if line and len(line) > 1:
-                        text_parts.append(line)
-
-            if text_parts:
-                full_text = "\n".join(text_parts[:1000])
-                return [(1, full_text)]
-
-            raw_strings = re.findall(rb'\(([\w\s.,!?:;\-\'\"]{3,100})\)', data)
-            extracted = [s.decode("ascii", errors="ignore").strip() for s in raw_strings if len(s.strip()) > 3]
-            if extracted:
-                return [(1, "\n".join(extracted[:500]))]
-
-            return []
-        except Exception:
-            return []
-
-    def _analyze_pdf(self, file_path: str, max_pages: int) -> str:
-        num_pages = 0
-        title = "Unknown"
-        author = "Unknown"
-        page_texts = []
-        is_encrypted = False
-
-        # 1. Try PyMuPDF first - fast, accurate text blocks, tables, and metadata
-        try:
-            import pymupdf
-            doc = pymupdf.open(file_path)
-            if getattr(doc, "is_encrypted", False):
-                try:
-                    doc.authenticate("")
-                except Exception:
-                    is_encrypted = True
-
-            if not is_encrypted:
-                num_pages = len(doc)
-                if doc.metadata:
-                    title = doc.metadata.get("title") or "Unknown"
-                    author = doc.metadata.get("author") or "Unknown"
-
-                limit = min(num_pages, max_pages)
-                for i in range(limit):
-                    page = doc[i]
-                    p_components = []
-
-                    # Extract blocks
-                    text_blocks = page.get_text("blocks")
-                    if text_blocks:
-                        block_strs = [b[4].strip() for b in text_blocks if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()]
-                        if block_strs:
-                            p_components.append("\n\n".join(block_strs))
-                    else:
-                        t = page.get_text("text") or ""
-                        if t.strip():
-                            p_components.append(t.strip())
-
-                    # Extract tables
-                    try:
-                        tables = page.find_tables()
-                        if tables and getattr(tables, "tables", None):
-                            for t_idx, tab in enumerate(tables.tables, 1):
-                                tab_data = tab.extract()
-                                if tab_data:
-                                    tbl_lines = [f"\n[Table {t_idx}]:"]
-                                    for r in tab_data:
-                                        clean_r = [str(c).strip() if c is not None else "" for c in r]
-                                        tbl_lines.append("| " + " | ".join(clean_r) + " |")
-                                    p_components.append("\n".join(tbl_lines))
-                    except Exception:
-                        pass
-
-                    full_p_str = "\n\n".join(p_components).strip()
-                    if full_p_str:
-                        page_texts.append((i + 1, full_p_str))
-                    else:
-                        page_texts.append((i + 1, None))
-            doc.close()
-        except Exception:
-            pass
-
-        # 2. Fallback to pypdf if PyMuPDF failed or wasn't available
-        if not page_texts and PYPDF_OK and not is_encrypted:
+    def _format_pdf_report(self, file_path: str, meta, max_pages: int) -> str:
+        """FORMAT-ONLY adapter: renders the pipeline's parsed PDF
+        content in the established PDF Analysis report shape (claims,
+        metrics, page references). No parsing happens here — the text
+        comes from UploadPipeline.process_file."""
+        parsed = getattr(meta, "parsed_content", "") or ""
+        # A pipeline ERROR is final (Dec 27, 2026 re-audit F7): the
+        # formatter must never contradict or decorate it. The old
+        # code still printed the report header with an invented
+        # "Total Pages: 1" and appended a scanned/encrypted guess
+        # under the pipeline's honest error. An errored parse returns
+        # the pipeline's own words, alone.
+        if getattr(meta, "status", "") == "error":
+            err = getattr(meta, "error", None) or parsed.strip()
+            return (
+                f"### PDF Analysis: {os.path.basename(file_path)}\n\n"
+                f"{err}"
+            ).strip()
+        total_pages = 0
+        tm = re.search(r"total_pages=(\d+)", parsed)
+        if tm:
+            total_pages = int(tm.group(1))
+        # Split the pipeline's per-page sections ("--- Page N ---").
+        page_texts: list = []
+        parts = re.split(r"--- Page (\d+) ---\s*", parsed)
+        # parts: [prelude, num, text, num, text, ...]
+        for k in range(1, len(parts) - 1, 2):
             try:
-                reader = pypdf.PdfReader(file_path)
-                if getattr(reader, "is_encrypted", False):
-                    try:
-                        reader.decrypt("")
-                    except Exception:
-                        is_encrypted = True
-
-                if not is_encrypted:
-                    num_pages = len(reader.pages)
-                    meta = reader.metadata
-                    if meta:
-                        title = getattr(meta, "title", "Unknown") or "Unknown"
-                        author = getattr(meta, "author", "Unknown") or "Unknown"
-
-                    limit = min(num_pages, max_pages)
-                    for i in range(limit):
-                        p_text = reader.pages[i].extract_text()
-                        if p_text and p_text.strip():
-                            page_texts.append((i + 1, p_text.strip()))
-                        else:
-                            page_texts.append((i + 1, None))
-            except Exception:
-                pass
-
-        if not page_texts and not is_encrypted:
-            native_res = self._extract_pdf_native_text(file_path, max_pages)
-            if native_res:
-                page_texts = native_res
-                num_pages = max(num_pages, len(page_texts))
-
-        has_extracted_text = any(t[1] is not None and len(t[1].strip()) > 0 for t in page_texts)
+                p_num = int(parts[k])
+            except (TypeError, ValueError):
+                continue
+            p_text = (parts[k + 1] or "").strip()
+            page_texts.append((p_num, p_text if p_text else None))
+        if not page_texts:
+            # No page markers: any body text beyond the pipeline's
+            # status header lines counts as page 1 content.
+            body_lines = []
+            for line in parsed.splitlines():
+                s = line.strip()
+                if s.startswith(("[DOCUMENT INGESTION STATUS]",
+                                  "[EXTRACTION METADATA]",
+                                  "[PAGINATION REPORT]",
+                                  "PDF Document:")):
+                    continue
+                if s.startswith("Error parsing file"):
+                    continue
+                body_lines.append(line)
+            body = "\n".join(body_lines).strip()
+            if body:
+                page_texts = [(1, body)]
+        if total_pages <= 0:
+            # Only pages actually extracted may be counted — never
+            # an invented "1" (F7).
+            total_pages = max([p for p, _ in page_texts], default=0)
+        shown = page_texts[:max_pages] if max_pages else page_texts
 
         output = [
             f"### PDF Analysis: {os.path.basename(file_path)}",
-            f"- **Total Pages**: {num_pages if num_pages > 0 else 1}",
-            f"- **Title**: {title}",
-            f"- **Author**: {author}",
-            ""
+        ]
+        if total_pages > 0:
+            output.append(f"- **Total Pages**: {total_pages}")
+        output += [
+            "- **Title**: Unknown",
+            "- **Author**: Unknown",
+            "",
         ]
 
-        if is_encrypted or not has_extracted_text:
-            output.append("*(No extractable text found. Image-only, scanned, or encrypted PDF.)*")
+        has_text = any(t and t.strip() for _, t in shown)
+        if not has_text:
+            err = getattr(meta, "error", None)
+            if err:
+                output.append(f"*(The upload pipeline reported: {err})*")
+            output.append("*(No extractable text found in this PDF.)*")
             return "\n".join(output)
 
         claims = []
         numerical_data = []
-
-        for p_num, text in page_texts:
+        for p_num, text in shown:
             if not text:
                 continue
             lines = [line.strip() for line in re.split(r'(?<=[.!?])\s+|\n+', text) if line.strip()]
-
             for line in lines:
                 matches = re.findall(
                     r'(?:\$[\d,]+(?:\.\d+)?|[\d,]+(?:\.\d+)?%|[\d,]+(?:\.\d+)?\s*(?:degrees|Celsius|Fahrenheit|kg|m|cm|mm|GB|MB|KB|tons|hours|days|years|outposts|percent|IOPS|Hz|GHz|MHz|volts|watts|USD|EUR|GBP)|(?:^|\s)[\d,]+(?:\.\d+)?(?=\s|$))',
@@ -11151,7 +13138,6 @@ class LuminAgent:
                     entry = f"- **[Page {p_num}]**: {clean_line}"
                     if entry not in numerical_data and len(numerical_data) < 15:
                         numerical_data.append(entry)
-
             for line in lines:
                 if len(line) >= 20:
                     clean_claim = re.sub(r'\s+', ' ', line)
@@ -11165,689 +13151,49 @@ class LuminAgent:
             output.append("#### Main Claims & Key Findings")
             output.extend(claims)
             output.append("")
-
         if numerical_data:
             output.append("#### Numerical Data & Metrics")
             output.extend(numerical_data)
             output.append("")
-
         output.append("#### Page References & Detailed Content")
-        for p_num, text in page_texts:
+        for p_num, text in shown:
             if text:
                 output.append(f"##### Page {p_num} (Page Reference: {p_num})\n{text}\n")
             else:
                 output.append(f"##### Page {p_num} (Page Reference: {p_num})\n*(No extractable text found on this page)*\n")
-
-        if num_pages > max_pages:
-            output.append(f"\n*(Truncated: only first {max_pages} of {num_pages} pages processed)*")
-
+        if total_pages > max_pages:
+            output.append(f"\n*(Truncated: only first {max_pages} of {total_pages} pages processed)*")
         return "\n".join(output)
 
-    def _analyze_docx(self, file_path: str) -> str:
-        if not DOCX_OK:
-            return self._fallback_binary_analysis(file_path, "Word Document (python-docx not installed)")
-        try:
-            doc = docx.Document(file_path)
-            output = [f"### Word Document Analysis: {os.path.basename(file_path)}", ""]
-            
-            paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-            if paragraphs:
-                output.append("#### Text Content")
-                output.append("\n\n".join(paragraphs))
-            
-            if doc.tables:
-                output.append("\n#### Tables")
-                for i, table in enumerate(doc.tables):
-                    output.append(f"##### Table {i + 1}")
-                    for row in table.rows:
-                        row_data = [cell.text.strip() for cell in row.cells]
-                        output.append("| " + " | ".join(row_data) + " |")
-                    output.append("")
-                    
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error parsing Word Document: {e}"
-
-    def _analyze_xlsx(self, file_path: str) -> str:
-        if not OPENPYXL_OK:
-            return self._fallback_binary_analysis(file_path, "Excel Spreadsheet (openpyxl not installed)")
-        try:
-            wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-            output = [f"### Excel Sheet Analysis: {os.path.basename(file_path)}", ""]
-            
-            for sheet_name in wb.sheetnames[:5]:
-                sheet = wb[sheet_name]
-                output.append(f"#### Sheet: {sheet_name}")
-                
-                rows_read = 0
-                max_rows_preview = 50
-                for row in sheet.iter_rows(values_only=True):
-                    if any(row is not None for cell in row):
-                        row_data = [str(cell) if cell is not None else "" for cell in row]
-                        row_data_clamped = row_data[:15]
-                        if len(row_data) > 15:
-                            row_data_clamped.append("...")
-                        output.append("| " + " | ".join(row_data_clamped) + " |")
-                        rows_read += 1
-                        if rows_read >= max_rows_preview:
-                            output.append("\n*(Sheet truncated: previewing first 50 rows)*")
-                            break
-                output.append("")
-                
-            if len(wb.sheetnames) > 5:
-                output.append(f"*(Truncated: only first 5 sheets out of {len(wb.sheetnames)} sheets were analyzed)*")
-                
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error parsing Excel spreadsheet: {e}"
-
-    def _analyze_pptx(self, file_path: str) -> str:
-        if not PPTX_OK:
-            return self._fallback_binary_analysis(file_path, "PowerPoint Presentation (python-pptx not installed)")
-        try:
-            prs = pptx.Presentation(file_path)
-            output = [f"### PowerPoint Slide Deck Analysis: {os.path.basename(file_path)}", ""]
-            
-            for i, slide in enumerate(prs.slides):
-                output.append(f"#### Slide {i + 1}")
-                if slide.shapes.title:
-                    output.append(f"**Title**: {slide.shapes.title.text.strip()}")
-                
-                slide_text = []
-                for shape in slide.shapes:
-                    if hasattr(shape, "text") and shape.text.strip() and shape != slide.shapes.title:
-                        slide_text.append(shape.text.strip())
-                        
-                if slide_text:
-                    output.append("\n".join(slide_text))
-                output.append("")
-                
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error parsing PowerPoint presentation: {e}"
-
-    def _analyze_archive(self, file_path: str) -> str:
-        import tempfile
-        try:
-            ext = os.path.splitext(file_path)[1].lower()
-            output = [f"### Archive File Analysis ({ext.upper()[1:]}): {os.path.basename(file_path)}", ""]
-            
-            temp_dir = tempfile.mkdtemp(prefix="lumin_archive_")
-            all_paths = []
-            
-            try:
-                # Safe extraction block
-                if ext == ".zip":
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        # Filter out directory traversal / path-injection attempts for safety
-                        for m in zip_ref.namelist():
-                            if m.startswith("/") or ".." in m:
-                                continue
-                            zip_ref.extract(m, temp_dir)
-                elif ext in (".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz") or "tar" in ext or "gz" in ext:
-                    with tarfile.open(file_path, 'r:*') as tar_ref:
-                        # Safe extraction to prevent directory traversal
-                        for m in tar_ref.getmembers():
-                            if m.name.startswith("/") or ".." in m.name:
-                                continue
-                            tar_ref.extract(m, temp_dir)
-                else:
-                    # Non-standard archives fallback listing using system commands if present
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-                    output.append(f"- **Note**: Non-standard or proprietary archive format ({ext}). Attempting standard headers fallback listing.")
-                    listed = False
-                    for util, args in [("7z", ["l", file_path]), ("7za", ["l", file_path]), ("unrar", ["v", file_path])]:
-                        if shutil.which(util):
-                            try:
-                                res = subprocess.run([util] + args, capture_output=True, text=True, timeout=5)
-                                if res.returncode == 0 and res.stdout:
-                                    output.append(f"\n#### Listing via {util}:")
-                                    lines = res.stdout.splitlines()
-                                    output.extend([f"  {l}" for l in lines[:40]])
-                                    if len(lines) > 40:
-                                        output.append(f"  ... [Truncated {len(lines) - 40} lines] ...")
-                                    listed = True
-                                    break
-                            except Exception:
-                                pass
-                    if not listed:
-                        output.append(self._fallback_binary_analysis(file_path, f"{ext.upper()[1:]} Archive"))
-                    return "\n".join(output)
-                
-                # Walk the temp_dir to list and classify recursively
-                for root, dirs, files in os.walk(temp_dir):
-                    for file in files:
-                        full_path = os.path.join(root, file)
-                        rel_path = os.path.relpath(full_path, temp_dir)
-                        if rel_path.startswith("__MACOSX/") or file.startswith("."):
-                            continue
-                        all_paths.append((rel_path, full_path))
-                
-                output.append(f"- **Total Extracted Files**: {len(all_paths)}")
-                output.append("\n#### Archive Contents Directory Tree:")
-                for rel_path, _ in all_paths[:40]:
-                    output.append(f"  • {rel_path}")
-                if len(all_paths) > 40:
-                    output.append(f"  • ... and {len(all_paths) - 40} more files.")
-                
-                # Recursively parse and analyze readable nested files (limit to 10 files to keep context window balanced)
-                analyzed_count = 0
-                output.append("\n#### Recursive Deep Analysis of Extracted Files:")
-                for rel_path, full_path in all_paths:
-                    if analyzed_count >= 10:
-                        output.append(f"\n*(Truncated: further deep analysis limited to 10 files to prevent context overflow)*")
-                        break
-                    
-                    inner_ext = os.path.splitext(rel_path)[1].lower()
-                    f_size = os.path.getsize(full_path)
-                    
-                    # Skip large binary files inside the archive
-                    if f_size > 5 * 1024 * 1024:
-                        continue
-                        
-                    is_readable = False
-                    inner_analysis = ""
-                    
-                    if inner_ext in (".txt", ".md", ".json", ".py", ".js", ".ts", ".tsx", ".html", ".css", ".ini", ".conf", ".xml", ".yaml", ".yml", ".sh", ".bat", ".csv", ".properties", ".sql", ".c", ".cpp", ".h", ".java", ".go", ".rs"):
-                        is_readable = True
-                        inner_analysis = self._analyze_text_or_code(full_path)
-                    elif inner_ext == ".pdf":
-                        is_readable = True
-                        inner_analysis = self._analyze_pdf(full_path, max_pages=5)
-                    elif inner_ext in (".docx", ".doc"):
-                        is_readable = True
-                        inner_analysis = self._analyze_docx(full_path)
-                    elif inner_ext in (".xlsx", ".xls"):
-                        is_readable = True
-                        inner_analysis = self._analyze_xlsx(full_path)
-                    elif inner_ext in (".pptx", ".ppt"):
-                        is_readable = True
-                        inner_analysis = self._analyze_pptx(full_path)
-                        
-                    if is_readable:
-                        output.append(f"\n##### 📄 [{rel_path}]")
-                        indented = "\n".join(["    " + l for l in inner_analysis.split("\n")])
-                        output.append(indented)
-                        analyzed_count += 1
-                        
-                if analyzed_count == 0:
-                    output.append("\n*(No nested readable documents, spreadsheets, code files, or text found in the archive for recursive parsing)*")
-                    
-            finally:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-                
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error running recursive archive extraction and analysis: {e}"
-
-    def _analyze_multimedia_or_binary(self, file_path: str, ext: str) -> str:
-        try:
-            size = os.path.getsize(file_path)
-            size_mb = round(size / (1024 * 1024), 2)
-            
-            output = [
-                f"### Multimedia/Binary File Analysis: {os.path.basename(file_path)}",
-                f"- **Extension**: {ext}",
-                f"- **Size**: {size_mb} MB ({size} bytes)",
-                ""
-            ]
-            
-            with open(file_path, "rb") as f:
-                header = f.read(16 * 1024)
-                
-            is_video = ext in (".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".wmv")
-            is_audio = ext in (".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac")
-            is_exec = ext in (".exe", ".dll", ".so", ".bin", ".elf", ".sys")
-            
-            if is_video:
-                output.append("- **Type**: Video Media Stream")
-                if b"ftyp" in header:
-                    output.append("- **Container Profile**: ISO base media file format (MPEG-4/QuickTime)")
-                elif b"matroska" in header or b"\x1a\x45\xdf\xa3" in header:
-                    output.append("- **Container Profile**: Matroska Container (MKV/WebM)")
-                
-                # Check for ffprobe to extract rich metadata, resolution, duration!
-                ffprobe_path = shutil.which("ffprobe")
-                if ffprobe_path:
-                    try:
-                        cmd = [
-                            ffprobe_path, 
-                            "-v", "error", 
-                            "-show_entries", "format=duration,size,bit_rate:stream=codec_name,codec_type,width,height,r_frame_rate,duration", 
-                            "-of", "json", 
-                            file_path
-                        ]
-                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-                        if res.returncode == 0 and res.stdout:
-                            metadata = json.loads(res.stdout)
-                            streams = metadata.get("streams", [])
-                            format_info = metadata.get("format", {})
-                            
-                            output.append("\n#### Video Stream Metadata (via ffprobe):")
-                            if "duration" in format_info:
-                                try:
-                                    dur = float(format_info["duration"])
-                                    output.append(f"  • **Duration**: {datetime.timedelta(seconds=int(dur))} ({dur:.2f} seconds)")
-                                except ValueError:
-                                    pass
-                            if "bit_rate" in format_info:
-                                try:
-                                    br_kbps = int(format_info["bit_rate"]) // 1000
-                                    output.append(f"  • **Overall Bitrate**: {br_kbps} kbps")
-                                except ValueError:
-                                    pass
-                                    
-                            for i, stream in enumerate(streams):
-                                c_type = stream.get("codec_type", "unknown")
-                                c_name = stream.get("codec_name", "unknown")
-                                output.append(f"  • **Stream #{i} ({c_type.upper()})**: Codec: {c_name}")
-                                if c_type == "video":
-                                    w = stream.get("width")
-                                    h = stream.get("height")
-                                    fps = stream.get("r_frame_rate")
-                                    if w and h:
-                                        output.append(f"    - **Resolution**: {w}x{h}")
-                                    if fps:
-                                        output.append(f"    - **Framerate**: {fps} fps")
-                    except Exception as fe_err:
-                        logger.debug(f"ffprobe execution failed: {fe_err}")
-            elif is_audio:
-                output.append("- **Type**: Audio Media Stream")
-                if b"ID3" in header:
-                    output.append("- **Container Profile**: MP3 Audio with ID3 metadata tags")
-                    try:
-                        title_match = re.search(b"TIT2\x00\x00\x00([\x01-\xff]{4,100})", header)
-                        if title_match:
-                            output.append(f"- **ID3 Title Marker**: {title_match.group(1).decode('ascii', errors='ignore').strip()}")
-                    except Exception:
-                        pass
-                elif b"fLaC" in header:
-                    output.append("- **Container Profile**: Free Lossless Audio Codec (FLAC)")
-            elif is_exec:
-                output.append("- **Type**: Executable Binary / Library")
-                if header.startswith(b"MZ"):
-                    output.append("- **Format**: Windows Portable Executable (PE)")
-                elif header.startswith(b"\x7fELF"):
-                    output.append("- **Format**: Executable and Linkable Format (ELF / Linux)")
-                    
-            words = re.findall(b"[a-zA-Z0-9\\s.,!?_\\-]{4,100}", header)
-            metadata_strings = []
-            seen = set()
-            for w in words:
-                clean_w = w.decode("ascii", errors="ignore").strip()
-                if len(clean_w) > 6 and clean_w.lower() not in seen:
-                    if not all(c in "0123456789ABCDEFabcdef" for c in clean_w):
-                        metadata_strings.append(clean_w)
-                        seen.add(clean_w.lower())
-                if len(metadata_strings) >= 15:
-                    break
-                    
-            if metadata_strings:
-                output.append("\n#### Extracted Media/Binary Metadata Markers:")
-                for meta_str in metadata_strings:
-                    output.append(f"  • {meta_str}")
-                    
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error analyzing multimedia/binary file: {e}"
-
-    def _analyze_text_or_code(self, file_path: str) -> str:
-        try:
-            size = os.path.getsize(file_path)
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
-                
-            ext = os.path.splitext(file_path)[1].lower()
-            lang = ext[1:] if ext else "text"
-            
-            output = [
-                f"### Text/Code File Analysis: {os.path.basename(file_path)}",
-                f"- **Size**: {round(size / 1024, 1)} KB",
-                ""
-            ]
-
-            if size >= 12 * 1024:
-                struct_map = self._extract_code_structure(file_path)
-                output.append(struct_map)
-                output.append("\n#### Full Source Code Content:\n")
-
-            output.extend([
-                f"```{lang}",
-                content,
-                "```"
-            ])
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error reading text/code file: {e}"
-
-    def _extract_code_structure(self, file_path: str) -> str:
-        """
-        Programmatically extracts a highly informative structural map of a source code file.
-        Supports Python, JavaScript, TypeScript, and other text formats.
-        """
-        try:
-            size = os.path.getsize(file_path)
-            ext = os.path.splitext(file_path)[1].lower()
-            
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-                
-            total_lines = len(lines)
-            
-            classes = []
-            functions = []
-            imports = []
-            config_lines = []
-            major_comments = []
-            
-            # Python parser
-            if ext == ".py":
-                class_pat = re.compile(r"^\s*class\s+([A-Za-z0-9_]+)(?:\(([^)]+)\))?\s*:")
-                def_pat = re.compile(r"^(\s*)def\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?\s*:")
-                import_pat = re.compile(r"^\s*(?:import\s+|from\s+\S+\s+import\s+)(.+)$")
-                
-                current_class = None
-                
-                for idx, line in enumerate(lines, 1):
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    
-                    # Check major comments
-                    if line_str.startswith("# ──") or line_str.startswith("## ") or (line_str.startswith("#") and len(line_str) > 30 and ("===" in line_str or "---" in line_str)):
-                        major_comments.append((idx, line_str))
-                    
-                    # Check imports
-                    if import_pat.match(line):
-                        imports.append(line_str)
-                        
-                    # Check classes
-                    m_class = class_pat.match(line)
-                    if m_class:
-                        c_name = m_class.group(1)
-                        c_parents = m_class.group(2) or "object"
-                        current_class = c_name
-                        classes.append((idx, f"class {c_name}({c_parents})"))
-                        continue
-                        
-                    # Check functions / methods
-                    m_def = def_pat.match(line)
-                    if m_def:
-                        indent = m_def.group(1)
-                        f_name = m_def.group(2)
-                        f_args = m_def.group(3).replace("\n", " ").strip()
-                        f_ret = m_def.group(4) or "None"
-                        
-                        f_args = re.sub(r'\s+', ' ', f_args)
-                        
-                        if len(indent) > 0 and current_class:
-                            functions.append((idx, f"Method in {current_class}: {f_name}({f_args}) -> {f_ret}"))
-                        else:
-                            current_class = None
-                            functions.append((idx, f"Function: {f_name}({f_args}) -> {f_ret}"))
-                            
-                    # Settings / Configurations heuristics
-                    if "path" in line_str.lower() or "config" in line_str.lower() or "env" in line_str.lower():
-                        if "=" in line_str and not line_str.startswith(" ") and len(line_str) < 120:
-                            config_lines.append((idx, line_str))
-                            
-            # JS/TS parser
-            elif ext in (".js", ".ts", ".tsx"):
-                class_pat = re.compile(r"^\s*class\s+([A-Za-z0-9_]+)(?:\s+extends\s+([A-Za-z0-9_]+))?\s*\{")
-                func_pat = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)")
-                arrow_pat = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_]+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>")
-                method_pat = re.compile(r"^\s*(?:public|private|protected)?\s*(?:async\s+)?([A-Za-z0-9_]+)\s*\(([^)]*)\)\s*(?::\s*([^\{]+))?\s*\{")
-                import_pat = re.compile(r"^\s*(?:import\s+|const\s+\S+\s*=\s*require)(.+)$")
-                
-                for idx, line in enumerate(lines, 1):
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    
-                    if line_str.startswith("// ──") or line_str.startswith("/**") or (line_str.startswith("//") and len(line_str) > 30):
-                        major_comments.append((idx, line_str))
-                        
-                    if import_pat.match(line):
-                        imports.append(line_str)
-                        
-                    m_class = class_pat.match(line)
-                    if m_class:
-                        c_name = m_class.group(1)
-                        c_parent = m_class.group(2) or "None"
-                        classes.append((idx, f"class {c_name} extends {c_parent}"))
-                        continue
-                        
-                    m_func = func_pat.match(line) or arrow_pat.match(line)
-                    if m_func:
-                        functions.append((idx, f"Function: {m_func.group(1)}({m_func.group(2).strip()})"))
-                        continue
-                        
-                    m_meth = method_pat.match(line)
-                    if m_meth:
-                        m_name = m_meth.group(1)
-                        m_args = m_meth.group(2).strip()
-                        m_ret = m_meth.group(3) or "any"
-                        if m_name not in ("if", "for", "while", "switch", "catch"):
-                            functions.append((idx, f"Method: {m_name}({m_args}) -> {m_ret.strip()}"))
-                            
-            else:
-                for idx, line in enumerate(lines, 1):
-                    line_str = line.strip()
-                    if line_str.startswith("#") or line_str.startswith("//") or line_str.startswith("/*"):
-                        if len(line_str) > 15:
-                            major_comments.append((idx, line_str))
-                            
-            purpose = ""
-            if ext == ".py":
-                purpose = self._extract_python_module_purpose_deterministic(file_path, lines)
-            elif lines:
-                comm_lines = []
-                for l in lines[:15]:
-                    s = l.strip()
-                    if s.startswith("//") or s.startswith("#") or s.startswith("/*") or s.startswith("*"):
-                        comm_lines.append(s.lstrip("/#*").strip())
-                    elif s and not s.startswith("import") and not s.startswith("from") and not s.startswith("require"):
-                        break
-                if comm_lines:
-                    purpose = " ".join(comm_lines)[:250]
-
-            struct = [
-                f"### [Code/Text Structural Analysis Map]: {os.path.basename(file_path)}",
-                f"- **File Size**: {round(size / 1024, 2)} KB",
-                f"- **Total Lines**: {total_lines}",
-                f"- **Extension**: {ext}",
-            ]
-            if purpose:
-                struct.append(f"- **High-Level Purpose**: {purpose}")
-            struct.append("")
-            
-            if imports:
-                struct.append("#### Major Imports & Dependencies:")
-                struct.extend([f"  • {i}" for i in imports[:15]])
-                if len(imports) > 15:
-                    struct.append(f"  • ... [Truncated {len(imports) - 15} imports]")
-                struct.append("")
-                
-            if classes:
-                struct.append("#### Classes Defined:")
-                for idx, c in classes[:15]:
-                    struct.append(f"  • Line {idx}: {c}")
-                if len(classes) > 15:
-                    struct.append(f"  • ... [Truncated {len(classes) - 15} classes]")
-                struct.append("")
-                
-            if functions:
-                struct.append("#### Functions & Methods Defined:")
-                for idx, f_info in functions[:35]:
-                    struct.append(f"  • Line {idx}: {f_info}")
-                if len(functions) > 35:
-                    struct.append(f"  • ... [Truncated {len(functions) - 35} functions/methods]")
-                struct.append("")
-                
-            if major_comments:
-                struct.append("#### Key Architectural Comments & Sections:")
-                for idx, comm in major_comments[:15]:
-                    struct.append(f"  • Line {idx}: {comm}")
-                struct.append("")
-                
-            if config_lines:
-                struct.append("#### Heuristic Configurations & Options:")
-                for idx, conf in config_lines[:15]:
-                    struct.append(f"  • Line {idx}: {conf}")
-                struct.append("")
-                
-            # Beginning and end code snippets
-            struct.append("#### Code Preview (Beginning of File):")
-            struct.append("```" + (ext[1:] if ext else "text"))
-            struct.extend([lines[i].rstrip() for i in range(min(50, len(lines)))])
-            struct.append("```\n")
-            
-            if len(lines) > 100:
-                struct.append("#### Code Preview (End of File):")
-                struct.append("```" + (ext[1:] if ext else "text"))
-                struct.extend([lines[i].rstrip() for i in range(len(lines) - 50, len(lines))])
-                struct.append("```\n")
-                
-            return "\n".join(struct)
-        except Exception as e:
-            return f"Error extracting structural map: {e}"
-
-    def _get_file_input(self) -> str | None:
-        """
-        Opens the default system text editor (notepad, nano, vim, vi, or open) with a temporary file,
-        reads the saved contents after the user saves and closes the editor.
-        """
-        # Create a temporary file
-        import tempfile
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
-            temp_path = tf.name
-
-        print("\nOpening your default text editor. Paste or type your content, save the file, and close the editor.")
-        flush_stdout()
-
-        try:
-            system = platform.system()
-            if system == "Windows":
-                subprocess.run(["notepad.exe", temp_path], check=True)
-            elif system == "Darwin":
-                try:
-                    subprocess.run(["open", "-W", "-t", temp_path], check=True)
-                except Exception:
-                    editor = os.environ.get("EDITOR", "nano")
-                    subprocess.run([editor, temp_path], check=True)
-            else:
-                editor = os.environ.get("EDITOR")
-                if not editor:
-                    for cand in ["nano", "gedit", "vim", "vi"]:
-                        if shutil.which(cand):
-                            editor = cand
-                            break
-                if not editor:
-                    editor = "vi"
-                
-                subprocess.run([editor, temp_path], check=True)
-
-            input("\nPress Enter when you have finished editing and saved the file...")
-            
-            if os.path.exists(temp_path):
-                with open(temp_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-                
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-                    
-                return content
-        except Exception as e:
-            print(f"Error opening editor: {e}")
-            flush_stdout()
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-        return None
-
-    def _fallback_binary_analysis(self, file_path: str, format_name: str) -> str:
-        """Robust fallback to extract ASCII/UTF-8 printable words from any binary document."""
-        try:
-            size = os.path.getsize(file_path)
-            with open(file_path, "rb") as f:
-                data = f.read(50 * 1024) # check first 50KB
-            
-            # Extract printable character sequences
-            words = re.findall(b"[a-zA-Z0-9\\s.,!?_\\-]{4,100}", data)
-            extracted_text = " ".join([w.decode("ascii", errors="ignore").strip() for w in words])
-            cleaned_text = re.sub(r"\s+", " ", extracted_text).strip()
-            
-            output = [
-                f"### Document Analysis Fallback: {os.path.basename(file_path)}",
-                f"- **Format**: {format_name}",
-                f"- **Size**: {round(size / 1024, 1)} KB",
-                f"- **Note**: Native parsing libraries are missing. Extracted printable text metadata strings below:",
-                "",
-                cleaned_text[:1500] + ("..." if len(cleaned_text) > 1500 else "")
-            ]
-            return "\n".join(output)
-        except Exception as e:
-            return f"Error in fallback binary extraction: {e}"
-
-    def _get_recommendations_for_file(self, file_path: str, ext: str) -> list:
-        recs = []
-        ext_clean = ext.lower().strip()
-        
-        # 1. Vision models
-        if ext_clean in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-            if not any(m in self.local_models for m in ("minicpm-v:8b", "qwen2.5vl:7b", "llava:7b")):
-                recs.append("Recommend installing a local vision model in Ollama for native local image descriptions: run `ollama run minicpm-v:8b` (preferred) or `ollama run qwen2.5vl:7b`.")
-                
-        # 2. PDF & Document parsing
-        if ext_clean == ".pdf" and not PYPDF_OK:
-            recs.append("Install `pypdf` library to enable native PDF text extraction: run `pip install pypdf`.")
-        if ext_clean in (".docx", ".doc") and not DOCX_OK:
-            recs.append("Install `python-docx` library to enable native Word document extraction: run `pip install python-docx`.")
-        if ext_clean in (".xlsx", ".xls") and not OPENPYXL_OK:
-            recs.append("Install `openpyxl` library to enable native Excel spreadsheet reading: run `pip install openpyxl`.")
-        if ext_clean in (".pptx", ".ppt") and not PPTX_OK:
-            recs.append("Install `python-pptx` library to enable native PowerPoint slide deck parsing: run `pip install python-pptx`.")
-            
-        # 3. Archives
-        if ext_clean in (".rar", ".7z"):
-            recs.append("Proprietary/7Z archives are best listing with 7-Zip: install `p7zip` or `7-Zip` CLI on your system.")
-            
-        # 4. Multimedia
-        if ext_clean in (".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".wmv", ".mp3", ".wav", ".ogg", ".flac"):
-            if not shutil.which("ffprobe"):
-                recs.append("Install `ffmpeg` and `ffprobe` on your host system to extract duration, resolution, codecs, and stream properties from video/audio files.")
-                
-        # 5. Generic models for deep reasoning
-        if ext_clean in (".json", ".csv", ".xml", ".yaml", ".yml", ".py", ".js", ".ts", ".txt", ".md"):
-            if not any(m in self.local_models for m in ("qwen2.5-coder:7b", "phi4-mini")):
-                recs.append("Recommend installing optimized models for structured data/code understanding: run `ollama run qwen2.5-coder:7b` or `ollama run phi4-mini`.")
-                
-        return recs
+    def _analyze_pdf(self, file_path: str, max_pages: int) -> str:
+        """PDF analysis via the single parsing door: the pipeline
+        parses, _format_pdf_report renders the established report."""
+        meta = self._get_upload_pipeline().process_file(file_path)
+        return self._format_pdf_report(file_path, meta, max_pages)
 
     def _analyze_file_impl(self, file_path: str, max_pages: int = 20) -> str:
         """
-        Internal implementation of universal file/document analysis.
+        Universal file/document analysis. Agent-side access checks run
+        FIRST; parsing itself is delegated to the UploadPipeline — the
+        single parsing door (deep-audit consolidation, High #19) — and
+        the answer is formatted from the returned UploadMetadata.
         """
         # Resolve shortcut paths
         resolved = self.tool_registry._resolve_path(file_path)
-        
+
         # Check permissions and security
         access_err = self.tool_registry._check_file_access(resolved)
         if access_err:
             return f"Access Denied: {access_err}"
-            
+
         if not os.path.exists(resolved):
             return f"Error: File not found at '{file_path}' (Resolved: '{resolved}')"
-            
+
         if os.path.isdir(resolved):
             return f"Error: '{file_path}' is a directory. Please use `list_directory` or `directory_tree` to list folders."
-            
+
         ext = os.path.splitext(resolved)[1].lower()
-        
+
         # Auto-detect using magic bytes (signature) if extension is missing/incorrect
         if not ext:
             try:
@@ -11865,49 +13211,73 @@ class LuminAgent:
                     ext = ".gif"
             except Exception:
                 pass
-                
-        # Route to specific helpers
-        if ext == ".pdf":
-            result = self._analyze_pdf(resolved, max_pages)
-        elif ext in (".docx", ".doc"):
-            result = self._analyze_docx(resolved)
-        elif ext in (".xlsx", ".xls"):
-            result = self._analyze_xlsx(resolved)
-        elif ext in (".pptx", ".ppt"):
-            result = self._analyze_pptx(resolved)
-        elif ext in (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz"):
-            result = self._analyze_archive(resolved)
-        elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-            # Query local vision model if installed in Ollama
+
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+            # Images stay on the vision-model lane (a model lane, not a
+            # file parser): query the local vision model if installed —
+            # auto-pulling one first when none is installed, so an
+            # image file never gets an invented description.
             self.local_models = self._fetch_local_models()
             active_vision = self._get_best_vision_model()
-            
+            if not active_vision:
+                active_vision = self._ensure_vision_capability()
+
             if active_vision:
                 print(f"[Document Analyzer] Image file detected. Querying local vision model {active_vision} for detailed analysis...")
                 flush_stdout()
+                # Same normalization as describe_image: the provider's
+                # vision path only ingests PNG/JPEG-style images, so a
+                # raw BMP/WebP/GIF would fail on format alone.
+                send_path, tmp_png = normalize_image_for_vision(resolved)
                 try:
                     result = self.ollama_client.generate_content(
                         prompt="Provide a detailed visual analysis of this image, highlighting subjects, dominant colors, objects, art style, and composition.",
                         system_instruction=self._get_effective_system_prompt(),
                         model=active_vision,
-                        image_path=resolved
+                        image_path=send_path
                     )
                 except Exception as e:
                     result = self.tool_registry.execute_tool("describe_image", resolved)
+                finally:
+                    if tmp_png:
+                        try:
+                            os.remove(tmp_png)
+                        except Exception:
+                            pass
             else:
                 result = self.tool_registry.execute_tool("describe_image", resolved)
+            # No silent swaps: if a text model is locked and the vision
+            # model is the one that actually looked, say so on the answer.
+            if active_vision and result and not is_vision_unavailable(_tool_result_to_display(result)):
+                _locked = getattr(self, "force_model", None)
+                if _locked and not _is_cloud_lock_value(_locked) and _locked != active_vision:
+                    result = f"{_tool_result_to_display(result)}\n\n*(Heads-up: {_locked} can't see pictures, so {active_vision} looked at this one.)*"
         elif ext in (".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".wmv"):
-            if hasattr(self, "upload_pipeline") and self.upload_pipeline:
-                parsed_text, _ = self.upload_pipeline.parse_video(resolved)
-                result = parsed_text
-            else:
-                result = self._analyze_multimedia_or_binary(resolved, ext)
-        elif ext in (".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".exe", ".dll", ".so", ".bin", ".elf", ".sys"):
-            result = self._analyze_multimedia_or_binary(resolved, ext)
+            parsed_text, _ = self._get_upload_pipeline().parse_video(resolved)
+            result = parsed_text
         else:
-            # Default fallback for text or code files
-            result = self._analyze_text_or_code(resolved)
-            
+            # THE single parsing door: documents, spreadsheets,
+            # presentations, archives, audio, code and text all parse
+            # through the upload pipeline; the answer is formatted from
+            # its UploadMetadata.
+            meta = self._get_upload_pipeline().process_file(resolved)
+            if getattr(meta, "status", "") == "error":
+                result = (
+                    getattr(meta, "error", None)
+                    or getattr(meta, "parsed_content", "")
+                    or f"I couldn't read '{os.path.basename(resolved)}' — the upload pipeline reported an error."
+                )
+                if ext == ".pdf":
+                    result = self._format_pdf_report(resolved, meta, max_pages)
+            elif ext == ".pdf":
+                result = self._format_pdf_report(resolved, meta, max_pages)
+            else:
+                result = (
+                    getattr(meta, "parsed_content", "")
+                    or getattr(meta, "parsed_summary", "")
+                    or f"I read '{os.path.basename(resolved)}' but it produced no readable content."
+                )
+
         # Store metadata and result preview on instance for implicit follow-up reference
         if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
             self.last_analyzed_image = resolved
@@ -11920,20 +13290,21 @@ class LuminAgent:
         else:
             self.last_analyzed_file = resolved
             self.last_analyzed_content = result
-            
+
         # Print a clear "[Attachment: filename] Processed" message in the chat
         print(f"[Attachment: {os.path.basename(resolved)}] Processed")
         flush_stdout()
 
         # Store detailed self-contained summary in long-term memory with clear reference
+        result_text = result if isinstance(result, str) else _tool_result_to_display(result)
         if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-            insight_summary = f"Image Analysis - {os.path.basename(resolved)}: {result}"
+            insight_summary = f"Image Analysis - {os.path.basename(resolved)}: {result_text}"
         else:
-            insight_summary = f"File Analysis - {os.path.basename(resolved)}: {result}"
+            insight_summary = f"File Analysis - {os.path.basename(resolved)}: {result_text}"
         self.memory_manager.store_long_term_memory(insight_summary, kind="file_analysis")
-        
+
         # Chunk text and store up to 15 key segments into semantic memory for robust long-term retrieval
-        lines = result.split("\n")
+        lines = result_text.split("\n")
         current_chunk = []
         current_len = 0
         chunks_stored = 0
@@ -11954,12 +13325,7 @@ class LuminAgent:
         if current_chunk and chunks_stored < 15:
             chunk_text = f"[{os.path.basename(resolved)}] " + "\n".join(current_chunk)
             self.memory_manager.store_long_term_memory(chunk_text, kind="file_analysis")
-            
-        # Append optimization & recommendation tips dynamically to enrich analysis feedback
-        recs = self._get_recommendations_for_file(resolved, ext)
-        if recs:
-            result += "\n\n### 💡 LUMIN Optimization Tips:\n" + "\n".join([f"- {r}" for r in recs])
-        
+
         return result
 
     @tool

@@ -92,11 +92,46 @@ test('unlock still needs 5 clicks inside 2.5 seconds', () => {
   assert.ok(mainTsx.includes('this.triggerLuminEasterEgg()'));
 });
 
-test('unlock still toggles unrestricted mode with its effects', () => {
+test('unlock burst reports the real mode — it cannot toggle full access (Critical 10)', () => {
+  // The 5-click burst survives as a status celebration, but under
+  // the Critical 10 design the web UI can never grant or revoke
+  // full access: the burst re-polls the server's fresh read and the
+  // banner states what agent_config.json actually holds.
   assert.ok(mainTsx.includes('triggerLuminEasterEgg()'));
-  assert.ok(mainTsx.includes('const isUnlocking = !this.unrestrictedMode'));
-  assert.ok(mainTsx.includes('await this.setUnrestrictedMode(isUnlocking)'));
+  assert.ok(mainTsx.includes('await this.setUnrestrictedMode(!this.unrestrictedMode)'));
+  const trigger = mainTsx.slice(mainTsx.indexOf('private async triggerLuminEasterEgg()'));
+  assert.ok(trigger.includes('const isUnlocking = this.unrestrictedMode;'),
+    'the burst colors follow the re-polled real value, not a requested flip');
+  assert.ok(mainTsx.includes('FULL ACCESS IS ON · SET IN agent_config.json ON THIS COMPUTER'),
+    'the banner states the file-held state, not a fresh unlock');
+  assert.ok(!mainTsx.includes('UNRESTRICTED MODE UNLOCKED'),
+    'the old "you just unlocked it" claim is gone');
   // And a normal single click still just navigates to the Voice tab.
   assert.ok(mainTsx.includes("this.luminClickTimestamps.length === 1 && this.currentTab !== 'voice'"));
   assert.ok(mainTsx.includes("this.switchTab('voice')"));
+});
+
+// --- Avatar change from the popup (Dec 27, 2026, owner) -------------
+
+test('clicking the enlarged popup photo opens the same avatar picker as Settings', () => {
+  // The enlarged photo itself is the click target, in both its
+  // image and glyph forms.
+  const largeStart = mainTsx.indexOf('renderAvatarLarge(speaker');
+  const largeBody = mainTsx.slice(largeStart, largeStart + 2600);
+  assert.ok(largeBody.includes('handleAvatarPopupPhotoClick()'),
+    'the enlarged photo has the picker click handler');
+  assert.ok(largeBody.includes('Click to change this picture'),
+    'the enlarged photo advertises the action');
+  // The popup carries a hidden file input whose change handler is
+  // the SAME upload handler the Settings avatar controls use, per
+  // side — so a popup change saves through the exact same path.
+  const popupStart = mainTsx.indexOf('private renderAvatarPopup()');
+  const popupBody = mainTsx.slice(popupStart, popupStart + 1600);
+  assert.ok(popupBody.includes('id="avatar-popup-file-input"'),
+    'the popup has its own hidden file input');
+  assert.ok(popupBody.includes("speaker === 'user' ? this.handleUserAvatarUpload : this.handleSystemAvatarUpload"),
+    'the popup input routes to the Settings upload handlers by side');
+  // And the Settings-side handlers themselves are untouched doors.
+  assert.ok(mainTsx.includes('private handleUserAvatarUpload = (e: Event) => {'));
+  assert.ok(mainTsx.includes('private handleSystemAvatarUpload = (e: Event) => {'));
 });

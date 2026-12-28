@@ -14,11 +14,11 @@ written:
     which queues each sentence for TTS in order (see src/main.tsx).
 
 The final "Agent Response: ..." line is unchanged and still carries
-the complete, guard-approved text — speech streaming is an early
-preview of the same words, never a different answer. Lanes whose
-text can still be replaced by a post-generation guard (creative
-writing / persona stories) do NOT live-stream; the agent emits their
-sentences from the final text once the guards have passed.
+the complete, guard-approved text. The agent's text-generation lane
+buffers sentences while the answer generates and releases them only
+after the final text passes the quality guards, so speech is never a
+different answer than the guarded one; lanes that skip guards may
+still stream live.
 """
 
 import json
@@ -119,10 +119,15 @@ class SentenceSplitter:
                 return sentence or None
         if len(buf) >= MAX_SENTENCE_CHARS:
             cut = self._clause_cut(buf)
-            if cut > 0:
-                sentence = buf[:cut].strip()
-                self._buffer = buf[cut:]
-                return sentence or None
+            if cut <= 0:
+                # No clause boundary and no space at all (one spaceless
+                # 500-char token): the old code returned None forever,
+                # so the sentence never streamed early. Hard-cut at the
+                # cap — a mid-word split in speech beats silence.
+                cut = MAX_SENTENCE_CHARS
+            sentence = buf[:cut].strip()
+            self._buffer = buf[cut:]
+            return sentence or None
         if final:
             sentence = buf.strip()
             self._buffer = ""
@@ -164,12 +169,48 @@ _STAGE_RE = re.compile(
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _STAR_SPAN_RE = re.compile(r"\*[^*]*\*")
 
+# A model-swap / fallback heads-up is part of the ANSWER, not stage
+# markup (Dec 27, 2026 deep audit C6): the routing note is appended to
+# the display text as an italic span ("*(Heads-up: … answered
+# instead.)*"), and the star-span strip below used to delete it
+# whole, so spoken answers NEVER carried the swap disclosure the
+# screen showed. A span whose text is a heads-up note is rescued —
+# its words are spoken, only the asterisks go. Genuine stage
+# directions ("*smiling*") are still removed with their content.
+_HEADS_UP_SPAN_RE = re.compile(
+    r"\*\s*\(?\s*(heads-up\b[^*]*)\s*\)?\s*\*", re.IGNORECASE)
+
+
+def rescue_speech_notes(text: str) -> str:
+    """Unwrap italic heads-up note spans, keeping their words.
+
+    Display text -> speech text: "*(Heads-up: X answered instead.)*"
+    becomes "(Heads-up: X answered instead.)" so the TTS cleaning
+    that strips emphasis/stage spans cannot silently eat the
+    disclosure. Non-note spans are left untouched."""
+    if not text:
+        return text or ""
+
+    def _unwrap(m):
+        inner = " ".join(m.group(1).split()).strip()
+        if not inner:
+            return ""
+        # Already parenthesized notes stay single-wrapped (Dec 27,
+        # 2026 re-audit Low): re-wrapping produced "((Heads-up: …))"
+        # doubles that TTS then read awkwardly.
+        if inner.startswith("(") and inner.endswith(")"):
+            return inner
+        return f"({inner})"
+
+    return _HEADS_UP_SPAN_RE.sub(_unwrap, text)
+
 
 def clean_for_speech(text: str) -> str:
     """Strips display markup from a sentence headed for TTS."""
     if not text:
         return ""
-    cleaned = _COMMAND_RE.sub("", text)
+    cleaned = rescue_speech_notes(text)
+    cleaned = _COMMAND_RE.sub("", cleaned)
     cleaned = _VISUALIZER_RE.sub("", cleaned)
     cleaned = _STAGE_RE.sub("", cleaned)
     cleaned = _BRACKET_RE.sub("", cleaned)

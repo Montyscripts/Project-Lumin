@@ -32,6 +32,8 @@ if exist "%PROJ%\install_success.txt" del /f /q "%PROJ%\install_success.txt" >nu
 if exist "%PROJ%\install_failed.txt" del /f /q "%PROJ%\install_failed.txt" >nul 2>&1
 if exist "%PROJ%\FATAL_PYTHON" del /f /q "%PROJ%\FATAL_PYTHON" >nul 2>&1
 if exist "%PROJ%\FATAL_NODE" del /f /q "%PROJ%\FATAL_NODE" >nul 2>&1
+if exist "%PROJ%\FATAL_OLLAMA" del /f /q "%PROJ%\FATAL_OLLAMA" >nul 2>&1
+if exist "%PROJ%\FATAL_VCRUNTIME" del /f /q "%PROJ%\FATAL_VCRUNTIME" >nul 2>&1
 if exist "%PROJ%\PREREQUISITES_REQUIRED.txt" del /f /q "%PROJ%\PREREQUISITES_REQUIRED.txt" >nul 2>&1
 
 REM Refresh PATH from Windows Registry (System + User)
@@ -264,8 +266,11 @@ if defined OLLAMA_EXE (
         echo [OK] Starter model llama3.2:3b already present. >> "%LOG_FILE%"
     )
 ) else (
-    echo [NOTICE] Ollama not detected. LUMIN will operate in deterministic tool / offline mode. >> "%LOG_FILE%"
-    echo [NOTICE] To enable local neural models, install Ollama from https://ollama.com and run 'ollama pull llama3.2:3b'. >> "%LOG_FILE%"
+    echo [ERROR] Ollama was not found on this system - it is not installed, or its folder is not where Ollama normally installs. >> "%LOG_FILE%"
+    echo [INFO] LUMIN's local models cannot run without Ollama. This counts as a missing prerequisite. >> "%LOG_FILE%"
+    echo [INFO] Plain fix: install Ollama from https://ollama.com, then run start_app.bat again - it will find Ollama and pull the starter model. >> "%LOG_FILE%"
+    echo Ollama is required for LUMIN's local models but was not found. Install Ollama from https://ollama.com, then run start_app.bat again. > "%PROJ%\FATAL_OLLAMA"
+    set /a HAS_MISSING_PREREQS+=1
 )
 
 REM ============================================================
@@ -315,6 +320,23 @@ if defined FFMPEG_EXE (
 )
 
 REM ============================================================
+REM STAGE 6: Microsoft Visual C++ Runtime Check
+REM (Several Python wheels - numpy, PyAudio - need the VC++ 2015+
+REM x64 runtime. Without it they fail to import and features die
+REM silently, so a missing runtime is a missing prerequisite.)
+REM ============================================================
+echo [6/6] Checking Microsoft Visual C++ runtime...
+echo [INFO] Step 6/6: Checking Microsoft Visual C++ 2015+ x64 runtime... >> "%LOG_FILE%"
+if exist "%SystemRoot%\System32\vcruntime140.dll" if exist "%SystemRoot%\System32\msvcp140.dll" (
+    echo [OK] Visual C++ runtime found. >> "%LOG_FILE%"
+) else (
+    echo [ERROR] Microsoft Visual C++ 2015+ x64 runtime was not found. >> "%LOG_FILE%"
+    echo [INFO] Plain fix: install "Microsoft Visual C++ Redistributable (x64)" from https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist, then run start_app.bat again. >> "%LOG_FILE%"
+    echo Microsoft Visual C++ Redistributable (x64) is required but was not found. Install it from https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist, then run start_app.bat again. > "%PROJ%\FATAL_VCRUNTIME"
+    set /a HAS_MISSING_PREREQS+=1
+)
+
+REM ============================================================
 REM FINAL: Status Summary & Markers
 REM ============================================================
 if %HAS_MISSING_PREREQS% equ 0 (
@@ -335,6 +357,7 @@ if %HAS_MISSING_PREREQS% equ 0 (
         echo   - Python 3.11-3.13: https://www.python.org/downloads/ ^(check 'Add python.exe to PATH'^)
         echo   - Node.js LTS:      https://nodejs.org/
         echo   - Ollama:           https://ollama.com/
+        echo   - Visual C++ Redistributable (x64): https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
         echo.
         echo Please install any missing prerequisites and run start_app.bat
         echo or install_windows.bat to complete setup.

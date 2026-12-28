@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  clearThreadMessages,
   createThread,
   deleteThread,
   deleteThreadMessage,
@@ -17,6 +18,7 @@ import {
   normalizeMemoryData,
   openThread,
   pinThreadMessage,
+  setLastAssistantMessageModel,
 } from './threads.js';
 
 function sampleData() {
@@ -111,6 +113,39 @@ test('findThreadMessage: by id, then by position', () => {
   assert.equal(findThreadMessage(t1, 'aaaa000003').text, 'but what about determinism');
   assert.equal(findThreadMessage(t1, '1').id, 'aaaa000001');
   assert.equal(findThreadMessage(t1, '99'), null);
+});
+
+test('setLastAssistantMessageModel: stamps the LAST ai message only', () => {
+  const { data, t1 } = sampleData();
+  assert.equal(setLastAssistantMessageModel(data, t1.id, 'llama3.2:3b'), true);
+  assert.equal(t1.messages[3].model, 'llama3.2:3b'); // last ai reply
+  assert.equal(t1.messages[1].model, undefined); // earlier ai reply untouched
+  assert.equal(t1.messages[0].model, undefined); // user messages never stamped
+  // A later turn re-stamps the (new) last ai message.
+  t1.messages.push({ id: 'aaaa000005', speaker: 'ai', text: 'cloud reply', timestamp: 5, pinned: false });
+  assert.equal(setLastAssistantMessageModel(data, t1.id, 'Cloud Brain (Claude)'), true);
+  assert.equal(t1.messages[4].model, 'Cloud Brain (Claude)');
+  assert.equal(t1.messages[3].model, 'llama3.2:3b');
+});
+
+test('setLastAssistantMessageModel: refuses empty models and missing threads', () => {
+  const { data, t1, t2 } = sampleData();
+  assert.equal(setLastAssistantMessageModel(data, t1.id, '   '), false);
+  assert.equal(setLastAssistantMessageModel(data, t1.id, ''), false);
+  assert.equal(setLastAssistantMessageModel(data, 'nope', 'llama3.2:3b'), false);
+  // t2 has no ai message at all.
+  assert.equal(setLastAssistantMessageModel(data, t2.id, 'llama3.2:3b'), false);
+});
+
+test('clearThreadMessages: empties messages AND summary, keeps the thread', () => {
+  const { data, t1 } = sampleData();
+  t1.summary = 'a compressed summary of everything';
+  assert.equal(clearThreadMessages(data, t1.id), 4);
+  assert.deepEqual(t1.messages, []);
+  assert.equal(t1.summary, '');
+  assert.ok(data.threads[t1.id], 'the thread itself survives a clear');
+  assert.equal(clearThreadMessages(data, t1.id), 0); // already empty
+  assert.equal(clearThreadMessages(data, 'nope'), -1);
 });
 
 test('normalizeMemoryData: tolerates old files without threads', () => {

@@ -26,6 +26,10 @@ export interface ThreadMessage {
   text: string;
   timestamp: number;
   pinned?: boolean;
+  // Which model/provider actually answered (assistant messages only,
+  // Dec 27, 2026) — stamped by the UI after each turn from the
+  // agent's live status stream, so restored history keeps the tag.
+  model?: string;
 }
 
 export interface Thread {
@@ -85,6 +89,21 @@ export async function deleteThreadSection(threadId: string, start: number, end: 
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ start, end }),
+  });
+  return data.removed ?? 0;
+}
+
+export async function setLastAssistantMessageModel(threadId: string, model: string): Promise<void> {
+  await apiJson(`/api/threads/${encodeURIComponent(threadId)}/messages/last-assistant-model`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model }),
+  });
+}
+
+export async function clearThreadMessages(threadId: string): Promise<number> {
+  const data = await apiJson(`/api/threads/${encodeURIComponent(threadId)}/messages/clear`, {
+    method: 'POST',
   });
   return data.removed ?? 0;
 }

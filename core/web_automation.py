@@ -137,6 +137,25 @@ class WebAutomationEngine:
         self.tool_registry = tool_registry
         self.ollama_client = ollama_client
 
+    def _offline_refusal(self):
+        """The Offline Mode disclosure when Offline Mode is on, else
+        None (Dec 27, 2026 re-audit C9). This engine scrapes pages
+        with its own urllib/Selenium calls, bypassing the registry's
+        execute_tool gate — so every public entry point checks here
+        first, reading the same truth from the registry's central
+        gate."""
+        reg = self.tool_registry
+        if reg is not None and hasattr(reg, "_offline_mode_on"):
+            try:
+                # Strict `is True`: a loose truthiness check would
+                # read a test double's auto-mock as "offline".
+                if reg._offline_mode_on() is True:
+                    from tools.registry import OFFLINE_MODE_MESSAGE
+                    return OFFLINE_MODE_MESSAGE
+            except Exception:
+                pass
+        return None
+
     def is_complex_web_request(self, query: str) -> bool:
         """
         Determines if a web query requires multi-step research, data extraction,
@@ -210,6 +229,9 @@ class WebAutomationEngine:
         top/first post, and first meaningful paragraph content. Supports live RSS, direct scraping,
         DDG fallback, and rich domain extraction.
         """
+        refusal = self._offline_refusal()
+        if refusal:
+            return refusal
         if not url.startswith("http"):
             url = "https://" + url
 
@@ -579,6 +601,9 @@ class WebAutomationEngine:
         Main entry point for intelligent web workflows.
         Routes to multi-tab browser automation OR deep product research & analysis.
         """
+        refusal = self._offline_refusal()
+        if refusal:
+            return refusal
         if self.is_multi_tab_request(query):
             return self.execute_multi_tab_automation(query)
         else:
@@ -698,6 +723,9 @@ class WebAutomationEngine:
         Handles visual browser automation: searches for items and opens each one in its own browser tab.
         Stops on blocker and returns structured ToolResult with status="needs_user" or "failed".
         """
+        refusal = self._offline_refusal()
+        if refusal:
+            return refusal
         info = self._extract_topic_and_platform(query)
         platform = info["platform"]
         topic = info["topic"]
@@ -802,6 +830,9 @@ class WebAutomationEngine:
         Executes deep web research, product data extraction, multi-factor analysis,
         and generates a detailed recommendation report for ANY topic with verified pricing and direct product links.
         """
+        refusal = self._offline_refusal()
+        if refusal:
+            return refusal
         info = self._extract_topic_and_platform(query)
         platform = info["platform"]
         topic = info["topic"]

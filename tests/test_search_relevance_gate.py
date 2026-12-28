@@ -181,6 +181,100 @@ class TestRelevanceGate(_AgentCase):
 
 
 # ---------------------------------------------------------------------------
+# Dec 27, 2026: the gate must judge COVERAGE, not any single shared word.
+# On the owner's machine, "What's the price of a flight to Tokyo?" was
+# answered from Price Chopper supermarkets, Price Industries and a
+# dictionary entry for "price" — every block shared the generic word
+# "price", none mentioned flights or Tokyo, and the old any-one-word
+# gate waved the page through, so the key-terms retry never fired.
+# ---------------------------------------------------------------------------
+
+PRICE_JUNK = (
+    "Retrieved 4 search snippet(s) for 'price of a flight to Tokyo':\n\n"
+    "• **Title**: Price Chopper Supermarkets - Weekly Flyer\n"
+    "  **Source**: https://www.pricechopper.com/flyer\n"
+    "  **Snippet**: Price Chopper supermarkets weekly deals and digital coupons for your local store.\n\n"
+    "• **Title**: Price Industries - Air Distribution Products\n"
+    "  **Source**: https://www.priceindustries.com/\n"
+    "  **Snippet**: Price Industries is a leader in air distribution products and critical environments.\n\n"
+    "• **Title**: price - Definition from Merriam-Webster\n"
+    "  **Source**: https://www.merriam-webster.com/dictionary/price\n"
+    "  **Snippet**: the price of something is the amount of money given or asked in exchange for it."
+)
+
+FLIGHT_RESULTS_TOKYO = (
+    "Retrieved 2 search snippet(s) for 'flight tokyo price':\n\n"
+    "• **Title**: Cheap Flights to Tokyo - Google Flights\n"
+    "  **Source**: https://www.google.com/travel/flights\n"
+    "  **Snippet**: Find cheap flights to Tokyo. Typical round-trip airfare starts around $650 depending on dates.\n\n"
+    "• **Title**: Tokyo Flight Deals - Skyscanner\n"
+    "  **Source**: https://www.skyscanner.com/\n"
+    "  **Snippet**: Compare airfare to Tokyo from hundreds of airlines and book the cheapest flight."
+)
+
+
+class TestRelevanceCoverage(_AgentCase):
+    def test_price_junk_is_irrelevant_for_tokyo_flight_question(self):
+        # Direct gate pin: a page covering only the generic word
+        # "price" (1 of the query's 3 content words) is off-topic.
+        self.assertFalse(self.agent._search_results_relevant(
+            PRICE_JUNK, "What's the price of a flight to Tokyo?"))
+
+    def test_tokyo_price_junk_triggers_key_terms_retry(self):
+        _exec, calls = self._search_mock(
+            PRICE_JUNK, retry_text=FLIGHT_RESULTS_TOKYO)
+        with patch.object(self.agent.tool_registry, "execute_tool",
+                          side_effect=_exec), \
+             patch.object(self.agent, "_cloud_brain_wanted",
+                          return_value=False), \
+             patch.object(self.agent.ollama_client, "generate_content",
+                          return_value=(
+                              "Flights to Tokyo start around $650. "
+                              "Source: https://www.google.com/travel/flights")):
+            res = self.agent._handle_grounded_research_query(
+                "What's the price of a flight to Tokyo?", "llama3.2:3b")
+        # Verbatim question first, bare key-terms retry second — with
+        # the generic fact-word "price" demoted to the end, where it
+        # can't poison the engine's matching.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], "flight tokyo price")
+        # Grounded in the retry's results; the junk is nowhere.
+        self.assertIn("google.com/travel/flights", res)
+        self.assertNotIn("Price Chopper", res)
+        self.assertNotIn("own knowledge", res)
+
+    def test_good_pages_still_pass_the_gate(self):
+        cases = [
+            (CANBERRA_RESULTS, "What's the capital of Australia?"),
+            (FLIGHT_RESULTS_TOKYO, "What's the price of a flight to Tokyo?"),
+        ]
+        for text, q in cases:
+            self.assertTrue(
+                self.agent._search_results_relevant(text, q), q)
+
+    def test_key_terms_have_no_question_scaffolding(self):
+        # The retry query is key terms only — no "how much" scaffolding
+        # ("much" is a stopword now, like "how"), and a generic
+        # fact-word never leads it.
+        self.assertEqual(
+            self.agent._search_key_terms(
+                "What's the price of a flight to Tokyo?"),
+            "flight tokyo price")
+        self.assertEqual(
+            self.agent._search_key_terms(
+                "How much does a hotel in Paris cost?"),
+            "hotel paris cost")
+        self.assertEqual(
+            self.agent._search_key_terms(
+                "How much is a train ticket to Chicago?"),
+            "train ticket chicago")
+        self.assertEqual(
+            self.agent._search_key_terms(
+                "What is the population of Japan?"),
+            "population japan")
+
+
+# ---------------------------------------------------------------------------
 # Tool layer: provider junk must not surface as a successful search.
 # ---------------------------------------------------------------------------
 class _FakeResponse:

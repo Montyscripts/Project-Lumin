@@ -3,6 +3,9 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { OllamaModelInfo, ModelSelectorState } from '../types/model-schema';
 import { soundFX } from '../sound-effects';
 
+// The fallback catalog is a shelf of options, not an install claim:
+// every entry starts isInstalled: false and is only replaced by the
+// server's real list (or by a completed pull) — Dec 27, 2026 audit.
 export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
   {
     name: 'llama3.2:3b',
@@ -18,7 +21,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Ultra-Fast',
     contextWindow: '128K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#22c55e',
   },
   {
@@ -35,7 +38,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Fast',
     contextWindow: '64K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#a855f7',
   },
   {
@@ -52,7 +55,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Fast',
     contextWindow: '128K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#00aaff',
   },
   {
@@ -69,7 +72,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Ultra-Fast',
     contextWindow: '128K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#22c55e',
   },
   {
@@ -86,7 +89,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Balanced',
     contextWindow: '64K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#c084fc',
   },
   {
@@ -103,7 +106,7 @@ export const DEFAULT_MODELS_CATALOG: OllamaModelInfo[] = [
     speedRating: 'Balanced',
     contextWindow: '128K tokens',
     isLoadedInVram: false,
-    isInstalled: true,
+    isInstalled: false,
     badgeColor: '#38bdf8',
   },
   {
@@ -183,6 +186,7 @@ const CLOUD_PROVIDERS: Array<{ id: string; lock: string; label: string; org: str
   { id: 'gemini', lock: 'cloud_brain:gemini', label: 'Gemini', org: 'Google · free tier' },
   { id: 'openai', lock: 'cloud_brain:openai', label: 'ChatGPT', org: 'OpenAI' },
   { id: 'anthropic', lock: 'cloud_brain:anthropic', label: 'Claude', org: 'Anthropic' },
+  { id: 'deepseek', lock: 'cloud_brain:deepseek', label: 'DeepSeek', org: 'DeepSeek' },
 ];
 
 function cloudLockLabel(activeModel: string): string | null {
@@ -514,30 +518,21 @@ export class LuminModelSelector extends LitElement {
       box-shadow: 0 0 8px rgba(0, 170, 255, 0.2);
     }
 
-    /* Scrollable Dropdown Options List */
+    /* Dropdown Options List — flows at natural height (Dec 27, 2026).
+       This used to be its own 240px scroll box nested inside the
+       runtime drawer's scrolling body: the double scroll trap hid
+       everything past the third cloud row (the DeepSeek row and every
+       local model) behind a near-invisible scrollbar, so the list
+       looked clipped and whole providers looked missing. The drawer
+       body is now the ONE scroll region in the popover and the whole
+       list — Auto-Router, all cloud providers, all local models,
+       daemon footer — is reachable by scrolling it. */
     .dropdown-options-list {
       display: flex;
       flex-direction: column;
       gap: 4px;
       padding: 6px;
-      max-height: 240px;
-      overflow-y: auto;
-      overscroll-behavior: contain;
       box-sizing: border-box;
-    }
-
-    .dropdown-options-list::-webkit-scrollbar {
-      width: 5px;
-    }
-    .dropdown-options-list::-webkit-scrollbar-track {
-      background: rgba(0, 0, 0, 0.2);
-    }
-    .dropdown-options-list::-webkit-scrollbar-thumb {
-      background: rgba(255, 255, 255, 0.15);
-      border-radius: 3px;
-    }
-    .dropdown-options-list::-webkit-scrollbar-thumb:hover {
-      background: var(--glow-color, #00aaff);
     }
 
     /* Option Item Rows */
@@ -1096,7 +1091,15 @@ export class LuminModelSelector extends LitElement {
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned HTTP ${response.status}`);
+        // Surface the server's own plain reason when it sent one
+        // (e.g. the Offline Mode refusal, M5) instead of a bare
+        // status code.
+        let serverReason = '';
+        try {
+          const errData = await response.json();
+          serverReason = (errData && (errData.error || errData.message)) || '';
+        } catch (e) {}
+        throw new Error(serverReason || `Server returned HTTP ${response.status}`);
       }
 
       if (response.body) {
@@ -1337,7 +1340,7 @@ export class LuminModelSelector extends LitElement {
     const activeInfo = this.getActiveModelInfo();
     const cloudLabel = cloudLockLabel(this.activeModel);
     const displayName = isCurrentAuto ? 'Auto-Router' : (cloudLabel || activeInfo?.displayName || this.activeModel);
-    const vramStatus = isCurrentAuto ? '⚡ AUTO' : (cloudLabel ? '☁ CLOUD' : (activeInfo?.isLoadedInVram ? 'VRAM' : (activeInfo ? activeInfo.parameterSize : 'ACTIVE')));
+    const vramStatus = isCurrentAuto ? '⚡ AUTO' : (cloudLabel ? '☁ CLOUD' : (activeInfo?.isLoadedInVram ? 'LOADED' : (activeInfo ? activeInfo.parameterSize : 'ACTIVE')));
 
     // Filter models
     const filteredModels = this.models.filter(m => {
@@ -1399,7 +1402,7 @@ export class LuminModelSelector extends LitElement {
             ${this.activeModelReason ? html`
               <div style="padding: 6px 12px; background: rgba(56, 189, 248, 0.08); border-bottom: 1px solid rgba(56, 189, 248, 0.2); font-size: 0.72rem; color: #bae6fd; display: flex; align-items: center; gap: 6px;" title="${this.activeModelReason}">
                 <span style="color: #38bdf8;">🎯</span>
-                <span style="font-weight: 600; white-space: nowrap;">Routing:</span>
+                <span style="font-weight: 600; white-space: nowrap;">Why this one:</span>
                 <span style="color: #ffffff; font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${this.activeModelReason}</span>
               </div>
             ` : ''}
@@ -1415,7 +1418,7 @@ export class LuminModelSelector extends LitElement {
                 <input 
                   type="text" 
                   class="dropdown-search-input" 
-                  placeholder="Filter models, tags, architecture..." 
+                  placeholder="Search brains…" 
                   .value=${this.searchQuery}
                   @input=${(e: Event) => { this.searchQuery = (e.target as HTMLInputElement).value; }}
                 />
@@ -1428,9 +1431,9 @@ export class LuminModelSelector extends LitElement {
                 <button type="button" class="cat-btn ${this.selectedCategory === 'all' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'all'; soundFX.playClick(); }}>All</button>
                 <button type="button" class="cat-btn ${this.selectedCategory === 'fast' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'fast'; soundFX.playClick(); }}>⚡ Fast</button>
                 <button type="button" class="cat-btn ${this.selectedCategory === 'coding' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'coding'; soundFX.playClick(); }}>💻 Code</button>
-                <button type="button" class="cat-btn ${this.selectedCategory === 'reasoning' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'reasoning'; soundFX.playClick(); }}>🧠 Logic</button>
-                <button type="button" class="cat-btn ${this.selectedCategory === 'vision' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'vision'; soundFX.playClick(); }}>👁️ Vision</button>
-                <button type="button" class="cat-btn ${this.selectedCategory === 'vram' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'vram'; soundFX.playClick(); }}>⭐ In VRAM</button>
+                <button type="button" class="cat-btn ${this.selectedCategory === 'reasoning' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'reasoning'; soundFX.playClick(); }}>🧠 Deep thinking</button>
+                <button type="button" class="cat-btn ${this.selectedCategory === 'vision' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'vision'; soundFX.playClick(); }}>👁️ Sees pictures</button>
+                <button type="button" class="cat-btn ${this.selectedCategory === 'vram' ? 'active' : ''}" @click=${() => { this.selectedCategory = 'vram'; soundFX.playClick(); }}>⭐ Loaded & ready</button>
               </div>
             </div>
 
@@ -1449,28 +1452,28 @@ export class LuminModelSelector extends LitElement {
                   <div class="option-info">
                     <div class="option-title-line">
                       <span style="color: #c084fc; font-size: 0.82rem;">⚡</span>
-                      <span class="option-name" style="color: #f3e8ff;">Auto-Router</span>
-                      <span class="cat-badge cat-auto">DYNAMIC</span>
+                      <span class="option-name" style="color: #f3e8ff;">Smart Router</span>
+                      <span class="cat-badge cat-auto">AUTO</span>
                     </div>
                     <div class="option-details-line">
-                      <span style="color: #d8b4fe;">Autonomous intent classification & optimal engine dispatch</span>
+                      <span style="color: #d8b4fe;">Lumin picks the best brain for each question</span>
                     </div>
                   </div>
 
                   ${isCurrentAuto ? html`
-                    <span class="active-indicator-badge auto">✓ ACTIVE</span>
+                    <span class="active-indicator-badge auto">✓ IN USE</span>
                   ` : ''}
                 </div>
               ` : ''}
 
               <!-- Cloud Brain Providers (lock the chat to one AI) -->
               ${(this.selectedCategory === 'all') && !this.searchQuery ? html`
-                <div style="padding: 8px 12px 2px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; color: #7dd3fc; text-transform: uppercase;">☁ Cloud Brain — pick your AI</div>
+                <div style="padding: 8px 12px 2px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; color: #7dd3fc; text-transform: uppercase;">☁ Online brains — pick one</div>
                 ${CLOUD_PROVIDERS.map((p) => {
                   const info = this.cloudBrainProviders ? this.cloudBrainProviders[p.id] : null;
                   const isActive = !isCurrentAuto && (this.activeModel || '').toLowerCase().trim() === p.lock;
                   const modelName = info?.model || '';
-                  const keyNote = info ? (info.configured ? 'key saved ✓' : 'no key yet — add it in Settings → Cloud Brain') : '';
+                  const keyNote = info ? (info.configured ? 'key saved ✓' : 'no key yet — add it in Settings → Brains & Models') : '';
                   return html`
                     <div
                       class="model-option-row cloud-brain-row ${isActive ? 'is-active' : ''}"
@@ -1491,7 +1494,7 @@ export class LuminModelSelector extends LitElement {
                         </div>
                       </div>
                       ${isActive ? html`
-                        <span class="active-indicator-badge auto">✓ ACTIVE</span>
+                        <span class="active-indicator-badge auto">✓ IN USE</span>
                       ` : ''}
                     </div>
                   `;
@@ -1532,7 +1535,7 @@ export class LuminModelSelector extends LitElement {
                         <span>${model.size}</span>
                         <span>•</span>
                         <span>${model.speedRating}</span>
-                        ${model.isLoadedInVram ? html`<span class="option-vram-tag">VRAM</span>` : ''}
+                        ${model.isLoadedInVram ? html`<span class="option-vram-tag">LOADED</span>` : ''}
                       </div>
 
                       ${isDownloading ? html`
@@ -1573,7 +1576,7 @@ export class LuminModelSelector extends LitElement {
                           <span>Get</span>
                         </button>
                       ` : isActive ? html`
-                        <span class="active-indicator-badge">✓ ACTIVE</span>
+                        <span class="active-indicator-badge">✓ IN USE</span>
                       ` : html`
                         <span class="status-badge-pill installed" title="Installed and ready">Ready</span>
                       `}
@@ -1602,15 +1605,15 @@ export class LuminModelSelector extends LitElement {
               <div class="footer-status-bar">
                 <div class="status-badge-inline">
                   <span class="status-dot-sm ${this.isOllamaRunning ? '' : 'offline'}"></span>
-                  <span>${this.isOllamaRunning ? 'Ollama Daemon Online' : 'Catalog Standby'}</span>
+                  <span>${this.isOllamaRunning ? 'Model engine: on' : 'Model engine: off'}</span>
                 </div>
                 <button 
                   type="button" 
                   class="rescan-action-btn ${this.isLoading ? 'spinning' : ''}" 
                   @click=${this.fetchModels}
-                  title="Rescan installed local models"
+                  title="Look for brains on this computer again"
                 >
-                  ${this.isLoading ? 'Scanning...' : '⟳ Rescan'}
+                  ${this.isLoading ? 'Looking…' : '⟳ Look again'}
                 </button>
               </div>
 
@@ -1618,7 +1621,7 @@ export class LuminModelSelector extends LitElement {
                 <input 
                   type="text" 
                   class="custom-tag-field" 
-                  placeholder="Custom model tag (e.g. codellama:13b)"
+                  placeholder="Brain name (e.g. codellama:13b)"
                   .value=${this.customModelInput}
                   @input=${(e: Event) => { this.customModelInput = (e.target as HTMLInputElement).value; }}
                   @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') this.handleCustomModelSubmit(); }}
@@ -1627,7 +1630,7 @@ export class LuminModelSelector extends LitElement {
                   type="button" 
                   class="custom-tag-submit-btn" 
                   @click=${this.handleCustomModelSubmit}
-                  title="Load custom Ollama tag"
+                  title="Use this brain"
                 >
                   Load
                 </button>

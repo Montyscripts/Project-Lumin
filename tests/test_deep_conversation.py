@@ -121,33 +121,37 @@ class TestDeepConversationRouting(unittest.TestCase):
 
     def test_deep_turn_never_picks_resident_3b(self):
         # The 3B is loaded in VRAM, both 8B models are installed but
-        # not loaded. A deep question must still go to the 8B — the
-        # resident shortcut is skipped for deep turns.
+        # not loaded. A deep question must still go to the 8B thinking
+        # partner — the resident shortcut is skipped for deep turns.
+        # Dec 27, 2026 (audit M2): deep leads with llama3.1:8b, the
+        # documented thinking partner; dolphin3 leads writing/persona.
         signals = self._deep_signals(["llama3.2:3b"])
         chosen, reason = self.router.select_model_with_reason(signals, self.installed)
-        self.assertIn("dolphin3", chosen, reason)
+        self.assertIn("llama3.1:8b", chosen, reason)
         self.assertNotIn("llama3.2:3b", chosen)
 
     def test_deep_turn_picks_8b_via_signals(self):
         signals = self._deep_signals([])
-        chosen = self.router.select_model_with_signals(signals, self.installed)
-        self.assertIn("dolphin3", chosen)
+        chosen, _reason = self.router.select_model_with_reason(signals, self.installed)
+        self.assertIn("llama3.1:8b", chosen)
 
     def test_deep_turn_falls_back_to_llama_8b_without_dolphin(self):
         signals = self._deep_signals([])
-        chosen = self.router.select_model_with_signals(
+        chosen, _reason = self.router.select_model_with_reason(
             signals, ["llama3.2:3b", "llama3.1:8b"]
         )
         self.assertIn("llama3.1:8b", chosen)
 
     def test_deep_turn_uses_3b_only_when_no_8b_installed(self):
         signals = self._deep_signals(["llama3.2:3b"])
-        chosen = self.router.select_model_with_signals(signals, ["llama3.2:3b"])
+        chosen, _reason = self.router.select_model_with_reason(signals, ["llama3.2:3b"])
         self.assertEqual(chosen, "llama3.2:3b")
 
     def test_deep_models_list_is_8b_first(self):
-        self.assertTrue(DEEP_CHAT_MODELS[0].startswith("dolphin3"))
-        self.assertIn("llama3.1:8b", DEEP_CHAT_MODELS[:4])
+        # Dec 27, 2026 (audit M2): the thinking partner leads the deep
+        # list; dolphin3 (the writing/persona lead) is the next 8B.
+        self.assertEqual(DEEP_CHAT_MODELS[0], "llama3.1:8b")
+        self.assertIn("dolphin3", DEEP_CHAT_MODELS[:4])
         # The fast 3B is last resort, never leading.
         self.assertEqual(DEEP_CHAT_MODELS[-1], "llama3.2:3b")
 

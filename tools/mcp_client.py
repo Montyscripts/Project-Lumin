@@ -481,7 +481,40 @@ class MCPClientManager:
         self.servers: Dict[str, Dict[str, Any]] = {}
         self._transports: Dict[str, MCPTransport] = {}
         self._connectors = None
+        # Offline gate injection point (Dec 27, 2026 re-audit C9):
+        # the tool registry wires its own checker here; standalone
+        # managers read the "offline_mode" key from agent_config.json.
+        self.offline_checker = None
         self._load_config()
+
+    # -- offline gate (Dec 27, 2026 re-audit C9) ------------------------------
+    def _offline_mode_on(self) -> bool:
+        """True when Offline Mode is on — the same truth the tool
+        registry's central gate reads."""
+        checker = getattr(self, "offline_checker", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                pass
+        try:
+            if os.path.exists(self.agent_config_path):
+                with open(self.agent_config_path, "r", encoding="utf-8") as f:
+                    return bool(json.load(f).get("offline_mode", False))
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _offline_message() -> str:
+        try:
+            from tools.registry import OFFLINE_MODE_MESSAGE
+            return OFFLINE_MODE_MESSAGE
+        except Exception:
+            return (
+                "Offline Mode is on — that needs the internet, so I "
+                "didn't do it. Nothing was sent anywhere."
+            )
 
     # -- connectors (lazy) --------------------------------------------------
     @property
@@ -811,6 +844,25 @@ class MCPClientManager:
             }
 
         transport_kind = target_server.get("transport", "http")
+
+        # Offline gate (Dec 27, 2026 re-audit C9): call_remote_tool is
+        # a choke point of its own — the agent and this manager's NL
+        # handler call it directly, bypassing the registry. Refuse
+        # NETWORK transports while Offline Mode is on: HTTP servers
+        # and network built-in connectors. Local doors stay open:
+        # stdio servers run on this machine, and the sqlite builtin
+        # is a local database.
+        if self._offline_mode_on():
+            connector_name = BUILTIN_CONNECTORS.get(target_key, target_key)
+            is_network = (
+                transport_kind == "http"
+                or (transport_kind == "builtin" and connector_name != "sqlite_database")
+            )
+            if is_network:
+                return {
+                    "error": True,
+                    "message": self._offline_message(),
+                }
 
         # -- built-in connectors (Runway / ElevenLabs / Google / SQLite) ------
         if transport_kind == "builtin" or target_key in BUILTIN_CONNECTORS:

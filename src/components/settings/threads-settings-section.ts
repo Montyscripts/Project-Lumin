@@ -89,26 +89,26 @@ export function renderThreadsSettingsSection(host: any): TemplateResult {
     <div class="settings-tab-banner" id="threads-settings-banner">
       <div class="settings-tab-banner-info">
         <h3>
-          <span class="section-icon">💬</span> Threads
+          <span class="section-icon">💬</span> Saved Chats
         </h3>
         <p>
           Long conversations, saved on disk. Pick up right where you left off — even after a restart.
         </p>
       </div>
       <div class="settings-header-badge">
-        ${threads ? `${threads.length} thread${threads.length === 1 ? '' : 's'}` : 'Loading…'}
+        ${threads ? `${threads.length} chat${threads.length === 1 ? '' : 's'}` : 'Loading…'}
       </div>
     </div>
 
     <div class="form-section" id="threads-about-section">
       <div style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); line-height: 1.5;">
-        Threads live in <code>agent_memory.json</code> on this computer — they survive restarts.
-        Delete removes a message from disk for good. Kept messages are never summarized away
-        and are loaded word-for-word into every turn.
+        Your chats are saved on this computer, so they're still here after a restart.
+        Delete removes a message for good. A kept message is never forgotten —
+        Lumin holds onto it word for word.
       </div>
       <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="config-btn" style="height: 32px; padding: 0 14px;" @click=${() => { soundFX.playClick(); host.newThread?.(); }}>
-          + New thread
+          + New chat
         </button>
         <button type="button" class="config-btn" style="height: 32px; padding: 0 14px;" @click=${() => { soundFX.playClick(); host.refreshThreads?.(); }}>
           Refresh
@@ -124,7 +124,7 @@ export function renderThreadsSettingsSection(host: any): TemplateResult {
               <span class="section-icon">📖</span> ${openThread.title || 'Conversation'}
             </h4>
             <button type="button" class="config-btn" style="height: 30px; padding: 0 12px; font-size: 0.78rem;" @click=${() => { soundFX.playClick(); host.closeThreadView?.(); }}>
-              ← All threads
+              ← All chats
             </button>
           </div>
           ${openThread.summary
@@ -134,13 +134,13 @@ export function renderThreadsSettingsSection(host: any): TemplateResult {
             : ''}
           ${openThread.messages && openThread.messages.length
             ? openThread.messages.map((m: any, i: number) => messageRow(m, i))
-            : html`<div style="font-size: 0.85rem; color: #64748b;">No messages in this thread yet.</div>`}
+            : html`<div style="font-size: 0.85rem; color: #64748b;">No messages in this chat yet.</div>`}
           <div style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); margin-top: 4px;">
             ${openThread.id === activeId
-              ? 'This is the active thread — the next thing you say continues it.'
-              : 'Open this thread to make it active, and the next thing you say continues it.'}
+              ? 'This is the chat you\'re in — your next message continues it.'
+              : 'Jump back in, and your next message continues this chat.'}
             ${openThread.id !== activeId
-              ? html` <button type="button" class="config-btn" style="height: 28px; padding: 0 10px; font-size: 0.78rem; margin-left: 6px;" @click=${() => { soundFX.playClick(); host.openThreadById?.(openThread.id); }}>Make active</button>`
+              ? html` <button type="button" class="config-btn" style="height: 28px; padding: 0 10px; font-size: 0.78rem; margin-left: 6px;" @click=${() => { soundFX.playClick(); host.openThreadById?.(openThread.id); }}>Jump back in</button>`
               : ''}
           </div>
         </div>
@@ -149,15 +149,15 @@ export function renderThreadsSettingsSection(host: any): TemplateResult {
         <div class="form-section" id="threads-list-section">
           <div class="form-section-header">
             <h4 class="form-section-title">
-              <span class="section-icon">📚</span> Saved threads
+              <span class="section-icon">📚</span> Saved chats
             </h4>
-            <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Open one to resume it</span>
+            <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Open one to jump back in</span>
           </div>
           ${host.threadsLoading
-            ? html`<div style="font-size: 0.85rem; color: #64748b;">Loading threads…</div>`
+            ? html`<div style="font-size: 0.85rem; color: #64748b;">Loading…</div>`
             : threads && threads.length
               ? threads.map((t: any, i: number) => threadRow(t, i))
-              : html`<div style="font-size: 0.85rem; color: #64748b;">No saved threads yet. Just keep talking — every conversation is saved automatically.</div>`}
+              : html`<div style="font-size: 0.85rem; color: #64748b;">No saved chats yet. Just keep talking — every chat is saved on its own.</div>`}
         </div>
       `}
   `;

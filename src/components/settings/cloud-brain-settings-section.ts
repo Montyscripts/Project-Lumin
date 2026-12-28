@@ -9,11 +9,11 @@ import { soundFX } from '../../sound-effects';
  * go to a frontier cloud model instead of the local 8B — it can
  * actually teach, not just give okay answers.
  *
- * Three providers are wired, each with its OWN API key and model:
- * Google Gemini (free tier — the default), OpenAI (ChatGPT) and
- * Anthropic (Claude). Keys live in agent_config.json -> mcp_api_keys
- * under per-provider slots (cloud_brain / cloud_openai /
- * cloud_anthropic) and are saved with POST /api/connectors/set-key
+ * Four providers are wired, each with its OWN API key and model:
+ * Google Gemini (free tier — the default), OpenAI (ChatGPT),
+ * Anthropic (Claude) and DeepSeek. Keys live in agent_config.json ->
+ * mcp_api_keys under per-provider slots (cloud_brain / cloud_openai /
+ * cloud_anthropic / cloud_deepseek) and are saved with POST /api/connectors/set-key
  * ({provider} names the slot). A key is never rendered back — the UI
  * only ever shows "key saved" or "no key saved" per provider.
  *
@@ -58,12 +58,20 @@ const PROVIDERS: Array<{
     defaultModel: 'claude-sonnet-5-5',
     keyBlurb: 'From your Anthropic account — usage is billed by Anthropic.',
   },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    org: 'DeepSeek',
+    defaultModel: 'deepseek-chat',
+    keyBlurb: 'From your DeepSeek account — usage is billed by DeepSeek.',
+  },
 ];
 
 const KEY_LINKS: { [id: string]: { url: string; text: string } } = {
   gemini: { url: 'https://aistudio.google.com/apikey', text: 'aistudio.google.com/apikey' },
   openai: { url: 'https://platform.openai.com/api-keys', text: 'platform.openai.com/api-keys' },
   anthropic: { url: 'https://console.anthropic.com/settings/keys', text: 'console.anthropic.com/settings/keys' },
+  deepseek: { url: 'https://platform.deepseek.com/api_keys', text: 'platform.deepseek.com/api_keys' },
 };
 
 export function renderCloudBrainSettingsSection(host: any): TemplateResult {
@@ -114,8 +122,8 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
   };
 
   const badge = cfg.enabled
-    ? (anyKey ? 'Cloud Brain: ON' : 'ON — needs a key')
-    : 'Local only';
+    ? (anyKey ? 'Online brains: ON' : 'ON — needs a key')
+    : 'This computer only';
 
   const modelFor = (p: { id: string; defaultModel: string }): string => {
     const fromProviders = providers[p.id]?.model;
@@ -124,13 +132,133 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
     return fromProviders || fromCfg || legacy || p.defaultModel;
   };
 
+  return html`
+    <!-- Header Banner -->
+    <div class="settings-tab-banner" id="cloud-brain-settings-banner">
+      <div class="settings-tab-banner-info">
+        <h3>
+          <span class="section-icon">☁️</span> Online brains
+        </h3>
+        <p>
+          Lumin thinks on this computer by default. When you're online, the hardest questions can go to a big
+          online brain instead — Gemini, ChatGPT, Claude or DeepSeek. Paste a key once and it's ready.
+          Everyday chat stays on this computer, and offline the local brain answers and says so.
+        </p>
+      </div>
+      <div class="settings-header-badge">${badge}</div>
+    </div>
+
+    <!-- Section 1: On / off -->
+    <div class="form-section" id="cloud-brain-toggle-section">
+      <div class="form-section-header">
+        <h4 class="form-section-title">
+          <span class="section-icon">🔌</span> Use online brains when I'm online
+        </h4>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Off until you turn it on</span>
+      </div>
+      <label style="display: flex; align-items: center; gap: 10px; font-size: 0.9rem; cursor: pointer;">
+        <input type="checkbox" .checked=${!!cfg.enabled} @change=${(e: Event) => toggle(e, (e.currentTarget as HTMLInputElement).checked)} />
+        <span>Send hard questions to an online brain when this computer is online</span>
+      </label>
+      <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
+        When it's off, or when you're offline, or when the online brain doesn't answer, the brain on this
+        computer answers instead — and tells you. Online answers are labelled in chat, so you always know
+        who replied. Picking an online brain in the model list at the top turns this on for that brain by itself.
+      </p>
+      <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px;">
+        <label style="font-size: 0.85rem;">
+          Usual online brain (for hard questions)
+          <select
+            style="margin-left: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15);"
+            .value=${cfg.provider || 'gemini'}
+            @change=${setProvider}>
+            <option value="gemini">Gemini (free tier)</option>
+            <option value="openai">ChatGPT (OpenAI)</option>
+            <option value="anthropic">Claude (Anthropic)</option>
+            <option value="deepseek">DeepSeek</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <!-- Section 2: One key + model per provider -->
+    <div class="form-section" id="cloud-brain-provider-section">
+      <div class="form-section-header">
+        <h4 class="form-section-title">
+          <span class="section-icon">🧠</span> Your online brains
+        </h4>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Each one has its own key</span>
+      </div>
+      ${PROVIDERS.map((p) => {
+        const info = providers[p.id];
+        const configured = info?.configured;
+        const link = KEY_LINKS[p.id];
+        return html`
+          <div style="border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px;">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <b style="font-size: 0.95rem;">${p.label}</b>
+              <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8);">${p.org}</span>
+              <span style="margin-left: auto; font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">
+                ${configured === true ? 'Key saved ✓' : configured === false ? 'No key saved' : 'Checking…'}
+              </span>
+            </div>
+            <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0;">
+              ${p.keyBlurb} Get one at
+              <a href="${link.url}" target="_blank" rel="noopener" style="color: #38bdf8;">${link.text}</a>,
+              then paste it below. The key is stored only on this computer, never shown back, and only ever sent to ${p.org}.
+            </p>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+              <input
+                type="password"
+                placeholder="Paste your ${p.label} key here"
+                autocomplete="off"
+                style="flex: 1; min-width: 220px; padding: 8px 10px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15);" />
+              <button
+                type="button"
+                class="config-btn"
+                style="height: 34px; padding: 0 14px; font-size: 0.82rem;"
+                ?disabled=${saving}
+                @click=${saveKey(p.id)}>
+                ${saving ? 'Saving…' : 'Save key'}
+              </button>
+              <label style="font-size: 0.85rem;">
+                Model
+                <input
+                  type="text"
+                  style="margin-left: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15); width: 170px;"
+                  .value=${modelFor(p)}
+                  placeholder="${p.defaultModel}"
+                  @change=${setModel(p.id)} />
+              </label>
+            </div>
+          </div>
+        `;
+      })}
+      ${keyStatus
+        ? html`<p style="font-size: 0.82rem; margin: 4px 0 0; color: ${keyStatus.startsWith('Saved') ? '#4ade80' : '#fca5a5'};">${keyStatus}</p>`
+        : ''}
+      <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
+        Gemini's starter model, <b>gemini-3.8-flash</b>, is Google's current one (the older 2.x names
+        stopped working Dec 1, 2026). The free tier has limits — a few questions a minute and a daily cap.
+        If it ever says the limit is hit, wait a bit — the brain on this computer still works meanwhile.
+      </p>
+    </div>
+  `;
+}
+
+/**
+ * "The AI's name" block — rendered under Settings → About You (moved out
+ * of the Cloud Brain tab in the plain-language settings pass; same
+ * controls, same save flow).
+ */
+export function renderAssistantNameBlock(host: any): TemplateResult {
   // Assistant identity (Dec 17, 2026): the assistant's name + saved
   // profiles, stored in agent_config.json (assistant_name /
   // assistant_profiles) and loaded/saved via the host's
   // loadAssistantSettings / saveAssistantName / *AssistantProfile
-  // methods — the same /api/config save pattern as the cloud brain
-  // settings below. The agent re-reads the name every turn, so a save
-  // applies live; the title and chat labels update immediately.
+  // methods. Rendered under Settings → About You since the
+  // plain-language pass (the name lives with the other identity
+  // controls, not with the cloud keys).
   if (!host.assistantSettingsLoaded && !host.assistantSettingsLoading && typeof host.loadAssistantSettings === 'function') {
     host.loadAssistantSettings();
   }
@@ -171,31 +299,16 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
   };
 
   return html`
-    <!-- Header Banner -->
-    <div class="settings-tab-banner" id="cloud-brain-settings-banner">
-      <div class="settings-tab-banner-info">
-        <h3>
-          <span class="section-icon">☁️</span> Cloud Brain
-        </h3>
-        <p>
-          Local by default, frontier when you're online. Pick your AI — Gemini, ChatGPT or Claude — paste that
-          provider's key once, and Lumin uses it for the hard questions (or lock the chat to it in the top-left
-          model selector). Casual chat stays local, and offline the local model answers and says so.
-        </p>
-      </div>
-      <div class="settings-header-badge">${badge}</div>
-    </div>
-
     <!-- Section 0: Assistant identity — name + saved profiles -->
     <div class="form-section" id="assistant-identity-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">✨</span> Assistant name &amp; profiles
+          <span class="section-icon">✨</span> The AI's name
         </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">The project stays Lumin — the assistant's name is yours</span>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">You can call it anything</span>
       </div>
       <label style="display: flex; align-items: center; gap: 10px; font-size: 0.9rem; flex-wrap: wrap;">
-        <span>Assistant name</span>
+        <span>AI's name</span>
         <input
           type="text"
           maxlength="40"
@@ -207,9 +320,9 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
         <span style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8);">currently: <b>${displayName}</b></span>
       </label>
       <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
-        The name shows up in the top-left title, on the assistant's chat messages, in its answers and its
-        prompts — and you can also rename it from chat ("call yourself …"). Clear the field and save to go
-        back to the default. Changes apply on the next message, no restart needed.
+        This name shows at the top of the screen and on the AI's messages. You can also rename the AI by
+        chatting — just say "call yourself …". Clear the box to go back to the starter name.
+        Changes take effect on your next message.
       </p>
       <div class="assistant-profile-row" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px;">
         <button
@@ -217,7 +330,7 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
           class="action-btn"
           @click=${saveProfile}
           style="padding: 6px 12px; border-radius: 8px; cursor: pointer;"
-        >Save current as profile</button>
+        >Save this name as a profile</button>
         ${profileNames.length
           ? html`
             <select
@@ -228,107 +341,12 @@ export function renderCloudBrainSettingsSection(host: any): TemplateResult {
             <button type="button" class="action-btn" @click=${applyProfile} style="padding: 6px 12px; border-radius: 8px; cursor: pointer;">Apply</button>
             <button type="button" class="action-btn" @click=${deleteProfile} style="padding: 6px 12px; border-radius: 8px; cursor: pointer;">Delete</button>
           `
-          : html`<span style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8);">No saved profiles yet — a profile remembers the name and personality (IDENTITY.md) together.</span>`}
+          : html`<span style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8);">No saved profiles yet — a profile saves a name and a personality together, so you can swap between them.</span>`}
       </div>
       ${nameStatus
         ? html`<p style="font-size: 0.82rem; margin: 8px 0 0;">${nameStatus}</p>`
         : ''}
     </div>
 
-    <!-- Section 1: On / off -->
-    <div class="form-section" id="cloud-brain-toggle-section">
-      <div class="form-section-header">
-        <h4 class="form-section-title">
-          <span class="section-icon">🔌</span> Use the cloud brain when online
-        </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Off by default — you turn it on deliberately</span>
-      </div>
-      <label style="display: flex; align-items: center; gap: 10px; font-size: 0.9rem; cursor: pointer;">
-        <input type="checkbox" .checked=${!!cfg.enabled} @change=${(e: Event) => toggle(e, (e.currentTarget as HTMLInputElement).checked)} />
-        <span>Route hard questions to the cloud brain when the machine is online</span>
-      </label>
-      <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
-        When it's off, or when you're offline, or when the cloud call fails, the local model answers — and says so
-        plainly. Answers from the cloud brain are labelled in chat, so you can always tell which brain replied.
-        Locking a provider in the top-left model selector turns the cloud brain on for that provider automatically.
-      </p>
-      <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px;">
-        <label style="font-size: 0.85rem;">
-          Default provider (for unlocked hard questions)
-          <select
-            style="margin-left: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15);"
-            .value=${cfg.provider || 'gemini'}
-            @change=${setProvider}>
-            <option value="gemini">Gemini (free tier)</option>
-            <option value="openai">ChatGPT (OpenAI)</option>
-            <option value="anthropic">Claude (Anthropic)</option>
-          </select>
-        </label>
-      </div>
-    </div>
-
-    <!-- Section 2: One key + model per provider -->
-    <div class="form-section" id="cloud-brain-provider-section">
-      <div class="form-section-header">
-        <h4 class="form-section-title">
-          <span class="section-icon">🧠</span> Your AI providers
-        </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Each provider has its own key and model</span>
-      </div>
-      ${PROVIDERS.map((p) => {
-        const info = providers[p.id];
-        const configured = info?.configured;
-        const link = KEY_LINKS[p.id];
-        return html`
-          <div style="border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px;">
-            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-              <b style="font-size: 0.95rem;">${p.label}</b>
-              <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8);">${p.org}</span>
-              <span style="margin-left: auto; font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">
-                ${configured === true ? 'Key saved ✓' : configured === false ? 'No key saved' : 'Checking…'}
-              </span>
-            </div>
-            <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0;">
-              ${p.keyBlurb} Get one at
-              <a href="${link.url}" target="_blank" rel="noopener" style="color: #38bdf8;">${link.text}</a>,
-              then paste it below. The key is stored only on this computer, never shown back, and only ever sent to ${p.org}.
-            </p>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-              <input
-                type="password"
-                placeholder="Paste your ${p.label} API key here"
-                autocomplete="off"
-                style="flex: 1; min-width: 220px; padding: 8px 10px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15);" />
-              <button
-                type="button"
-                class="config-btn"
-                style="height: 34px; padding: 0 14px; font-size: 0.82rem;"
-                ?disabled=${saving}
-                @click=${saveKey(p.id)}>
-                ${saving ? 'Saving…' : 'Save key'}
-              </button>
-              <label style="font-size: 0.85rem;">
-                Model
-                <input
-                  type="text"
-                  style="margin-left: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-secondary, #1e293b); color: inherit; border: 1px solid rgba(255,255,255,0.15); width: 170px;"
-                  .value=${modelFor(p)}
-                  placeholder="${p.defaultModel}"
-                  @change=${setModel(p.id)} />
-              </label>
-            </div>
-          </div>
-        `;
-      })}
-      ${keyStatus
-        ? html`<p style="font-size: 0.82rem; margin: 4px 0 0; color: ${keyStatus.startsWith('Saved') ? '#4ade80' : '#fca5a5'};">${keyStatus}</p>`
-        : ''}
-      <p style="font-size: 0.82rem; color: var(--text-secondary, #94a3b8); margin: 8px 0 0;">
-        Gemini's default model <b>gemini-3.8-flash</b> is Google's named model for new projects (the 2.5 models were
-        deprecated Dec 1, 2026 — don't switch back to a 2.x name). Gemini's free tier is rate-limited (a few requests
-        a minute, a daily cap — your exact limits show in AI Studio); if it ever says the limit is hit, wait a bit —
-        the local model still works meanwhile.
-      </p>
-    </div>
   `;
 }

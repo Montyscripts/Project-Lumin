@@ -6,7 +6,6 @@
 """
 import sys
 import os
-import traceback
 
 # Enforce Python Version Policy: Support 3.11, 3.12, 3.13, 3.14
 if sys.version_info < (3, 11) or sys.version_info >= (3, 15):
@@ -66,11 +65,13 @@ def main():
     except Exception as e:
         if logger:
             logger.critical(f"Agent crashed on start: {e}", exc_info=True)
+        # The full traceback goes to the log only (the logger.critical
+        # above, exc_info=True). The user sees the plain-language
+        # checklist below — never a raw traceback (Dec 27, 2026
+        # audit M3).
         print(f"\n[Fatal System Error] Agent crashed on start: {e}")
+        print(" The technical details were written to lumin.log.")
         print("\n" + "=" * 76)
-        print(" Python Traceback:")
-        traceback.print_exc()
-        print("=" * 76)
         print(" LUMIN RECOVERY CHECKLIST:")
         print(" 1. Python Version: Run with Python 3.11, 3.12, 3.13, or 3.14.")
         print(" 2. Virtual Env: Ensure running inside the project venv (venv\\Scripts\\python.exe).")

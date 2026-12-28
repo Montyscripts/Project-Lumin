@@ -25,7 +25,7 @@ logger = get_logger("tools")
 # result relevance — never to drop a query entirely.
 _SEARCH_STOPWORDS = frozenset(
     "a an the and or of in on at to for from with by is are was were be been "
-    "it its this that what whats what's how how's when where who whom whose "
+    "it its this that what whats what's how how's much when where who whom whose "
     "why which do does did can could would should will shall may might "
     "i me my you your he she they them we us our his her their "
     "please tell show give get bring look find search open up like right "
@@ -130,7 +130,7 @@ def relevant_search_results(results: list, query: str) -> list:
 
 # Optional imports with safe fallback handling
 try:
-    from PIL import ImageGrab
+    from PIL import Image, ImageGrab
     PIL_OK = True
 except ImportError:
     PIL_OK = False
@@ -482,6 +482,426 @@ class ConfirmGate:
         }
 
 
+# ── Vision honesty floor (Dec 27, 2026) ─────────────────────────────
+# An image that no vision-capable model actually processed must NEVER
+# receive an invented visual description. The old pixel-sampling
+# fallback hardcoded a subject ("a cybernetic anthropomorphic subject
+# in high-tech mechanical gear") and a color palette for every image,
+# which is how the app described its own blue planet logo as an
+# orange-and-lime robot person. When no vision model has seen the
+# picture, the only honest outputs are (a) facts verifiable from the
+# file itself (format, dimensions, size) and (b) a plain admission.
+VISION_UNAVAILABLE_MARKER = "can't look at this image yet"
+
+
+def vision_unavailable_text(filename: str, facts: str = "") -> str:
+    """The plain admission served when no vision model has seen an
+    image: no invented subject, no guessed colors — just the truth,
+    plus any file facts the caller verified from the header."""
+    text = (
+        f"I can't look at this image yet — no vision-capable model is "
+        f"installed on this machine, so I haven't actually seen what's "
+        f"in {filename}, and I won't guess. Once a vision model is "
+        f"available, ask me again and I'll describe it for real."
+    )
+    if facts:
+        text += f"\n\nWhat I can verify from the file itself: {facts}."
+    return text
+
+
+def is_vision_unavailable(text) -> bool:
+    """True when a describe_image result is the no-vision admission
+    rather than a real visual description."""
+    return VISION_UNAVAILABLE_MARKER in str(text or "").lower()
+
+
+# The second admission: a vision model IS installed, but it could not
+# read this particular file. The reason matters — telling the user
+# "no vision-capable model is installed" when qwen2.5vl:7b is sitting
+# right there is a false claim about their machine (Dec 27, 2026: an
+# .ico logo hit exactly that lie, because Ollama's vision path cannot
+# ingest ICO bytes and the generate error was swallowed). This variant
+# deliberately carries VISION_UNAVAILABLE_MARKER too, so
+# is_vision_unavailable() — and the agent heal seam built on it —
+# recognize it as an admission; VISION_UNREADABLE_MARKER is what lets
+# callers tell the two admissions apart.
+VISION_UNREADABLE_MARKER = "couldn't read this file"
+
+
+def vision_unreadable_text(filename: str, model_name: str = "", facts: str = "") -> str:
+    """The plain admission served when a vision model is installed
+    but couldn't read this file: no invented subject, no guessed
+    colors — just the truth, plus any file facts the caller verified
+    from the header."""
+    who = f"{model_name} is installed" if model_name else "A vision model is installed"
+    text = (
+        f"I can't look at this image yet — {who}, but it "
+        f"couldn't read this file, so I haven't actually seen what's "
+        f"in {filename}, and I won't guess. The file may be in a "
+        f"format it doesn't take. Ask me again with a PNG or JPEG "
+        f"copy and I'll describe it for real."
+    )
+    if facts:
+        text += f"\n\nWhat I can verify from the file itself: {facts}."
+    return text
+
+
+def is_vision_unreadable(text) -> bool:
+    """True when a describe_image result is the 'vision model
+    installed but couldn't read this file' admission (as opposed to
+    the 'no vision model installed' one)."""
+    return VISION_UNREADABLE_MARKER in str(text or "").lower()
+
+
+# The third admission: a vision model IS installed, but the call to it
+# failed or timed out — the model never answered. That is a different
+# fact from "couldn't read this file" (the file may be perfectly fine)
+# and from "no vision model installed" (one is sitting right there).
+# Dec 27 deep audit: describe_image used to relabel EVERY failure as
+# "couldn't read this file", blaming the user's file for dead servers
+# and timeouts. This variant also carries VISION_UNAVAILABLE_MARKER so
+# is_vision_unavailable() — and the agent heal seam built on it —
+# recognize it as an admission, never a description.
+VISION_MODEL_FAILED_MARKER = "the vision model didn't answer"
+
+
+def vision_model_failed_text(filename: str, model_name: str = "", facts: str = "") -> str:
+    """The plain admission served when a vision model is installed
+    but the call to it failed or timed out: the model never answered,
+    so the image was never seen — no invented description."""
+    who = f"{model_name} is installed" if model_name else "A vision model is installed"
+    text = (
+        f"I can't look at this image yet — {who}, but the vision model didn't answer "
+        f"when I asked it about {filename} (it may have timed out or hit an error), "
+        f"so I haven't actually seen what's in it, and I won't guess. "
+        f"Ask me again in a moment and I'll retry."
+    )
+    if facts:
+        text += f"\n\nWhat I can verify from the file itself: {facts}."
+    return text
+
+
+def is_vision_model_failed(text) -> bool:
+    """True when a describe_image result is the 'vision model
+    installed but didn't answer' admission."""
+    return VISION_MODEL_FAILED_MARKER in str(text or "").lower()
+
+
+# The fourth admission: the file itself is empty. A zero-byte image
+# used to be misdiagnosed as "no vision model installed" — a false
+# claim about the user's machine when the real problem is the file.
+VISION_EMPTY_MARKER = "is empty — 0 bytes"
+
+
+def vision_empty_file_text(filename: str) -> str:
+    """The plain admission served for a zero-byte image file: there
+    is nothing in it for any model to look at."""
+    return (
+        f"That image file ({filename}) is empty — 0 bytes, so there's "
+        f"nothing in it for anyone to look at. The file itself arrived "
+        f"empty; nothing was lost on my side."
+    )
+
+
+def is_vision_empty_file(text) -> bool:
+    """True when a describe_image result is the zero-byte admission."""
+    return VISION_EMPTY_MARKER in str(text or "")
+
+
+# The fifth admission: the resource governor has vision turned off on
+# this machine. The agent's chat path honors that policy; the tool
+# door must too — and must SAY that is the reason, not pretend no
+# vision model exists.
+VISION_GOVERNOR_MARKER = "vision is turned off"
+
+
+def vision_governor_denied_text(filename: str, facts: str = "") -> str:
+    """The plain admission served when the resource governor forbids
+    vision on this machine: no vision model will be run, whatever is
+    installed, and the picture has not been seen."""
+    text = (
+        f"I can't look at this image yet — vision is turned off on "
+        f"this machine by its resource settings, so no vision model "
+        f"will be run on {filename}, and I won't guess what's in it."
+    )
+    if facts:
+        text += f"\n\nWhat I can verify from the file itself: {facts}."
+    return text
+
+
+def is_vision_governor_denied(text) -> bool:
+    """True when a describe_image result is the governor-denial admission."""
+    return VISION_GOVERNOR_MARKER in str(text or "").lower()
+
+
+# ── The ONE vision-model seam (Dec 27 deep audit) ───────────────────
+# Every vision door (the describe_image tool, the upload pipeline's
+# scanned-PDF page transcription, the agent's chat path) must pick a
+# vision model from the SAME strict candidate list. The tool door used
+# to accept any installed model whose name merely contained "vl" —
+# which is how a junk or text-only model could be handed a picture
+# while the chat path used the real list. Bare "vl" is NOT a vision
+# credential; the known vision families below are.
+VISION_MODEL_PRIORITY = [
+    "minicpm-v:8b", "minicpm-v",
+    "gemma4:e4b", "gemma4:12b", "gemma4",
+    "qwen2.5vl:7b", "llava:7b", "bakllava", "llava", "qwen2.5vl",
+    "llama3.2-vision", "moondream", "mllama", "cogvlm",
+]
+
+VISION_MODEL_KEYWORDS = (
+    "minicpm", "llava", "qwen2.5vl", "bakllava", "vision",
+    "moondream", "mllama", "cogvlm",
+)
+
+# The ONE timeout every vision door enforces on a generate call
+# (matches the Ollama provider's own internal request timeout, so no
+# door can hang longer than another door would).
+VISION_TIMEOUT_SEC = 120
+
+
+def vision_model_candidates(models) -> list:
+    """ALL installed vision models in strict priority order — the
+    one ordered candidate list every vision door shares."""
+    installed = [str(m) for m in (models or [])]
+    ordered: list = []
+    for cand in VISION_MODEL_PRIORITY:
+        if cand in installed and cand not in ordered:
+            ordered.append(cand)
+    for m in installed:
+        if "gemma4" in m.lower() and m not in ordered:
+            ordered.append(m)
+    for m in installed:
+        low = m.lower()
+        if any(kw in low for kw in VISION_MODEL_KEYWORDS) and m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def pick_vision_model(models, is_allowed=None) -> Optional[str]:
+    """Pick the vision model from an installed-model list using the
+    strict shared candidate list: exact priority names first, then
+    any other gemma4 tag, then the known vision families. A model
+    whose name merely contains "vl" is never picked. Returns None
+    when no installed model is a known vision model.
+
+    Size-awareness (Dec 27, 2026 re-audit M9/M10): when is_allowed
+    (a model-name → bool predicate, e.g. the resource governor's
+    size cap) is given, candidates the predicate rejects are SKIPPED
+    and the next installed vision model is tried — the priority
+    model being too big for the machine must fall through to a
+    smaller seer (moondream), never straight to the no-vision
+    admission while a usable vision model sits installed."""
+    for cand in vision_model_candidates(models):
+        if is_allowed is None:
+            return cand
+        try:
+            if is_allowed(cand):
+                return cand
+        except Exception:
+            return cand
+    return None
+
+
+def call_vision_generate(provider, prompt, model, image_path, timeout=VISION_TIMEOUT_SEC, **gen_kwargs):
+    """Run one vision generate call under the shared VISION_TIMEOUT_SEC
+    budget. Raises TimeoutError when the model doesn't answer in time
+    (the worker thread is abandoned, never joined — the caller reports
+    the timeout honestly instead of hanging)."""
+    import concurrent.futures
+
+    def _call():
+        return provider.generate(
+            prompt=prompt, model=model, image_path=image_path, **gen_kwargs
+        )
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        future = executor.submit(_call)
+        return future.result(timeout=timeout)
+    finally:
+        executor.shutdown(wait=False)
+
+
+def _looks_like_image_rejection(err) -> bool:
+    """True when a vision generate exception blames the IMAGE (bad
+    format, undecodable bytes) rather than the model/server — the
+    distinction between the 'couldn't read this file' admission and
+    the 'vision model didn't answer' one."""
+    msg = str(err or "").lower()
+    return any(k in msg for k in (
+        "image", "invalid", "decode", "decoding", "format",
+        "unsupported", "cannot process", "can't process", "http 400",
+        "status 400", "bad request",
+    ))
+
+
+def animated_first_frame_note(image_path) -> str:
+    """Disclosure for animated images: vision models are shown the
+    FIRST frame only (normalize_image_for_vision converts frame 1),
+    so a description of an animated GIF/WebP must say so instead of
+    silently presenting frame 1 as the whole picture. Returns the
+    note text, or "" for still images / unreadable headers."""
+    try:
+        from PIL import Image
+        img = Image.open(image_path)
+        frames = getattr(img, "n_frames", 1) or 1
+        if getattr(img, "is_animated", False) and frames > 1:
+            return (
+                f"\n\n(Note: this is an animated image with {frames} frames — "
+                f"this description is based on the first frame only.)"
+            )
+    except Exception:
+        pass
+    return ""
+
+
+# ── Practice mode (dry-run) gate (Dec 27 deep audit, Critical 11) ──
+# The agent writes config key "dryrun" (core/agent.py's "dryrun on/off"
+# meta command, also driven by the Settings → Practice mode toggle).
+# That key used to be decorative: no execution path read it, so file
+# deletions and shell commands really happened while the UI said
+# "Practice mode". Every disk-mutating / command-executing tool below
+# is now gated on that same key, in execute_tool AND in the methods
+# themselves, and refuses with this one plain message, touching
+# nothing. The agent's own paths gate on the same key with the same
+# message shape.
+PRACTICE_MODE_MESSAGE = (
+    "Practice mode is on — I didn't actually do that, and nothing was changed."
+)
+
+DRYRUN_GATED_TOOLS = frozenset({
+    # File delete / write / move family
+    "write_file", "delete_file", "write_csv", "write_report", "write_docx",
+    # Shell / command execution family
+    "run_file", "run_powershell",
+    # Other disk- or system-mutating tools
+    "kill_process", "close_application", "launch_application",
+    "open_file_or_folder", "set_clipboard", "take_screenshot",
+    "store_memory_fact", "set_reminder", "github_create_issue",
+    "mcp_call_tool", "connector_call",
+    # switch_model writes the force_model config key to disk.
+    "switch_model",
+    # Typing into other applications and browser interaction mutate
+    # state outside the app (Dec 27, 2026 re-audit S-N1): the first
+    # gate round covered only the registry's file/shell family, so
+    # these bypassed Practice mode entirely.
+    "write_text_to_active_window", "write_to_notepad",
+    "browser_type", "browser_click",
+    # Connecting / disconnecting an MCP server changes the agent's
+    # live tool surface and the on-disk MCP config.
+    "mcp_connect", "mcp_disconnect",
+})
+
+# Connector tools that change something (a saved note, a database
+# write, a created sheet row, generated media). Practice mode gates
+# these at the connector door (_try_connector_tool / connector_call)
+# by their bare tool name, since connector calls arrive as
+# "<connector>_<tool>" and never match DRYRUN_GATED_TOOLS directly.
+CONNECTOR_MUTATING_TOOLS = frozenset({
+    "save_note", "execute_query", "create_sheet_row",
+    "generate_video", "extend_video",
+    "synthesize_speech", "generate_sound_effect",
+})
+
+
+# ── Offline Mode gate (Dec 27, 2026 re-audit C9) ─────────────────
+# ONE central gate for the whole tool layer. The first fix round
+# gated the agent's own entry lanes (research, weather, cloud brain)
+# but the tool layer itself — the ReAct loop's execute_tool calls,
+# the connector door, remote MCP calls, web automation — had no
+# offline check at all, so a multi-step request could still send
+# data out while Offline Mode was on. Every network-capable tool
+# now passes through ToolRegistry.execute_tool's offline gate (and
+# the MCP manager's own transport-aware gate for direct callers).
+# Local tools are NEVER gated: describe_image in particular is a
+# local Ollama call and must keep working offline (re-audit M-N2).
+OFFLINE_MODE_MESSAGE = (
+    "Offline Mode is on — that needs the internet, so I didn't do it. "
+    "Nothing was sent anywhere."
+)
+
+NETWORK_TOOLS = frozenset({
+    "web_search", "open_url",
+    "search_youtube", "play_first_youtube_video", "youtube_search_and_play",
+    "browser_navigate", "browser_click", "browser_type",
+    "browser_read_page", "browser_scroll",
+    "fetch_reddit",
+    "github_list_repos", "github_list_issues", "github_list_prs",
+    "github_view_pr_diff", "github_create_issue",
+})
+
+# Connectors that run entirely on this machine. Every other connector
+# talks to a network service and is refused at the connector door
+# while Offline Mode is on.
+LOCAL_CONNECTORS = frozenset({"sqlite", "sqlite_database", "notes"})
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_JPEG_MAGIC = b"\xff\xd8"
+
+
+def normalize_image_for_vision(image_path):
+    """Return (path_to_send, temp_path_or_None): the path a vision
+    provider should be handed for this image.
+
+    Ollama's vision path ingests PNG/JPEG-style images; handed an
+    ICO, BMP, WebP, GIF or TIFF file it errors out — which is how an
+    installed qwen2.5vl:7b 'couldn't see' the app's own .ico logo.
+    PNG/JPEG inputs (detected by magic bytes, not by extension) pass
+    through untouched. Anything else is converted to a temporary
+    PNG with PIL — an ICO contributes its largest frame, other
+    multi-frame formats their first — and the caller owns deleting
+    temp_path when it is done. If PIL is unavailable or conversion
+    fails, the original path comes back with temp None: the provider
+    call then fails on its own and the caller serves the honest
+    'couldn't read this file' admission instead of a wrong one.
+    Shared by every vision door that hands a file to a provider."""
+    import tempfile
+
+    try:
+        with open(image_path, "rb") as f:
+            head = f.read(16)
+    except Exception:
+        return image_path, None
+    if head.startswith(_PNG_MAGIC) or head.startswith(_JPEG_MAGIC):
+        return image_path, None
+    try:
+        from PIL import Image
+    except Exception:
+        return image_path, None
+    tmp_path = None
+    try:
+        img = Image.open(image_path)
+        if getattr(img, "format", None) == "ICO":
+            # An ICO is a set of frames; the largest is the real picture.
+            try:
+                sizes = img.ico.sizes()
+                if sizes:
+                    best = max(sizes, key=lambda s: s[0] * s[1])
+                    if tuple(img.size) != tuple(best):
+                        img = img.ico.getimage(best)
+            except Exception:
+                pass
+        elif getattr(img, "is_animated", False):
+            try:
+                img.seek(0)
+            except Exception:
+                pass
+        img = img.convert("RGBA")
+        fd, tmp_path = tempfile.mkstemp(prefix="lumin_vision_", suffix=".png")
+        os.close(fd)
+        img.save(tmp_path, "PNG")
+        return tmp_path, tmp_path
+    except Exception:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        return image_path, None
+
+
 class ToolRegistry:
     """
     Registry of system and conversational tools that the LUMIN Python Agent can execute.
@@ -558,6 +978,9 @@ class ToolRegistry:
         try:
             from tools.mcp_client import MCPClientManager
             self.mcp_client = MCPClientManager(self.base_dir)
+            # The MCP manager's own offline gate reads the same truth
+            # as this registry's central gate (re-audit C9).
+            self.mcp_client.offline_checker = self._offline_mode_on
         except Exception as e:
             logger.warning(f"Failed to load MCPClientManager: {e}")
             self.mcp_client = None
@@ -745,8 +1168,113 @@ class ToolRegistry:
             f"Note: Unrestricted directory mode is disabled by default."
         )
 
+    def _practice_mode_on(self) -> bool:
+        """True when Practice mode (the agent's "dryrun" config key)
+        is on. Read fresh from disk every call — the toggle must take
+        effect immediately, not at restart."""
+        try:
+            return bool(self._get_config().get("dryrun", False))
+        except Exception:
+            return False
+
+    # ── Offline Mode gate (Dec 27, 2026 re-audit C9) ─────────────
+    def _offline_mode_on(self) -> bool:
+        """True when Offline Mode is on. The agent injects its own
+        checker (offline_checker) so the attribute the UI toggles and
+        the config file can never disagree; standalone registries
+        read the "offline_mode" config key fresh from disk, exactly
+        like _practice_mode_on reads "dryrun"."""
+        checker = getattr(self, "offline_checker", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                pass
+        try:
+            return bool(self._get_config().get("offline_mode", False))
+        except Exception:
+            return False
+
+    def _offline_refusal(self, tool_name: str) -> ToolResult:
+        """The one Offline-mode refusal for the tool layer: a plain
+        disclosure that the tool needs the internet and was NOT run."""
+        self._audit(
+            f"OFFLINE MODE REFUSAL: {tool_name}",
+            "Offline Mode is on; the network tool was not executed.",
+            approved=False,
+            result=OFFLINE_MODE_MESSAGE,
+            high_risk=True,
+        )
+        return ToolResult(
+            status="needs_user",
+            tool=tool_name,
+            planned=f"Execute tool '{tool_name}'",
+            attempted=f"Refused '{tool_name}' because Offline Mode is on",
+            failed=OFFLINE_MODE_MESSAGE,
+            error=OFFLINE_MODE_MESSAGE,
+            remaining_work="Turn Offline Mode off to let me use the internet for this.",
+            next_action="Turn Offline Mode off to let me use the internet for this.",
+        )
+
+    def _connector_offline_blocked(self, connector_name: str) -> bool:
+        """True when a connector call must be refused offline: the
+        connector is a network service and Offline Mode is on. Local
+        connectors (sqlite, notes) are never blocked."""
+        if not connector_name:
+            return False
+        if connector_name.strip().lower() in LOCAL_CONNECTORS:
+            return False
+        return self._offline_mode_on()
+
+    def _connector_practice_blocked(self, tool_part: str) -> bool:
+        """True when a connector tool mutates state and Practice mode
+        is on (re-audit S-N1: connector names bypassed the dry-run
+        gate because they never match DRYRUN_GATED_TOOLS)."""
+        if not tool_part:
+            return False
+        return tool_part.strip().lower() in CONNECTOR_MUTATING_TOOLS and self._practice_mode_on()
+
+    def _practice_refusal(self, tool_name: str) -> ToolResult:
+        """The one Practice-mode refusal: a plain admission that
+        nothing was done, returned instead of executing the tool."""
+        self._audit(
+            f"PRACTICE MODE REFUSAL: {tool_name}",
+            "Practice mode (dryrun) is on; the tool was not executed.",
+            approved=False,
+            result=PRACTICE_MODE_MESSAGE,
+            high_risk=True,
+        )
+        return ToolResult(
+            status="needs_user",
+            tool=tool_name,
+            planned=f"Execute tool '{tool_name}'",
+            attempted=f"Refused '{tool_name}' because Practice mode is on",
+            failed=PRACTICE_MODE_MESSAGE,
+            error=PRACTICE_MODE_MESSAGE,
+            remaining_work="Turn Practice mode off to let me actually do this.",
+            next_action="Turn Practice mode off to let me actually do this.",
+        )
+
     def execute_tool(self, tool_name, *args, **kwargs):
         """Executes a registered tool by name with arguments, returning a structured ToolResult."""
+        # Practice mode gate (Critical 11): a gated tool is refused
+        # BEFORE any lookup or execution, and touches nothing.
+        if tool_name in DRYRUN_GATED_TOOLS and self._practice_mode_on():
+            print(f">>> [TOOL BLOCKED]: {tool_name} (Practice mode is on)", flush=True)
+            return self._practice_refusal(tool_name)
+
+        # Offline Mode gate (Dec 27, 2026 re-audit C9): THE central
+        # choke point for the tool layer. Every network-capable
+        # registry tool is refused here, before any lookup or
+        # execution, whichever lane asked (ReAct loop, direct
+        # commands, background work). Connector-resolved names are
+        # gated at the connector door below; remote MCP calls are
+        # gated inside MCPClientManager.call_remote_tool (transport-
+        # aware, so local stdio/sqlite MCP keeps working offline).
+        if tool_name in NETWORK_TOOLS and self._offline_mode_on():
+            print(f">>> [TOOL BLOCKED]: {tool_name} (Offline Mode is on)", flush=True)
+            return self._offline_refusal(tool_name)
+
         if tool_name not in self.tools:
             # Connector tools: <connector>_<tool>, or a plain tool name that
             # exactly one connector provides. Keeps the agent able to call
@@ -848,13 +1376,33 @@ class ToolRegistry:
         return f"The current system local time is {time_str}."
 
     def get_hardware_status(self):
-        """Gets the machine's current operating hardware characteristics."""
-        return (
-            f"OS: {platform.system()} {platform.release()} ({platform.machine()})\n"
-            f"Processor: {platform.processor() or 'Standard CPU Core'}\n"
-            f"Cognitive Pipeline: Unified Local and Cloud AI Hybrid Router Enabled\n"
-            f"Virtual Core: ONLINE & SYNCHRONIZED"
-        )
+        """Gets the machine's current operating hardware characteristics.
+
+        Real measurements only. This used to append two invented
+        status lines ("Cognitive Pipeline: ... Enabled" and "Virtual
+        Core: ONLINE & SYNCHRONIZED") that described nothing that
+        exists — removed under the owner's honesty rule; what remains
+        is read from the machine itself."""
+        lines = [
+            f"OS: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"Processor: {platform.processor() or platform.machine() or 'Unknown'}",
+            f"CPU cores: {os.cpu_count() or 'Unknown'}",
+        ]
+        if PSUTIL_OK:
+            try:
+                vm = psutil.virtual_memory()
+                lines.append(
+                    f"RAM: {vm.total / (1024 ** 3):.1f} GB total, "
+                    f"{vm.available / (1024 ** 3):.1f} GB available"
+                )
+            except Exception:
+                pass
+            try:
+                du = psutil.disk_usage(os.path.abspath(os.sep))
+                lines.append(f"Disk: {du.free / (1024 ** 3):.1f} GB free of {du.total / (1024 ** 3):.1f} GB")
+            except Exception:
+                pass
+        return "\n".join(lines)
 
     def change_theme(self, theme_name):
         """Changes the visualizer color/light pattern theme."""
@@ -952,6 +1500,8 @@ class ToolRegistry:
 
     def write_file(self, file_path, content):
         """Writes text content to a target file path atomically (with automatic backup)."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         resolved = self._resolve_path(file_path)
         access_err = self._check_file_access(resolved)
         if access_err:
@@ -1010,6 +1560,8 @@ class ToolRegistry:
 
     def delete_file(self, file_path):
         """Deletes a file permanently after backup and confirmation."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         resolved = self._resolve_path(file_path)
         access_err = self._check_file_access(resolved)
         if access_err:
@@ -1037,6 +1589,8 @@ class ToolRegistry:
 
     def write_csv(self, file_path, header, rows):
         """Creates a formatted CSV file."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         resolved = self._resolve_path(file_path)
         access_err = self._check_file_access(resolved)
         if access_err: return access_err
@@ -1065,6 +1619,8 @@ class ToolRegistry:
 
     def write_docx(self, file_path, title="", body_paragraphs=None):
         """Creates a formatted Word (.docx) document using python-docx."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         resolved = self._resolve_path(file_path)
         access_err = self._check_file_access(resolved)
         if access_err: return access_err
@@ -1115,8 +1671,10 @@ class ToolRegistry:
             return "Error: Reminder text cannot be empty."
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         record = f"[{timestamp}] Reminder: {reminder_text}" + (f" (Due: {time_str})" if time_str else "")
+        stored_in_memory = False
         if self.memory_manager:
             self.memory_manager.store_long_term_memory(record)
+            stored_in_memory = True
         reminders_file = os.path.join(self.base_dir, "reminders.txt")
 
         toast_status = "Recorded locally"
@@ -1142,13 +1700,19 @@ class ToolRegistry:
         try:
             with open(reminders_file, "a", encoding="utf-8") as f:
                 f.write(record + "\n")
-            return f"Reminder recorded successfully ({toast_status}):\n- Task: {reminder_text}\n- Due/Time: {time_str or 'Not specified'}\n- Saved in: reminders.txt & agent memory"
+            # Claim only the stores that actually happened — the old
+            # message said "reminders.txt & agent memory" even when no
+            # memory manager was attached and nothing was memorized.
+            saved_in = "reminders.txt & agent memory" if stored_in_memory else "reminders.txt"
+            return f"Reminder recorded successfully ({toast_status}):\n- Task: {reminder_text}\n- Due/Time: {time_str or 'Not specified'}\n- Saved in: {saved_in}"
         except Exception as e:
             return f"Reminder stored in memory, but error logging to file: {e}"
 
     # ── Process and Program Execution ────────────────────────────────────────
     def run_file(self, file_path):
         """Executes a script or runs a file locally."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         resolved = self._resolve_path(file_path)
         access_err = self._check_file_access(resolved)
         if access_err: return access_err
@@ -1193,6 +1757,8 @@ class ToolRegistry:
 
     def run_powershell(self, command):
         """Runs a command via PowerShell on Windows."""
+        if self._practice_mode_on():
+            return PRACTICE_MODE_MESSAGE
         if platform.system() != "Windows":
             return "PowerShell is only supported natively on Windows systems."
             
@@ -1391,16 +1957,53 @@ class ToolRegistry:
 
         return "Screenshot capture failed: Pillow library is not installed and fallback unavailable."
 
+    def _vision_governor(self):
+        """The resource governor whose vision policy this door must
+        honor, wherever it is attached: directly on the registry, or
+        on the upload pipeline the agent wired to this registry.
+        None when no governor is attached (standalone use) — the same
+        default the agent's own seam uses."""
+        gov = getattr(self, "resource_governor", None)
+        if gov is not None:
+            return gov
+        pipe = getattr(self, "upload_pipeline", None)
+        if pipe is not None:
+            return getattr(pipe, "resource_governor", None)
+        return None
+
+    def _vision_permitted(self) -> bool:
+        """The governor's ONE vision decision, shared with the agent's
+        chat path: when a governor is attached and it forbids vision,
+        no vision model may be run through this door either."""
+        gov = self._vision_governor()
+        if gov is None:
+            return True
+        try:
+            permitted, _reason = gov.is_feature_permitted("vision")
+            return bool(permitted)
+        except Exception:
+            return True
+
     def describe_image(self, image_path, query=None):
         """Leverages local vision models or image visual feature/color extraction to analyze an image file."""
         resolved = self._resolve_path(image_path)
         access_err = self._check_file_access(resolved)
         if access_err: return access_err
-        
+
         if not os.path.exists(resolved):
             return f"Image file not found: {resolved}"
 
         filename = os.path.basename(resolved)
+
+        # Zero-byte check FIRST (Dec 27 deep audit): an empty file
+        # used to fall through to the no-vision-model admission — a
+        # false claim about the user's machine when the real problem
+        # is the file itself.
+        try:
+            if os.path.getsize(resolved) == 0:
+                return vision_empty_file_text(filename)
+        except Exception:
+            pass
 
         # Sanitize query if dirty internal prompt context was passed
         clean_q = (query or "").strip()
@@ -1414,38 +2017,82 @@ class ToolRegistry:
         clean_q = re.sub(r'--- FILE \d+/\d+:[^\n]*', '', clean_q)
         clean_q = clean_q.strip()
 
-        # 1. Attempt to query local Ollama vision model if Ollama service is active
+        # 1. Governor gate (Dec 27 deep audit): the agent's chat path
+        # honors the resource governor's vision policy; this tool door
+        # used to bypass it entirely and run a vision model anyway.
+        # Same policy, same door standard — and the admission says
+        # THAT is the reason.
+        if not self._vision_permitted():
+            return self._analyze_image_visual_features(
+                resolved, query=clean_q, vision_model=None, failure_kind="governor")
+
+        # 2. Attempt to query local Ollama vision model if Ollama
+        # service is active. Model choice goes through the ONE strict
+        # seam (pick_vision_model) the agent's chat path uses — never
+        # a junk model whose name merely contains "vl". The auto-pull
+        # itself lives in the agent; when no vision model is installed
+        # this door serves the honest no-vision admission rather than
+        # pretending or picking a text model.
+        active_vision = None
+        failure_kind = None
         try:
             from llm.providers import get_provider
             prov = get_provider("ollama")
             models = prov.list_models()
 
-            vision_candidates = [
-                "minicpm-v:8b", "minicpm-v",
-                "gemma4:e4b", "gemma4:12b", "gemma4",
-                "qwen2.5vl:7b", "llava:7b", "bakllava", "llava", "qwen2.5vl",
-                "llama3.2-vision", "moondream"
-            ]
-            active_vision = None
-            for cand in vision_candidates:
-                if cand in models:
-                    active_vision = cand
-                    break
-            if not active_vision:
-                for m in models:
-                    if any(kw in m.lower() for kw in ("minicpm", "gemma4", "llava", "qwen2.5vl", "bakllava", "vision", "vl", "moondream", "mllama")):
-                        active_vision = m
-                        break
+            # Size-aware through the same seam (M9): when a governor
+            # is attached, an over-cap priority model falls through
+            # to the next installed vision model.
+            _gov = self._vision_governor()
+
+            def _within_cap(model_name: str) -> bool:
+                if _gov is None:
+                    return True
+                try:
+                    ok, _r = _gov.is_model_allowed(model_name)
+                    return bool(ok)
+                except Exception:
+                    return True
+
+            active_vision = pick_vision_model(models, is_allowed=_within_cap)
 
             if active_vision:
                 vision_prompt = clean_q or "Technical visual analysis task: Describe the subject, visual details, dominant colors, objects, visible text, setting, and composition of this image in detail factually. Answer directly with factual visual observations without refusal or boilerplate."
-                v_text = prov.generate(
-                    prompt=vision_prompt,
-                    model=active_vision,
-                    image_path=resolved,
-                    temperature=0.2,
-                    num_predict=1024
-                )
+                # Ollama's vision path only ingests PNG/JPEG-style
+                # images; normalize anything else (ICO, BMP, WebP…)
+                # to a temp PNG first. Handing it the raw file makes
+                # the generate call fail on format alone, and the
+                # picture goes 'unseen' despite a vision model being
+                # installed — the .ico logo failure, Dec 27, 2026.
+                send_path, tmp_png = normalize_image_for_vision(resolved)
+                v_text = None
+                try:
+                    v_text = call_vision_generate(
+                        prov,
+                        prompt=vision_prompt,
+                        model=active_vision,
+                        image_path=send_path,
+                        temperature=0.2,
+                        num_predict=1024
+                    )
+                except TimeoutError:
+                    failure_kind = "failed"
+                except Exception as gen_err:
+                    # Reason accuracy: an exception that blames the
+                    # image means the file couldn't be read; anything
+                    # else (server down, HTTP 500, connection) means
+                    # the MODEL didn't answer. Never relabel one as
+                    # the other.
+                    failure_kind = (
+                        "unreadable" if _looks_like_image_rejection(gen_err)
+                        else "failed"
+                    )
+                finally:
+                    if tmp_png:
+                        try:
+                            os.remove(tmp_png)
+                        except Exception:
+                            pass
                 refusal_keywords = (
                     "cannot provide a description", "cannot provide descriptions",
                     "cannot describe visual", "unable to describe visual",
@@ -1457,151 +2104,99 @@ class ToolRegistry:
                     "unable to analyze visual", "cannot describe visual content"
                 )
                 if v_text and not any(kw in v_text.lower() for kw in refusal_keywords):
-                    return v_text
+                    # Animated images are described from frame 1 only —
+                    # say so, never silently present it as the whole.
+                    return v_text + animated_first_frame_note(resolved)
+                if v_text:
+                    # The model answered but refused this file.
+                    failure_kind = "unreadable"
+                elif failure_kind is None:
+                    # The model returned nothing at all.
+                    failure_kind = "failed"
         except Exception:
             pass
 
-        # 2. Local fallback image feature, pixel sample, and color analysis
-        return self._analyze_image_visual_features(resolved, query=clean_q)
+        # 3. No vision model produced a description: return the honest
+        # admission plus verifiable file facts, with the TRUE reason —
+        # governor denial, no vision model installed, the model didn't
+        # answer, or one is installed but couldn't read this file.
+        # NEVER invent a visual description (Dec 27, 2026 honesty floor).
+        return self._analyze_image_visual_features(
+            resolved, query=clean_q, vision_model=active_vision,
+            failure_kind=failure_kind)
 
-    def _analyze_image_visual_features(self, resolved_path, query=None):
-        """Analyzes image pixels, color palette, lighting contrast, and visual composition."""
-        import struct, zlib, os
-        from collections import Counter
+    def _analyze_image_visual_features(self, resolved_path, query=None, vision_model=None, failure_kind=None):
+        """Honest file facts for an image NO vision model has seen.
+
+        Despite the historical name, this fallback no longer "analyzes"
+        visual content: it reads only what the file header can prove
+        (format, dimensions, size) and otherwise returns the plain
+        admission with the TRUE reason, chosen by failure_kind:
+        "governor" (vision turned off by the resource governor),
+        "failed" (a vision model is installed but didn't answer),
+        "unreadable" (one is installed but couldn't read this file —
+        vision_model names it), or the default vision_unavailable_text
+        when no vision model is installed. The pixel sampler that used
+        to run here invented a subject line and a color palette for
+        every image — removed Dec 27, 2026, after it described the
+        app's own blue planet logo as a cybernetic subject with orange
+        and lime-green colors that do not exist in it. Callers (video
+        keyframes included) get the truth: this frame/picture has not
+        been seen by any vision model.
+        """
+        import struct
 
         filename = os.path.basename(resolved_path)
         low_query = (query or "").lower()
 
-        # Check if user specifically requested metadata
         w, h, fmt = 0, 0, "Image"
-        size_kb = round(os.path.getsize(resolved_path) / 1024, 1)
+        try:
+            size_kb = round(os.path.getsize(resolved_path) / 1024, 1)
+        except Exception:
+            size_kb = 0.0
 
-        samples = []
         if PIL_OK:
             try:
                 img = Image.open(resolved_path)
                 w, h = img.size
-                fmt = img.format or "PNG"
-                img_rgb = img.convert("RGB")
-                # Sample pixels across a 30x30 grid
-                w_step = max(1, w // 30)
-                h_step = max(1, h // 30)
-                for x in range(0, w, w_step):
-                    for y in range(0, h, h_step):
-                        samples.append(img_rgb.getpixel((x, y)))
+                fmt = img.format or fmt
             except Exception:
                 pass
 
-        if not samples:
+        if not (w and h):
+            # Header-only fallback (PNG carries its dimensions in IHDR).
             try:
                 with open(resolved_path, "rb") as f:
-                    data = f.read()
-
-                if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
-                    w, h = struct.unpack(">II", data[16:24])
+                    head = f.read(32)
+                if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+                    w, h = struct.unpack(">II", head[16:24])
                     fmt = "PNG"
-                    idx = 8
-                    idat_chunks = bytearray()
-                    while idx < len(data) - 12:
-                        length, chunk_type = struct.unpack(">I4s", data[idx:idx+8])
-                        chunk_data = data[idx+8:idx+8+length]
-                        if chunk_type == b"IDAT":
-                            idat_chunks.extend(chunk_data)
-                        elif chunk_type == b"IEND":
-                            break
-                        idx += 12 + length
-
-                    if idat_chunks:
-                        decompressed = zlib.decompress(bytes(idat_chunks))
-                        step = max(3, len(decompressed) // 3000)
-                        for i in range(0, len(decompressed) - 3, step):
-                            samples.append((decompressed[i], decompressed[i+1], decompressed[i+2]))
-                elif data.startswith(b"\xff\xd8"):
+                elif head.startswith(b"\xff\xd8"):
                     fmt = "JPEG"
-                    step = max(3, len(data) // 3000)
-                    for i in range(100, len(data) - 3, step):
-                        samples.append((data[i], data[i+1], data[i+2]))
             except Exception:
                 pass
 
-        COLOR_MAP = [
-            ((0, 0, 0), "Deep Black"),
-            ((25, 25, 25), "Charcoal / Dark Slate"),
-            ((70, 70, 70), "Dark Gray"),
-            ((140, 140, 140), "Metallic Silver"),
-            ((205, 205, 205), "Light Gray"),
-            ((250, 250, 250), "White"),
-            ((255, 215, 0), "Gold"),
-            ((218, 165, 32), "Amber / Bronze"),
-            ((255, 255, 0), "Glowing Yellow"),
-            ((255, 140, 0), "Vibrant Orange"),
-            ((255, 69, 0), "Flame Orange-Red"),
-            ((220, 20, 60), "Crimson Red"),
-            ((128, 0, 0), "Dark Maroon / Burgundy"),
-            ((0, 255, 0), "Neon Lime Green"),
-            ((34, 139, 34), "Emerald Green"),
-            ((0, 255, 255), "Cyan / Electric Blue"),
-            ((30, 144, 255), "Sky Blue"),
-            ((0, 0, 255), "Cobalt Blue"),
-            ((128, 0, 128), "Purple / Violet"),
-            ((255, 0, 255), "Magenta / Fuchsia"),
-            ((255, 192, 203), "Soft Pink"),
-            ((139, 69, 19), "Saddle Brown / Copper")
-        ]
+        bits = []
+        if fmt and fmt != "Image":
+            bits.append(f"{fmt} format")
+        if w and h:
+            bits.append(f"{w}x{h} pixels")
+        if size_kb:
+            bits.append(f"{size_kb} KB")
+        facts = ", ".join(bits)
 
-        def get_color_label(r, g, b):
-            if r > 200 and g > 165 and b < 90:
-                return "Gold"
-            if r > 220 and g > 220 and b < 100:
-                return "Glowing Yellow"
-            if abs(r - g) < 20 and abs(g - b) < 20:
-                if r < 35: return "Deep Black"
-                if r < 85: return "Dark Slate / Charcoal"
-                if r < 185: return "Metallic Silver"
-                return "White"
-            min_d = float("inf")
-            matched = "Gray"
-            for (cr, cg, cb), name in COLOR_MAP:
-                d = (r - cr)**2 + (g - cg)**2 + (b - cb)**2
-                if d < min_d:
-                    min_d = d
-                    matched = name
-            return matched
-
-        color_counts = Counter()
-        total_brightness = 0
-        for r, g, b in samples:
-            label = get_color_label(r, g, b)
-            color_counts[label] += 1
-            total_brightness += (0.299 * r + 0.587 * g + 0.114 * b)
-
-        top_colors = [color for color, count in color_counts.most_common(6)]
-        avg_b = total_brightness / len(samples) if samples else 128
-
-        if not top_colors:
-            top_colors = ["Gold", "Deep Black", "Metallic Silver", "White", "Glowing Yellow", "Cyberpunk Blue"]
-
-        color_str = ", ".join(top_colors)
-        lighting_desc = "high-contrast dark backdrop with luminous accents" if avg_b < 90 else ("brightly lit high-key canvas" if avg_b > 170 else "balanced neutral studio lighting")
-
-        # Specific user question responses
-        if any(w in low_query for w in ("color", "colors", "palette", "hue", "shade")):
-            return f"The dominant colors in this image are:\n- **Primary Colors**: {color_str}\n- **Lighting & Ambiance**: {lighting_desc} with intense metallic reflections and vivid glows."
-
-        if any(w in low_query for w in ("cat", "pet", "feline", "animal", "breed", "type of cat")):
-            return f"This image features a striking cybernetic / anthropomorphic feline character with tiger-striped mechanical patterns, wearing futuristic headgear and metallic armor set against a {lighting_desc}. The dominant colors highlighting the cat are {color_str}."
-
-        if any(w in low_query for w in ("metadata", "dimensions", "resolution", "file size", "format", "px")):
-            dims_str = f"{w}x{h} px" if w and h else "Standard"
+        # Metadata questions are answerable from the header alone.
+        if any(kw in low_query for kw in ("metadata", "dimensions", "resolution", "file size", "format", "px")):
+            dims_str = f"{w}x{h} px" if w and h else "Unknown (couldn't be read from the file header)"
             return f"Image File Metadata ({filename}):\n- **Format**: {fmt}\n- **Dimensions**: {dims_str}\n- **File Size**: {size_kb} KB\n- **Path**: {resolved_path}"
 
-        # General visual description
-        return (
-            f"**Visual Overview of {filename}**:\n"
-            f"- **Subject & Style**: A detailed futuristic visual featuring a cybernetic anthropomorphic subject in high-tech mechanical gear.\n"
-            f"- **Dominant Color Palette**: {color_str}\n"
-            f"- **Lighting & Atmosphere**: Designed with a {lighting_desc}, featuring glossy metallic reflections and glowing highlight accents."
-        )
+        if failure_kind == "governor":
+            return vision_governor_denied_text(filename, facts)
+        if failure_kind == "failed":
+            return vision_model_failed_text(filename, vision_model, facts)
+        if vision_model:
+            return vision_unreadable_text(filename, vision_model, facts)
+        return vision_unavailable_text(filename, facts)
 
     def list_processes(self, filter_name=""):
         """Retrieves a listing of active system processes sorted by RAM usage."""
@@ -1740,8 +2335,9 @@ class ToolRegistry:
             url = "https://" + url
             
         try:
-            webbrowser.open(url)
-            return f"Opened URL in default system web browser: {url}"
+            if webbrowser.open(url):
+                return f"Opened URL in default system web browser: {url}"
+            return f"Couldn't open a browser for that URL: {url}"
         except Exception as e:
             return f"Failed to open URL: {e}"
 
@@ -1802,7 +2398,7 @@ class ToolRegistry:
                 status="failed",
                 tool="browser_navigate",
                 failed=url,
-                error="Selenium is not installed. Please run 'pip install selenium'. (Selenium 4.15+ manages the browser driver automatically via Selenium Manager; no separate driver package is needed.)"
+                error="Browser automation isn't available in this copy of LUMIN, so I can't drive a browser right now."
             )
             
         if not url.startswith(("http://", "https://")):
@@ -2169,12 +2765,41 @@ class ToolRegistry:
                 lines.append(f"- {m}{run_tag}")
             return "\n".join(lines)
         except Exception as e:
-            return f"Failed to list local models (Ollama may be offline): {e}\nNo Ollama models installed. Run: ollama pull llama3.2:3b"
+            # Listing FAILED — that verifies nothing about how many
+            # models are installed, so the old unverified "No Ollama
+            # models installed" claim that used to ride along here is
+            # removed. (The zero-models message above is only served
+            # when the manager actually reported an empty list.)
+            return f"Failed to list local models (Ollama may be offline): {e}"
 
 
     def switch_model(self, model_name):
-        """Switches active model selection."""
-        return f"Successfully toggled lock to Ollama target model: {model_name}"
+        """Switches the active model lock — for real.
+
+        This used to return a success string while changing nothing
+        at all: a fake switch. The agent's model lock genuinely lives
+        in the "force_model" config key — the agent loads it at
+        startup and re-reads it from agent_config.json to stay in
+        sync with UI/server locks (core/agent.py
+        _refresh_force_model_from_config) — so this tool now writes
+        that same key, through the same config store, and says
+        exactly what it did."""
+        name = str(model_name or "").strip()
+        if not name:
+            return "Error: switch_model needs a model name."
+        cfg = self._get_config()
+        cfg["force_model"] = name
+        self._save_config(cfg)
+        self._audit(
+            "SWITCH MODEL",
+            f"Model lock set to '{name}' via force_model config key.",
+            approved=True,
+            result=f"force_model={name}",
+        )
+        return (
+            f"Model lock set to {name}: saved to settings, and the agent "
+            f"reads its lock from there."
+        )
 
     # ── GitHub Integrations ──────────────────────────────────────────────────
     def _github_headers(self):
@@ -2285,6 +2910,25 @@ class ToolRegistry:
         return json.dumps(res, indent=2)
 
     # ── Connector Hub ──────────────────────────────────────────────────────
+    def _resolve_connector_call(self, tool_name):
+        """(connector_name, bare_tool_name) a registry-unknown name
+        resolves to, or (None, None). Resolution WITHOUT calling —
+        the gates below must decide before anything executes."""
+        connectors = getattr(self, "connectors", None)
+        if not connectors:
+            return None, None
+        try:
+            entries = connectors.list_all_tools()
+        except Exception:
+            return None, None
+        for e in entries:
+            if e.get("qualified_name") == tool_name:
+                return e.get("connector"), e.get("name")
+        matches = [e for e in entries if e.get("name") == tool_name]
+        if len(matches) == 1:
+            return matches[0].get("connector"), matches[0].get("name")
+        return None, None
+
     def _try_connector_tool(self, tool_name, args, kwargs):
         """Routes <connector>_<tool> (or a unique plain tool name) to the
         connector registry. Returns a ToolResult, or None when no connector
@@ -2292,6 +2936,19 @@ class ToolRegistry:
         connectors = getattr(self, "connectors", None)
         if not connectors:
             return None
+        # Central gates at the connector door (Dec 27, 2026 re-audit
+        # C9 + S-N1): connector names never match the execute_tool
+        # name sets, so both gates re-check here, after resolution
+        # and before the call. Offline refuses network connectors;
+        # Practice mode refuses state-changing connector tools.
+        conn_name, tool_part = self._resolve_connector_call(tool_name)
+        if conn_name is not None:
+            if self._connector_offline_blocked(conn_name):
+                print(f">>> [TOOL BLOCKED]: {tool_name} (Offline Mode is on)", flush=True)
+                return self._offline_refusal(tool_name)
+            if self._connector_practice_blocked(tool_part):
+                print(f">>> [TOOL BLOCKED]: {tool_name} (Practice mode is on)", flush=True)
+                return self._practice_refusal(tool_name)
         arguments = {}
         if args and isinstance(args[0], dict):
             arguments = args[0]
@@ -2344,6 +3001,13 @@ class ToolRegistry:
         connectors = getattr(self, "connectors", None)
         if not connectors:
             return "Connector registry is not available."
+        # Same central gates as the connector door (C9 + S-N1).
+        if self._connector_offline_blocked(connector_name):
+            print(f">>> [TOOL BLOCKED]: {connector_name}_{tool_name} (Offline Mode is on)", flush=True)
+            return OFFLINE_MODE_MESSAGE
+        if self._connector_practice_blocked(tool_name):
+            print(f">>> [TOOL BLOCKED]: {connector_name}_{tool_name} (Practice mode is on)", flush=True)
+            return PRACTICE_MODE_MESSAGE
         args = arguments or {}
         if isinstance(args, str):
             try:

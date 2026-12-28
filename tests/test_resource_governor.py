@@ -129,6 +129,74 @@ class TestResourceGovernor(unittest.TestCase):
         # and it stays sane: it never exceeds 12GB from RAM alone.
         self.assertLessEqual(gov.active_constraints["max_model_size_gb"], 12.0)
 
+    def test_nvidia_smi_detection_classifies_gpu_machine(self):
+        """F1 (Dec 27 audit B1): GPU detection must actually run.
+
+        Regression: _detect_hardware called subprocess.run without importing
+        subprocess, so the NameError was swallowed and EVERY machine —
+        including GPU desktops — classified as Laptop / Low-Resource.
+        Mock a successful nvidia-smi and assert the GPU is seen and the
+        class rises above Laptop.
+        """
+        from unittest import mock
+        import core.resource_governor as rg
+
+        fake_smi = mock.Mock(
+            returncode=0,
+            stdout="NVIDIA GeForce RTX 3060 Ti, 8192, 7000\n",
+        )
+        fake_psutil = mock.Mock()
+        fake_psutil.virtual_memory.return_value = mock.Mock(
+            total=32 * 1024**3, available=20 * 1024**3
+        )
+        fake_psutil.cpu_percent.return_value = 10.0
+
+        with mock.patch.object(rg, "subprocess") as mock_sub, \
+             mock.patch.object(rg, "psutil", fake_psutil, create=True), \
+             mock.patch.object(rg, "PSUTIL_OK", True):
+            mock_sub.run.return_value = fake_smi
+            gov = ResourceGovernor()
+
+        self.assertEqual(gov.metrics["gpu_name"], "NVIDIA GeForce RTX 3060 Ti")
+        self.assertEqual(gov.metrics["gpu_vram_gb"], 8.0)
+        self.assertTrue(gov.metrics["cuda_available"])
+        self.assertEqual(gov.classify_system_class(), "High-End Desktop Class")
+        vis_ok, _ = gov.is_feature_permitted("vision")
+        self.assertTrue(vis_ok)
+
+    def test_unknown_model_size_default_is_shared(self):
+        """F6 (Dec 27 audit R3): one shared unknown-model size default.
+
+        The governor, model metadata, and missing-model info used to assume
+        3.0 / 3.0 / 2.0 GB respectively for an unrecognized model name.
+        All three must now report UNKNOWN_MODEL_SIZE_GB.
+        """
+        from core.resource_governor import UNKNOWN_MODEL_SIZE_GB
+        from core.model_manager import ModelManager
+
+        mock_high = {
+            "cpu_name": "Intel Core i9-13900K",
+            "cpu_cores": 24,
+            "cpu_load_pct": 15.0,
+            "ram_total_gb": 64.0,
+            "ram_available_gb": 48.0,
+            "disk_free_gb": 500.0,
+            "os": "Linux 6.5.0",
+            "gpu_name": "NVIDIA GeForce RTX 4090",
+            "gpu_vram_gb": 24.0,
+            "vram_free_gb": 20.0,
+            "cuda_available": True
+        }
+        gov = ResourceGovernor(override_profile=mock_high)
+        _, reason = gov.is_model_allowed("my-custom-model:14b")
+        self.assertIn(f"{UNKNOWN_MODEL_SIZE_GB}GB", reason)
+
+        mgr = ModelManager(resource_governor=gov)
+        meta = mgr.get_model_metadata("my-custom-model:14b")
+        self.assertEqual(meta["approximate_size_gb"], UNKNOWN_MODEL_SIZE_GB)
+        missing = mgr.get_missing_model_info("my-custom-model:14b")
+        self.assertEqual(missing["size_gb"], UNKNOWN_MODEL_SIZE_GB)
+
     def test_agent_model_routing_with_resource_governor(self):
         agent = LuminAgent()
 

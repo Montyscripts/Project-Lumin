@@ -28,15 +28,15 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="settings-tab-banner" id="voice-settings-banner">
       <div class="settings-tab-banner-info">
         <h3>
-          <span class="section-icon">🎙️</span> Voice & Audio Architecture
+          <span class="section-icon">🎙️</span> Voice & Talking
         </h3>
         <p>
-          Configure hardware audio capture, hands-free hotword recognition, neural TTS voice synthesis, and real-time DSP audio effects.
+          Your microphone, the words that wake Lumin up, and the voice it talks back with.
         </p>
       </div>
       <div class="settings-header-badge">
         <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: ${host.isContinuousActive ? '#00e676' : 'var(--glow-color, #00aaff)'}; box-shadow: 0 0 8px ${host.isContinuousActive ? '#00e676' : 'var(--glow-color, #00aaff)'};"></span>
-        ${host.isContinuousActive ? 'Voice Stream Live' : 'Push-to-Talk / Hotword Ready'}
+        ${host.isContinuousActive ? 'Listening now' : 'Ready when you are'}
       </div>
     </div>
 
@@ -44,25 +44,25 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="audio-hardware-section">
       <div class="form-section-header" style="display: flex; justify-content: space-between; align-items: center;">
         <h4 class="form-section-title" style="margin: 0;">
-          <span class="section-icon">🎧</span> Hardware Audio Capture & Device Routing
+          <span class="section-icon">🎧</span> Your microphone
         </h4>
         <div style="display: flex; align-items: center; gap: 10px;">
           <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">
-            ${audioInputDevices.length} input device(s) detected
+            ${audioInputDevices.length} microphone(s) found
           </span>
           <button
             type="button"
             class="config-btn"
             id="btn-refresh-audio-devices"
             @click=${() => host.requestMicrophonePermissionAndEnumerate(true)}
-            title="Re-scan and refresh connected hardware audio devices"
+            title="Look for microphones again"
             style="display: flex; align-items: center; gap: 4px; padding: 4px 10px; font-size: 0.75rem;">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M23 4v6h-6"></path>
               <path d="M1 20v-6h6"></path>
               <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
             </svg>
-            Refresh Devices
+            Look again
           </button>
         </div>
       </div>
@@ -74,14 +74,14 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
             <span>⚠️</span>
             <span>
               ${host.micPermissionState === 'denied'
-                ? 'Microphone permission is blocked or restricted in your browser.'
-                : 'Microphone hardware permission needed to list and access connected devices.'}
+                ? 'Your browser is blocking the microphone.'
+                : 'Lumin needs your OK before it can see your microphones.'}
             </span>
           </div>
           <p style="margin: 0; font-size: 0.76rem; color: var(--text-secondary, #cbd5e1); line-height: 1.45;">
             ${host.micPermissionState === 'denied'
-              ? 'Please grant microphone access in your browser address bar (lock/camera icon) and click the button below to detect your hardware microphones.'
-              : 'Web browsers protect privacy by hiding device names until microphone permission is granted once. Click below to request permission and populate your hardware list.'}
+              ? 'Click the lock icon in your browser address bar, allow the microphone, then click the button below.'
+              : 'Browsers hide microphone names until you say OK once. Click below and your microphones will show up.'}
           </p>
           <button
             type="button"
@@ -94,7 +94,7 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
               <line x1="12" y1="19" x2="12" y2="23"></line>
               <line x1="8" y1="23" x2="16" y2="23"></line>
             </svg>
-            ${host.isRequestingMicPermission ? 'Detecting Audio Hardware...' : 'Request Microphone Access & Detect Devices'}
+            ${host.isRequestingMicPermission ? 'Looking…' : 'Allow microphone & find devices'}
           </button>
         </div>
       ` : ''}
@@ -102,8 +102,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
       <div class="form-grid">
         <div class="form-field-toggle">
           <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-            <label for="enable-mic-toggle">Microphone Capture Stream</label>
-            <span class="setting-desc">Stream audio from your physical microphone for conversational AI voice commands, speech recognition, and reactive visualizer frequencies.</span>
+            <label for="enable-mic-toggle">Use my microphone</label>
+            <span class="setting-desc">Lets Lumin hear you, so you can talk instead of type.</span>
           </div>
           <input
             id="enable-mic-toggle"
@@ -122,8 +122,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
         ${host.enableMicrophone ? html`
           <div class="form-field" style="margin: 0 0 4px 8px; padding: 14px 18px; background: rgba(0, 170, 255, 0.04); border-radius: 10px; border-left: 3px solid var(--glow-color, #00aaff); border-top: 1px solid rgba(255, 255, 255, 0.06); border-right: 1px solid rgba(255, 255, 255, 0.06); border-bottom: 1px solid rgba(255, 255, 255, 0.06);">
-            <label for="mic-device-select" style="margin-bottom: 2px;">Active Microphone Hardware</label>
-            <span class="setting-desc">Select the preferred input hardware, headset mic, or USB condenser microphone.</span>
+            <label for="mic-device-select" style="margin-bottom: 2px;">Which microphone</label>
+            <span class="setting-desc">Pick the mic you want Lumin to listen to.</span>
             <select
               id="mic-device-select"
               .value=${host.selectedMicAudioDeviceId}
@@ -138,10 +138,10 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                 }
                 host.requestUpdate();
               }}>
-              <option value="" ?selected=${!host.selectedMicAudioDeviceId || host.selectedMicAudioDeviceId === 'default'}>System Default Microphone</option>
+              <option value="" ?selected=${!host.selectedMicAudioDeviceId || host.selectedMicAudioDeviceId === 'default'}>Computer's default microphone</option>
               ${audioInputDevices.map((d: MediaDeviceInfo, idx: number) => html`
                 <option value=${d.deviceId} ?selected=${host.selectedMicAudioDeviceId === d.deviceId}>
-                  ${d.label || `Microphone ${idx + 1} (${d.deviceId.slice(0, 8)}...)`}
+                  ${d.label || `Microphone ${idx + 1}`}
                 </option>
               `)}
             </select>
@@ -150,8 +150,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
         <div class="form-field-toggle">
           <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-            <label for="enable-desktop-audio-toggle">System & Desktop Audio Visualizer Loopback</label>
-            <span class="setting-desc">Capture internal computer audio (music playback, YouTube, streaming audio) to power real-time 3D reactive animations without speaking.</span>
+            <label for="enable-desktop-audio-toggle">Let the 3D shape dance to my computer's sounds</label>
+            <span class="setting-desc">Uses music and videos playing on this computer to move the 3D shape — no talking needed.</span>
           </div>
           <input
             id="enable-desktop-audio-toggle"
@@ -173,8 +173,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
         ${host.enableDesktopAudio ? html`
           <div class="form-field" style="margin: 0 0 4px 8px; padding: 14px 18px; background: rgba(0, 170, 255, 0.04); border-radius: 10px; border-left: 3px solid var(--glow-color, #00aaff); border-top: 1px solid rgba(255, 255, 255, 0.06); border-right: 1px solid rgba(255, 255, 255, 0.06); border-bottom: 1px solid rgba(255, 255, 255, 0.06); display: flex; flex-direction: column; gap: 10px;">
             <div>
-              <label for="desktop-audio-device-select" style="margin-bottom: 2px;">Audio Capture Method & Loopback Device</label>
-              <span class="setting-desc">Browser security does not allow listening to arbitrary OS audio without an OS loopback device (Stereo Mix, VB-Cable, BlackHole) or via Tab/Screen audio sharing.</span>
+              <label for="desktop-audio-device-select" style="margin-bottom: 2px;">Where the sound comes from</label>
+              <span class="setting-desc">Pick a loopback device if you have one, or share a browser tab's sound — browsers won't let Lumin listen to the whole computer on its own.</span>
             </div>
 
             <div style="display: grid; grid-template-columns: 1fr; gap: 8px;">
@@ -194,22 +194,22 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                   }
                   host.requestUpdate();
                 }}>
-                <option value="" ?selected=${!host.selectedDesktopAudioDeviceId}>Choose Loopback Device or Tab Share...</option>
-                <option value="screen-share" ?selected=${host.selectedDesktopAudioDeviceId === 'screen-share'}>Option A: Tab / Screen Share Audio (Recommended)</option>
+                <option value="" ?selected=${!host.selectedDesktopAudioDeviceId}>Pick a sound source…</option>
+                <option value="screen-share" ?selected=${host.selectedDesktopAudioDeviceId === 'screen-share'}>Share a tab or screen's sound (easiest)</option>
                 ${loopbackDevices.length > 0 ? html`
-                  <optgroup label="Detected OS Loopback Devices">
+                  <optgroup label="Loopback devices found">
                     ${loopbackDevices.map((d: MediaDeviceInfo) => html`
                       <option value=${d.deviceId} ?selected=${host.selectedDesktopAudioDeviceId === d.deviceId}>
-                        ${d.label || `Loopback Device (${d.deviceId.slice(0, 8)}...)`}
+                        ${d.label || 'Loopback device'}
                       </option>
                     `)}
                   </optgroup>
                 ` : ''}
                 ${audioInputDevices.length > 0 ? html`
-                  <optgroup label="All Audio Input Channels">
+                  <optgroup label="All microphones">
                     ${audioInputDevices.map((d: MediaDeviceInfo, idx: number) => html`
                       <option value=${d.deviceId} ?selected=${host.selectedDesktopAudioDeviceId === d.deviceId}>
-                        ${d.label || `Input Channel ${idx + 1} (${d.deviceId.slice(0, 8)}...)`}
+                        ${d.label || `Microphone ${idx + 1}`}
                       </option>
                     `)}
                   </optgroup>
@@ -219,8 +219,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
               <!-- Option A: Direct Tab / Screen Audio Share Button -->
               <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; background: rgba(0, 0, 0, 0.2); border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.05);">
                 <div style="display: flex; flex-direction: column; gap: 2px;">
-                  <strong style="font-size: 0.8rem; color: var(--text-primary, #f1f5f9);">Tab / Screen Audio Capture</strong>
-                  <span style="font-size: 0.74rem; color: var(--text-secondary, #94a3b8);">Share a browser tab (e.g. Spotify, YouTube) with "Also share tab audio" checked.</span>
+                  <strong style="font-size: 0.8rem; color: var(--text-primary, #f1f5f9);">Share a tab's sound</strong>
+                  <span style="font-size: 0.74rem; color: var(--text-secondary, #94a3b8);">Share a tab (like Spotify or YouTube) and tick "Also share tab audio".</span>
                 </div>
                 ${host.isScreenSharingEnabled ? html`
                   <button
@@ -228,7 +228,7 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                     id="btn-stop-screen-audio"
                     @click=${() => host.stopScreenShare()}
                     style="padding: 5px 12px; font-size: 0.76rem; font-weight: 600; background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; cursor: pointer;">
-                    ⏹️ Stop Capture
+                    ⏹️ Stop
                   </button>
                 ` : html`
                   <button
@@ -236,14 +236,14 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                     id="btn-start-screen-audio"
                     @click=${() => host.startScreenShare()}
                     style="padding: 5px 12px; font-size: 0.76rem; font-weight: 600; background: rgba(0, 170, 255, 0.15); color: var(--glow-color, #00aaff); border: 1px solid rgba(0, 170, 255, 0.3); border-radius: 6px; cursor: pointer;">
-                    🖥️ Share Tab Audio
+                    🖥️ Share tab sound
                   </button>
                 `}
               </div>
 
               ${loopbackDevices.length === 0 ? html`
                 <div style="font-size: 0.74rem; color: var(--text-secondary, #94a3b8); line-height: 1.4; padding: 6px 8px; background: rgba(255, 255, 255, 0.02); border-radius: 6px;">
-                  💡 <strong>Tip for Windows users:</strong> To capture all system sound directly without sharing a tab, enable <em>"Stereo Mix"</em> in Windows Sound Control Panel → Recording tab, then click Refresh Devices above.
+                  💡 <strong>On Windows:</strong> to use all computer sound without sharing a tab, turn on <em>"Stereo Mix"</em> in Sound settings → Recording, then click Look again above.
                 </div>
               ` : ''}
             </div>
@@ -256,15 +256,15 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="voice-wake-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">🗣️</span> Hands-Free Hotwords & Wake Activation
+          <span class="section-icon">🗣️</span> Wake word & sleep word
         </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Keyword Spotting</span>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Hands-free</span>
       </div>
 
       <div class="form-grid-2">
         <div class="form-field">
-          <label for="activate-word-input">Wake Phrase / Activation Keyword</label>
-          <span class="setting-desc">Spoken phrase that instantly awakens LUMIN into hands-free listening mode (default: <code>"computer"</code>, customizable).</span>
+          <label for="activate-word-input">Name you say to wake it</label>
+          <span class="setting-desc">Say this word and Lumin starts listening, hands-free. The starter word is <code>"computer"</code> — change it to anything.</span>
           <input
             id="activate-word-input"
             type="text"
@@ -281,8 +281,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
         </div>
 
         <div class="form-field">
-          <label for="sleep-word-input">Sleep & Standby Command Phrase</label>
-          <span class="setting-desc">Spoken phrase to transition the voice listener into quiet standby (default: <code>"standby"</code>, customizable).</span>
+          <label for="sleep-word-input">Word that puts it to sleep</label>
+          <span class="setting-desc">Say this and Lumin stops listening and goes quiet. The starter word is <code>"standby"</code>.</span>
           <input
             id="sleep-word-input"
             type="text"
@@ -302,8 +302,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
       <div class="form-grid" style="margin-top: 4px;">
         <div class="form-field-toggle">
           <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-            <label for="auto-launch-wake-toggle">Auto-launch agent execution on wake word</label>
-            <span class="setting-desc">When enabled, speaking the wake phrase automatically initiates the autonomous agent workspace. When disabled (default), wake word activates hands-free voice mode and 3D visualizer.</span>
+            <label for="auto-launch-wake-toggle">Start working as soon as I say the wake word</label>
+            <span class="setting-desc">On: the wake word also opens the workspace and gets going. Off: the wake word just starts hands-free listening.</span>
           </div>
           <input
             id="auto-launch-wake-toggle"
@@ -315,8 +315,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
         <div class="form-field-toggle">
           <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-            <label for="auto-stop-sleep-toggle">Auto-stop agent execution on sleep phrases</label>
-            <span class="setting-desc">When enabled, saying sleep phrases (<code>"goodbye agent"</code>, <code>"end session"</code>, <code>"I'm done"</code>) halts active background sub-tasks.</span>
+            <label for="auto-stop-sleep-toggle">Stop working when I say a sleep word</label>
+            <span class="setting-desc">On: saying <code>"goodbye agent"</code>, <code>"end session"</code> or <code>"I'm done"</code> stops whatever Lumin is working on.</span>
           </div>
           <input
             id="auto-stop-sleep-toggle"
@@ -332,17 +332,17 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="tts-settings-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">🔊</span> Neural Speech Synthesis (TTS) & Voice Output
+          <span class="section-icon">🔊</span> The voice that talks back
         </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Audio Playback</span>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Speaking</span>
       </div>
 
       <div class="form-grid">
         <div class="form-field-toggle">
           <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-            <label for="auto-play-tts-toggle">Auto-Play Spoken Response Audio (Silent Agent Toggle)</label>
+            <label for="auto-play-tts-toggle">Read answers out loud</label>
             <span class="setting-desc">
-              When <strong>OFF (Silent Mode)</strong>, LUMIN responds cleanly in text so it will never speak over your working flow. You can tap the speaker icon on any message to listen on demand. When <strong>ON</strong>, LUMIN reads all responses aloud.
+              On: Lumin reads every answer out loud. Off: answers stay as text — tap the speaker on any message to hear just that one.
             </span>
           </div>
           <input
@@ -355,31 +355,34 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
         <div class="form-grid-2" style="margin-top: 4px;">
           <div class="form-field">
-            <label for="tts-mode-select">Speech Output Verbosity Mode</label>
-            <span class="setting-desc">Adjust spoken response verbosity during automated tool execution.</span>
+            <label for="tts-mode-select">How much it says out loud</label>
+            <span class="setting-desc">Pick how much of each answer gets spoken.</span>
             <select
               id="tts-mode-select"
               .value=${host.ttsMode}
               @change=${(e: Event) => {
-                host.ttsMode = (e.target as HTMLSelectElement).value as any;
-                localStorage.setItem('project_lumin_tts_mode', host.ttsMode);
-                if (host.wsTerminal && host.wsTerminal.readyState === WebSocket.OPEN) {
-                  host.wsTerminal.send(JSON.stringify({
-                    type: 'input',
-                    data: `tts mode ${host.ttsMode}`
-                  }));
+                // Routes through host.setTtsMode (Dec 27, 2026):
+                // persists locally AND through /api/config as
+                // tts_mode so the agent actually gets it and it
+                // survives restart — the old handler only sent a
+                // chat command when the socket was already open.
+                if (typeof host.setTtsMode === 'function') {
+                  host.setTtsMode((e.target as HTMLSelectElement).value);
+                } else {
+                  host.ttsMode = (e.target as HTMLSelectElement).value as any;
+                  localStorage.setItem('project_lumin_tts_mode', host.ttsMode);
                 }
                 host.requestUpdate();
               }}>
-              <option value="full">Full Spoken Responses (Read entire output text)</option>
-              <option value="short">Short Confirmations (e.g., "Note saved.", "Task completed.")</option>
-              <option value="off">Mute TTS Output (Silent Mode)</option>
+              <option value="full">Everything — read the whole answer</option>
+              <option value="short">Just the short version — "Done."</option>
+              <option value="off">Nothing — stay silent</option>
             </select>
           </div>
 
           <div class="form-field">
-            <label for="piper-voice-select">Neural Voice Profile (Edge-TTS & Neural)</label>
-            <span class="setting-desc">High-fidelity neural speech synthesis voice for AI audio responses.</span>
+            <label for="piper-voice-select">Voice</label>
+            <span class="setting-desc">The voice Lumin speaks with in this web app. Honest version: every voice here is a Microsoft cloud voice and needs the internet — the Piper-named ones too, which play as matching cloud voices in the browser. (The terminal app can use real Piper on this computer; the web app cannot.)</span>
             <select
               id="piper-voice-select"
               .value=${host.piperVoice || 'en-US-JennyNeural'}
@@ -396,7 +399,7 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                   host.requestUpdate();
                 }
               }}>
-              <optgroup label="🇺🇸 English (US) — Recommended">
+              <optgroup label="🇺🇸 English (US)">
                 <option value="en-US-JennyNeural">Jenny (en-US) — Warm & Conversational (Default)</option>
                 <option value="en-US-GuyNeural">Guy (en-US) — Clear, Natural & Energetic</option>
                 <option value="en-US-AriaNeural">Aria (en-US) — Expressive & Professional</option>
@@ -418,7 +421,7 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                 <option value="en-GB-ThomasNeural">Thomas (en-GB) — Formal & Narrative British</option>
               </optgroup>
 
-              <optgroup label="🇦🇺 🇨🇦 🇮🇪 🇮🇳 English (Global Accents)">
+              <optgroup label="🇦🇺 🇨🇦 🇮🇪 🇮🇳 English (Other accents)">
                 <option value="en-AU-NatashaNeural">Natasha (en-AU) — Melodic & Friendly Australian</option>
                 <option value="en-AU-WilliamNeural">William (en-AU) — Natural & Crisp Australian</option>
                 <option value="en-CA-ClaraNeural">Clara (en-CA) — Smooth & Clear Canadian</option>
@@ -428,7 +431,7 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                 <option value="en-IN-PrabhatNeural">Prabhat (en-IN) — Professional Indian English</option>
               </optgroup>
 
-              <optgroup label="🌍 Multilingual Neural Voices">
+              <optgroup label="🌍 Other languages">
                 <option value="es-ES-ElviraNeural">Elvira (es-ES) — Spanish (Spain)</option>
                 <option value="es-MX-DaliaNeural">Dalia (es-MX) — Spanish (Mexico)</option>
                 <option value="fr-FR-DeniseNeural">Denise (fr-FR) — French (France)</option>
@@ -440,9 +443,9 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
                 <option value="zh-CN-XiaoxiaoNeural">Xiaoxiao (zh-CN) — Chinese (Mandarin)</option>
               </optgroup>
 
-              <optgroup label="⚡ Piper Local Fast Checkpoints">
-                <option value="en_US-lessac-medium">Piper Lessac (en_US) — Ultra-Fast Low Latency</option>
-                <option value="en_US-amy-medium">Piper Amy (en_US) — Compact Fast Model</option>
+              <optgroup label="Piper names — cloud voices in this web app">
+                <option value="en_US-lessac-medium">Lessac (Piper name) — plays as a Microsoft cloud voice here</option>
+                <option value="en_US-amy-medium">Amy (Piper name) — plays as a Microsoft cloud voice here</option>
               </optgroup>
             </select>
           </div>
@@ -454,15 +457,15 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="audio-dsp-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">🎛️</span> Real-time Audio DSP Effects Engine
+          <span class="section-icon">🎛️</span> Sound effects on the voice
         </h4>
-        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">WebAudio Spatial Bus</span>
+        <span style="font-size: 0.78rem; color: var(--text-secondary, #94a3b8); font-weight: 500;">Make it sound fancy</span>
       </div>
 
       <div class="form-field-toggle">
         <div style="display: flex; flex-direction: column; gap: 3px; flex: 1;">
-          <label for="master-fx-toggle">Master Audio Effects Processing</label>
-          <span class="setting-desc">Route synthesizers, TTS speech, and visualizer audio monitors through a high-fidelity real-time WebAudio DSP FX bus.</span>
+          <label for="master-fx-toggle">Sound effects</label>
+          <span class="setting-desc">Adds echo and space effects to the sounds Lumin makes.</span>
         </div>
         <input
           id="master-fx-toggle"
@@ -481,8 +484,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 4px;">
           <div class="form-field-toggle" style="background: rgba(0, 170, 255, 0.04); border-color: rgba(0, 170, 255, 0.18);">
             <div style="display: flex; flex-direction: column; gap: 2px;">
-              <label for="reverb-toggle" style="font-size: 0.85rem;">Spatial Reverb</label>
-              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">Acoustic room reflection</span>
+              <label for="reverb-toggle" style="font-size: 0.85rem;">Echoey room</label>
+              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">Sounds like a big room</span>
             </div>
             <input
               id="reverb-toggle"
@@ -499,8 +502,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle" style="background: rgba(0, 170, 255, 0.04); border-color: rgba(0, 170, 255, 0.18);">
             <div style="display: flex; flex-direction: column; gap: 2px;">
-              <label for="delay-toggle" style="font-size: 0.85rem;">Stereo Echo / Delay</label>
-              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">Rhythmic stereo ping-pong</span>
+              <label for="delay-toggle" style="font-size: 0.85rem;">Echo</label>
+              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">Repeats that bounce left and right</span>
             </div>
             <input
               id="delay-toggle"
@@ -517,8 +520,8 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
 
           <div class="form-field-toggle" style="background: rgba(0, 170, 255, 0.04); border-color: rgba(0, 170, 255, 0.18);">
             <div style="display: flex; flex-direction: column; gap: 2px;">
-              <label for="flanger-toggle" style="font-size: 0.85rem;">Flanger Chorus</label>
-              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">Modulated harmonic sweep</span>
+              <label for="flanger-toggle" style="font-size: 0.85rem;">Swirly chorus</label>
+              <span class="setting-desc" style="font-size: 0.74rem; margin-bottom: 0;">A wavy, underwater shimmer</span>
             </div>
             <input
               id="flanger-toggle"
@@ -540,45 +543,45 @@ export function renderVoiceSettingsSection(host: any): TemplateResult {
     <div class="form-section" id="voice-cheatsheet-section">
       <div class="form-section-header">
         <h4 class="form-section-title">
-          <span class="section-icon">📖</span> Spoken Voice Commands Cheat Sheet
+          <span class="section-icon">📖</span> Things you can say
         </h4>
         <button
           type="button"
           class="config-btn"
           id="btn-download-commands-txt"
           @click=${() => host.downloadVoiceCommandsTxt()}
-          title="Download complete voice command manual as .txt">
+          title="Download the full list as a text file">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
-          Download .txt
+          Download list
         </button>
       </div>
 
       <p class="setting-desc" style="margin-bottom: 12px;">
-        Speak naturally to control LUMIN's visualizer and agent tools. Start commands with action verbs like <strong>make</strong>, <strong>switch</strong>, <strong>turn</strong>, or <strong>"visualizer"</strong>:
+        Just talk — start with words like <strong>make</strong>, <strong>switch</strong> or <strong>turn</strong>:
       </p>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px;">
         <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 14px 16px; border-radius: 10px;">
-          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">🎨 Themes & Colors</strong>
+          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">🎨 Colors</strong>
           <span style="font-size: 0.8rem; color: var(--text-secondary, #94a3b8); line-height: 1.45;"><code>"switch to cyberware"</code>, <code>"make background emerald"</code>, <code>"turn color pink"</code></span>
         </div>
 
         <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 14px 16px; border-radius: 10px;">
-          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">🪐 3D Geometry</strong>
+          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">🪐 Shape</strong>
           <span style="font-size: 0.8rem; color: var(--text-secondary, #94a3b8); line-height: 1.45;"><code>"make shape a cube"</code>, <code>"set visualizer to pyramid"</code>, <code>"shape like infinity"</code></span>
         </div>
 
         <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 14px 16px; border-radius: 10px;">
-          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">✨ Shaders & Post-FX</strong>
+          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">✨ Effects</strong>
           <span style="font-size: 0.8rem; color: var(--text-secondary, #94a3b8); line-height: 1.45;"><code>"turn on morphing"</code>, <code>"enable motion blur"</code>, <code>"add chromatic aberration"</code></span>
         </div>
 
         <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); padding: 14px 16px; border-radius: 10px;">
-          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">👁️ Visibility & Stage</strong>
+          <strong style="color: var(--glow-color, #00aaff); font-size: 0.84rem; display: block; margin-bottom: 6px;">👁️ Show & hide</strong>
           <span style="font-size: 0.8rem; color: var(--text-secondary, #94a3b8); line-height: 1.45;"><code>"hide visualizer"</code>, <code>"turn off particles"</code>, <code>"bring them back"</code></span>
         </div>
       </div>

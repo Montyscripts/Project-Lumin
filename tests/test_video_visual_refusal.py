@@ -32,7 +32,11 @@ class TestVideoVisualRefusal(unittest.TestCase):
             shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_describe_image_rejects_canned_refusal(self):
-        """Ensures describe_image filters out model refusals and falls back to visual features."""
+        """Ensures describe_image filters out model refusals and falls
+        back to the honest no-vision admission — NEVER an invented
+        visual description (Dec 27, 2026 honesty floor: the old
+        fallback fabricated a "Visual Overview" with a hardcoded
+        cybernetic subject for every image)."""
         registry = ToolRegistry(base_dir=self.workspace_dir)
         img_path = os.path.join(self.workspace_dir, "test_img.png")
         with open(img_path, "wb") as f:
@@ -50,7 +54,11 @@ class TestVideoVisualRefusal(unittest.TestCase):
             res_str = result.output if hasattr(result, "output") else str(result)
             self.assertNotIn("cannot provide a description", res_str.lower())
             self.assertNotIn("as per our guidelines", res_str.lower())
-            self.assertIn("Visual Overview", res_str)
+            # Honesty floor: no invented overview, no fabricated subject —
+            # just the plain admission that no vision model saw the image.
+            self.assertNotIn("Visual Overview", res_str)
+            self.assertNotIn("cybernetic", res_str.lower())
+            self.assertIn("can't look at this image yet", res_str.lower())
 
     def test_parse_video_filters_refusal_and_uses_technical_prompt(self):
         """Ensures parse_video passes technical prompt to describe_image and handles frame refusals."""

@@ -23,6 +23,10 @@ Welcome to the **LUMIN AI Agent** installation manual. This document covers setu
 
 ## 🪟 Windows Setup
 
+> **Using the downloaded installer (.exe)?** The installer isn't code-signed yet, so Windows SmartScreen may show a "Windows protected your PC" prompt when you run it. Click **More info**, then **Run anyway** to continue — that's expected for now.
+>
+> Before installing anything, the setup checks two prerequisites and stops with a plain-language next step if either is missing: **Ollama** (install from [ollama.com](https://ollama.com/)) and the **Microsoft Visual C++ Redistributable (x64)**. To build the installer yourself from a fresh clone, run `installer\build_installer.bat` — see the README's *Building the installer* section.
+
 ### 1. First-Time Setup
 Run the automated installation script once:
 ```cmd
@@ -99,8 +103,8 @@ chmod +x start_agent.sh
 
 ### NVIDIA CUDA (Windows & Linux)
 - Install the latest NVIDIA GPU Drivers from [nvidia.com/drivers](https://www.nvidia.com/Download/index.aspx).
-- Verify CUDA detection inside LUMIN:
-  LUMIN automatically executes `nvidia-smi` and queries `GPUtil` or PyTorch to route tasks to VRAM.
+- Verify GPU detection inside LUMIN:
+  LUMIN's resource governor detects the GPU vendor-neutrally — `nvidia-smi` for NVIDIA, CIM `Win32_VideoController` on Windows and `lspci`/sysfs on Linux for AMD Radeon and Intel Arc — and routes tasks based on total capability (RAM + CPU + any discrete GPU), not on the vendor.
 
 ### Apple Silicon (Metal / M1/M2/M3/M4)
 - Ollama automatically utilizes Metal GPU acceleration on macOS without additional configuration.
@@ -115,9 +119,7 @@ chmod +x start_agent.sh
 LUMIN automatically detects installed file parsers and OCR packages at runtime. For standard text PDFs, `pypdf` handles fast extraction out of the box. For image-heavy / scanned PDFs:
 
 ### 1. Python Packages (Installed automatically via requirements.txt)
-```bash
-pip install pypdf pymupdf pytesseract pdf2image python-docx openpyxl python-pptx
-```
+The document/OCR packages (`pypdf`, `pymupdf`, `pytesseract`, `pdf2image`, `python-docx`, `openpyxl`, `python-pptx`, and the rest) are all in `requirements.txt` — `install_windows.bat` (Windows) or the manual venv setup above installs them for you. There is nothing extra to install by hand for document support.
 
 ### 2. Optional Tesseract OCR Binary (For Local Text-Based OCR)
 If Tesseract is not installed, LUMIN gracefully falls back to rendering page images and routing directly to local vision models (`minicpm-v:8b` or `qwen2.5vl:7b`). To enable local text OCR:
